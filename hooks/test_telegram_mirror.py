@@ -1110,6 +1110,21 @@ class TestInterim(RunBase):
             os.remove(tm.KILL_SWITCH)
         self.assertEqual(calls, [])
 
+    def test_interim_dry_never_writes_ledger_on_empty_render(self):
+        # regression: empty-render narration wrote the real ledger before the
+        # `if dry` guard, so a --dry-run could mark a block "seen" and the live
+        # pass would then skip it (lost message).
+        self.write_transcript(*self.turn())
+        orig_chunk = tm.chunk
+        tm.chunk = lambda *a, **k: []          # force empty render
+        try:
+            self.assertFalse(os.path.exists(tm.STATE_PATH))
+            tm.run(self.payload(hook_event_name="PostToolUse"), dry=True)
+            self.assertFalse(os.path.exists(tm.STATE_PATH),
+                             "dry-run must not create/write the state ledger")
+        finally:
+            tm.chunk = orig_chunk
+
     def test_interim_delivery_failure_leaves_ledger_clean(self):
         self.write_transcript(*self.turn())
 

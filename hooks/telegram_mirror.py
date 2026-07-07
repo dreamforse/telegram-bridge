@@ -51,6 +51,7 @@ PREFIX_MAX_U16 = 64    # MIRROR_PREFIX cap (escaped u16 units) — keeps chunk 1
 LOCK_WAIT_S   = 40
 LOCK_STALE_S  = 120
 TAIL_PARSE_CAP = 4000
+TAIL_READ_BYTES = 6 * 1024 * 1024   # bytes read from transcript tail (memory bound)
 STATE_MAX_SESS = 20
 STATE_MAX_KEYS = 300
 LOG_MAX_BYTES  = 1_000_000
@@ -1479,8 +1480,9 @@ def _run_interim(raw, cfg, send_func, session_id, start, dry):
                     % redact(traceback.format_exc(limit=3)))
                 chunks = [esc(p) for p in u16_hard_split(text_md, 2000)]
             if not chunks or not strip_tags("".join(chunks)).strip():
-                sess["keys"] = list(sess.get("keys", [])) + [key]
-                save_state(st)
+                if not dry:                 # dry: never touch the real ledger
+                    sess["keys"] = list(sess.get("keys", [])) + [key]
+                    save_state(st)
                 continue
             if dry:
                 _print_chunks(chunks)   # dry: no ledger writes, no sends
@@ -1548,6 +1550,12 @@ def run(payload: dict, send_func=None, dry: bool = False) -> str:
     if tp:
         try:
             with open(tp, "rb") as f:
+                # Only the tail matters (gate substring + last-turn parse).
+                # Bounding the read keeps peak memory flat on huge, ever-growing
+                # transcripts instead of loading the whole file every tool call.
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(size - TAIL_READ_BYTES if size > TAIL_READ_BYTES else 0)
                 raw = f.read()
         except OSError as e:
             log("WARN", "transcript unreadable: %r" % (e,))
