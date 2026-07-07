@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+*.env
+gemini_sa.json
+*.state.json
+*.log
+stop.flag
+mirror.off
+inbox/
+approved/
