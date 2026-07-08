@@ -35,6 +35,8 @@ SPOOL_PATH  = HOOKS_DIR + r"\telegram_mirror.failed.jsonl"
 GATE_SUBSTR   = b'<channel source=\\"plugin:'
 
 API_URL_TMPL  = "https://api.telegram.org/bot{token}/sendMessage"
+RICH_API_URL_TMPL = "https://api.telegram.org/bot{token}/sendRichMessage"
+RICH_LIMIT    = 32768   # UTF-8 bytes per sendRichMessage InputRichMessage (10.1)
 LIMIT_RAW     = 3900
 SUFFIX_RESERVE = 24
 MAX_CHUNKS    = 12
@@ -68,6 +70,27 @@ _TOKEN: str | None = None      # set once config is loaded; used by redact()
 def u16len(s: str) -> int:
     """Telegram counts UTF-16 code units. NEVER budget with len()."""
     return len(s.encode("utf-16-le")) // 2
+
+
+def u8len(s: str) -> int:
+    """UTF-8 byte length — the budget unit for sendRichMessage (rich path)."""
+    return len(s.encode("utf-8"))
+
+
+def u8_hard_split(s: str, limit: int) -> list[str]:
+    """Split by accumulated UTF-8 byte width — surrogate/codepoint-safe.
+    Last-resort splitter for a single paragraph wider than RICH_LIMIT."""
+    parts, cur, w = [], [], 0
+    for ch in s:
+        cw = len(ch.encode("utf-8"))
+        if w + cw > limit and cur:
+            parts.append("".join(cur))
+            cur, w = [], 0
+        cur.append(ch)
+        w += cw
+    if cur:
+        parts.append("".join(cur))
+    return parts
 
 
 def esc(s: str) -> str:
@@ -144,13 +167,16 @@ def norm_path(p: str) -> str:
 # ------------------------------------------------------------------ config
 class Cfg:
     def __init__(self, token="", proxy="", chat_id="", prefix=None,
-                 max_chunks=MAX_CHUNKS, force=False):
+                 max_chunks=MAX_CHUNKS, force=False, rich=True,
+                 thread_id=None):
         self.token = token
         self.proxy = proxy
         self.chat_id = chat_id
         self.prefix = prefix
         self.max_chunks = max_chunks
         self.force = force
+        self.rich = rich          # MIRROR_RICH: hybrid sendRichMessage path
+        self.thread_id = thread_id  # reply-to-origin topic (message_thread_id)
 
 
 def load_env(path: str | None = None) -> dict:
@@ -460,6 +486,84 @@ def extract_turn(raw: bytes):
     if isinstance(tail, Skip):
         return tail
     return assemble_turn(tail[0], tail[1])
+
+
+# ------------------------------------------------------------------ reply-to-origin
+# The inbound channel tag is serialized with backslash-escaped quotes
+# (GATE_SUBSTR = b'<channel source=\\"plugin:'). These byte regexes tolerate
+# BOTH the escaped raw form and an unescaped decoded form (\\? makes the
+# backslash optional). chat_id may be negative (group chats). The open-tag
+# regex isolates the tag so the message BODY can't pollute chat_id parsing.
+_CHAN_OPEN_RE   = re.compile(rb'<channel\s+source=\\?"plugin:[^>]*>')
+_CHAN_CHAT_RE   = re.compile(rb'chat_id=\\?"(-?\d+)\\?"')
+_CHAN_THREAD_RE = re.compile(rb'message_thread_id=\\?"(\d+)\\?"')
+
+
+def _is_channel_inbound(o: dict) -> bool:
+    """True iff `o` is a GENUINE inbound channel message — a user-type line
+    that is a real inbound (is_real_user) carrying the channel tag, or whose
+    origin.kind=='channel'. Assistant-authored content (which may quote a
+    literal <channel …> tag as an example) is NEVER inbound."""
+    if o.get("type") != "user" or not is_real_user(o):
+        return False
+    origin = o.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") == "channel":
+        return True
+    return "<channel " in _content_text(o)
+
+
+def _last_channel_inbound(raw: bytes):
+    """The most-recent genuine inbound channel line's object, or None.
+    Backward scan (so the FIRST hit is the LAST inbound), bounded by
+    TAIL_PARSE_CAP. A cheap substring pre-filter skips the vast majority of
+    lines without JSON-parsing them. Assistant echoes pass the pre-filter but
+    are rejected by _is_channel_inbound (type != 'user')."""
+    parsed = 0
+    for ln in reversed(raw.split(b"\n")):
+        ln = ln.strip()
+        if not ln or b"<channel source=" not in ln:
+            continue
+        parsed += 1
+        if parsed > TAIL_PARSE_CAP:
+            break
+        try:
+            o = json.loads(ln)
+        except Exception:
+            continue
+        if isinstance(o, dict) and _is_channel_inbound(o):
+            return o
+    return None
+
+
+def resolve_destination(raw, payload: dict, env: dict):
+    """Reply-to-origin routing. Destination = the chat_id (and topic) of the
+    LAST GENUINE inbound ozon-bridge channel message in the transcript tail,
+    so mirror output returns to where the human wrote — a group (negative id)
+    or a DM. Only real inbound user lines are considered; an assistant message
+    that reproduces a literal <channel …> tag can NOT hijack routing. Falls
+    back to MIRROR_CHAT_ID / access.json (+ payload message_thread_id) when
+    the tail carries no genuine inbound (proactive/background finishes).
+    Returns (chat_id: str | None, thread_id: int | None)."""
+    if isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+    elif isinstance(raw, str):
+        data = raw.encode("utf-8", "replace")
+    else:
+        data = b""
+    o = _last_channel_inbound(data) if data else None
+    if o is not None:
+        content = _content_text(o).encode("utf-8", "replace")
+        tag = None
+        for m in _CHAN_OPEN_RE.finditer(content):
+            tag = m.group(0)         # isolate the channel OPEN tag
+        if tag is not None:
+            cm = _CHAN_CHAT_RE.search(tag)
+            if cm:
+                chat_id = cm.group(1).decode("ascii")
+                tmatch = _CHAN_THREAD_RE.search(tag)
+                thread_id = int(tmatch.group(1)) if tmatch else None
+                return chat_id, thread_id
+    return resolve_chat_id(env), payload.get("message_thread_id")
 
 
 # ------------------------------------------------------------------ renderer
@@ -1058,6 +1162,89 @@ def md_to_blocks(md: str, _sanitize: bool = True) -> list:
     return blocks
 
 
+# ------------------------------------------------------------------ hybrid split
+def split_code_segments(md: str) -> list:
+    """Split markdown into ORDERED segments for the hybrid renderer:
+      ('code', lang, body)  — a fenced code block (``` or ~~~)
+      ('rich', markdown)    — everything else (prose/tables/lists/…)
+    Order is preserved. Fence detection mirrors parse_fence(): >=3 backticks
+    or tildes, up to 3 leading spaces, longer-outer-fence nesting (an inner
+    ``` inside a ```` block stays in the body), and unclosed-at-EOF auto-close.
+    The opening fence's indent is stripped from the body (CommonMark)."""
+    md = (md or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = md.split("\n")
+    n = len(lines)
+    segments: list = []
+    rich_buf: list = []
+
+    def flush_rich():
+        text = "\n".join(rich_buf).strip("\n")
+        rich_buf.clear()
+        if text.strip():
+            segments.append(("rich", text))
+
+    i = 0
+    while i < n:
+        m = FENCE_OPEN_RE.match(lines[i])
+        if m:
+            indent = len(m.group(1))
+            fence, lang = m.group(2), m.group(3)
+            close_re = re.compile(
+                r"^ {0,3}" + re.escape(fence[0]) + "{%d,}\\s*$" % len(fence))
+
+            def dd(l):
+                k = 0
+                while k < indent and k < len(l) and l[k] == " ":
+                    k += 1
+                return l[k:]
+
+            body: list = []
+            i += 1
+            while i < n:
+                cl = dd(lines[i])
+                if close_re.match(cl):
+                    i += 1
+                    break
+                body.append(cl)
+                i += 1
+            flush_rich()
+            segments.append(("code", (lang or "").strip(), "\n".join(body)))
+            continue
+        rich_buf.append(lines[i])
+        i += 1
+    flush_rich()
+    return segments
+
+
+def split_rich(md: str, limit: int = RICH_LIMIT) -> list[str]:
+    """Chunk a rich segment on paragraph (\\n\\n) boundaries when it exceeds
+    the UTF-8 byte limit. Rare — almost every segment fits in one message. A
+    single paragraph wider than the limit is hard-split as a last resort."""
+    if u8len(md) <= limit:
+        return [md]
+    parts: list = []
+    cur: list = []
+    curw = 0
+    for para in md.split("\n\n"):
+        pw = u8len(para)
+        if pw > limit:
+            if cur:
+                parts.append("\n\n".join(cur))
+                cur, curw = [], 0
+            parts.extend(u8_hard_split(para, limit))
+            continue
+        add = pw + (2 if cur else 0)
+        if curw + add > limit and cur:
+            parts.append("\n\n".join(cur))
+            cur, curw = [], 0
+            add = pw
+        cur.append(para)
+        curw += add
+    if cur:
+        parts.append("\n\n".join(cur))
+    return parts if parts else [md]
+
+
 # ------------------------------------------------------------------ chunker
 def _entities(s: str) -> int:
     return len(OPEN_TAG_RE.findall(s))
@@ -1277,11 +1464,48 @@ def telegram_send(chunk_html: str, cfg: Cfg, plain: bool = False) -> SendResult:
         opener = urllib.request.build_opener()
     params = {"chat_id": cfg.chat_id, "text": chunk_html,
               "link_preview_options": '{"is_disabled":true}'}
+    if getattr(cfg, "thread_id", None) is not None:
+        params["message_thread_id"] = str(cfg.thread_id)   # reply into topic
     if not plain:
         params["parse_mode"] = "HTML"
     body = urllib.parse.urlencode(params).encode("utf-8")
     req = urllib.request.Request(API_URL_TMPL.format(token=cfg.token),
                                  data=body)
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if data.get("ok"):
+            return SendResult(True, 200, "",
+                              (data.get("result") or {}).get("message_id"))
+        return SendResult(False, 200, str(data.get("description", "")))
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            data = {}
+        return SendResult(False, e.code, str(data.get("description", "")),
+                          retry_after=(data.get("parameters") or {})
+                          .get("retry_after"))
+    except Exception as e:
+        return SendResult(False, None, redact(repr(e)))
+
+
+def telegram_send_rich(markdown: str, cfg: Cfg, thread_id=None) -> SendResult:
+    """Rich path (Bot API 10.1): POST sendRichMessage with an InputRichMessage
+    carrying native Markdown. Mirrors telegram_send()'s urllib+ProxyHandler
+    transport. NEVER prints/logs the token (only redact()-ed on exception)."""
+    if cfg.proxy:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+            {"http": cfg.proxy, "https": cfg.proxy}))
+    else:
+        opener = urllib.request.build_opener()
+    payload = {"chat_id": cfg.chat_id, "rich_message": {"markdown": markdown}}
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        RICH_API_URL_TMPL.format(token=cfg.token), data=body,
+        headers={"Content-Type": "application/json"})
     try:
         with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -1390,12 +1614,103 @@ def deliver(chunks, cfg, send_func, session_id, start):
     return delivered
 
 
+def _deliver_rich_segment(md_seg, cfg, send_func, rich_send_func,
+                          session_id, start, thread_id, prefix):
+    """Deliver ONE rich segment via sendRichMessage (chunked on paragraph
+    boundaries past RICH_LIMIT). If any rich POST is rejected (non-200 /
+    ok=false), fall back to the EXISTING md->HTML converter path for the
+    whole segment so delivery never fails. Returns True iff delivered."""
+    head = (prefix + "\n" + md_seg) if prefix else md_seg
+    parts = split_rich(head)
+    for idx, part in enumerate(parts):
+        if time.monotonic() - start > DEADLINE_S:
+            log("ERROR", "deadline-abort in rich segment")
+            _spool_chunk(session_id, cfg, "deadline-rich", part)
+            return False
+        r = rich_send_func(part, cfg, thread_id)
+        if r.ok:
+            log("INFO", "sent rich part %d/%d u8=%d message_id=%s"
+                % (idx + 1, len(parts), u8len(part), r.message_id))
+            if idx < len(parts) - 1:
+                time.sleep(PACING_S)
+            continue
+        # FALLBACK: rich rejected -> HTML converter path for this segment
+        log("WARN", "sendRichMessage failed status=%s (%s) -> HTML fallback"
+            % (r.status, redact(r.description)))
+        try:
+            chunks = chunk(md_to_blocks(md_seg), prefix, cfg.max_chunks)
+        except Exception:
+            log("WARN", "rich-fallback renderer crash: %s"
+                % redact(traceback.format_exc(limit=3)))
+            chunks = [esc(p) for p in u16_hard_split(md_seg, 2000)]
+        if not chunks or not strip_tags("".join(chunks)).strip():
+            return True                # nothing renderable — treat as done
+        delivered = deliver(chunks, cfg, send_func, session_id, start)
+        return delivered == len(chunks)
+    return True
+
+
+def deliver_segments(segments, cfg, send_func, rich_send_func,
+                     session_id, start, thread_id=None, prefix=None):
+    """Deliver ordered rich/code segments (hybrid path):
+      rich -> sendRichMessage (HTML fallback on failure)
+      code -> HTML <pre><code> via the existing chunked HTML path.
+    The prefix (MIRROR_PREFIX / interim ⚙️) is applied to the first segment
+    that carries content. Returns True iff EVERY segment delivered — the
+    caller marks the ledger only on True (mark-after-all-segments)."""
+    first = True
+    n = len(segments)
+    for idx, seg in enumerate(segments):
+        seg_prefix = prefix if first else None
+        did_send = False
+        if seg[0] == "code":
+            _, lang, body = seg
+            chunks = chunk([render_fence(body, lang)], seg_prefix,
+                           cfg.max_chunks)
+            if chunks:
+                if deliver(chunks, cfg, send_func, session_id,
+                           start) != len(chunks):
+                    return False
+                did_send = True
+        else:
+            md_seg = seg[1]
+            if md_seg.strip():
+                if not _deliver_rich_segment(md_seg, cfg, send_func,
+                                             rich_send_func, session_id,
+                                             start, thread_id, seg_prefix):
+                    return False
+                did_send = True
+        if did_send:
+            first = False
+            if idx < n - 1:
+                time.sleep(PACING_S)
+    return True
+
+
 # ------------------------------------------------------------------ pipeline
 def _print_chunks(chunks):
     for i, c in enumerate(chunks, 1):
         print("--- chunk %d/%d u16=%d entities=%d ---"
               % (i, len(chunks), u16len(c), _entities(c)))
         print(c)
+
+
+def _print_segments(segments, prefix=None):
+    """Dry-run view of the hybrid split: '[RICH] …' / '[CODE lang] …' in
+    order. Rich segments go to sendRichMessage; code to the HTML <pre> path."""
+    if prefix:
+        print("[PREFIX] %s" % prefix)
+    for seg in segments:
+        if seg[0] == "code":
+            _, lang, body = seg
+            print("[CODE %s] u8=%d lines=%d"
+                  % (lang or "-", u8len(body), body.count("\n") + 1))
+            print(body)
+        else:
+            md_seg = seg[1]
+            print("[RICH] u8=%d parts=%d"
+                  % (u8len(md_seg), len(split_rich(md_seg))))
+            print(md_seg)
 
 
 def _fallback(payload, cfg, send_func, session_id, start, dry,
@@ -1448,11 +1763,14 @@ def _fallback(payload, cfg, send_func, session_id, start, dry,
 INTERIM_PREFIX = "⚙️"
 
 
-def _run_interim(raw, cfg, send_func, session_id, start, dry):
+def _run_interim(raw, cfg, send_func, rich_send_func, session_id, start,
+                 dry, thread_id=None):
     """v2.1 PostToolUse pass: mirror completed narration blocks as they
     happen. Never touches the Stop path. A failed delivery simply leaves
     blocks unledgered — a later pass retries them; the final answer is
-    still guaranteed by the Stop pass."""
+    still guaranteed by the Stop pass. Hybrid (cfg.rich) routes each block's
+    prose to sendRichMessage and its code to the HTML <pre> path; a block is
+    ledgered only after ALL its segments deliver."""
     tail = _tail_turn(raw)
     if isinstance(tail, Skip):
         return "interim-skip:" + tail.reason
@@ -1472,6 +1790,35 @@ def _run_interim(raw, cfg, send_func, session_id, start, dry):
             return "interim-empty"
         sent = 0
         for key, text_md in fresh:
+            if cfg.rich:
+                try:
+                    segments = split_code_segments(text_md)
+                except Exception:
+                    log("WARN", "interim splitter crash: %s -> legacy"
+                        % redact(traceback.format_exc(limit=3)))
+                    segments = None
+                if segments is not None:
+                    if not segments:
+                        if not dry:
+                            sess["keys"] = list(sess.get("keys", [])) + [key]
+                            save_state(st)
+                        continue
+                    if dry:
+                        _print_segments(segments, INTERIM_PREFIX)
+                        sent += 1
+                        continue
+                    if not deliver_segments(segments, cfg, send_func,
+                                            rich_send_func, session_id, start,
+                                            thread_id, INTERIM_PREFIX):
+                        log("WARN", "interim rich delivery failed sid=%s"
+                            % session_id[:8])
+                        break
+                    sess["keys"] = list(sess.get("keys", [])) + [key]
+                    sess["ts"] = time.time()
+                    save_state(st)
+                    sent += 1
+                    continue
+            # legacy per-block HTML path (MIRROR_RICH off / splitter crash)
             try:
                 chunks = chunk(md_to_blocks(text_md), INTERIM_PREFIX,
                                cfg.max_chunks)
@@ -1504,10 +1851,12 @@ def _run_interim(raw, cfg, send_func, session_id, start, dry):
         release_lock()
 
 
-def run(payload: dict, send_func=None, dry: bool = False) -> str:
+def run(payload: dict, send_func=None, dry: bool = False,
+        rich_send_func=None) -> str:
     """Top-level pipeline (§3). Returns a decision string for log/tests."""
     global _TOKEN
     send_func = send_func or telegram_send
+    rich_send_func = rich_send_func or telegram_send_rich
     start = time.monotonic()
     ev = payload.get("hook_event_name")
     if ev not in (None, "Stop", "PostToolUse"):
@@ -1530,35 +1879,44 @@ def run(payload: dict, send_func=None, dry: bool = False) -> str:
     proxy = (env.get("TELEGRAM_PROXY") or "").strip()
     if not proxy:
         log("WARN", "config: no proxy — attempting direct (will fail loudly)")
-    chat_id = resolve_chat_id(env)
-    if chat_id is None:
-        if dry:
-            chat_id = "0"
-        else:
-            return "no-chat-id"
     try:
         max_chunks = int(env.get("MIRROR_MAX_CHUNKS") or MAX_CHUNKS)
     except (TypeError, ValueError):
         max_chunks = MAX_CHUNKS
-    cfg = Cfg(token=token, proxy=proxy, chat_id=chat_id,
-              prefix=(env.get("MIRROR_PREFIX") or "").strip() or None,
-              max_chunks=max_chunks,
-              force=str(env.get("MIRROR_FORCE", "")).strip() == "1")
+    # MIRROR_RICH: hybrid sendRichMessage path (default ON when key absent).
+    rich_on = str(env.get("MIRROR_RICH", "1")).strip().lower() \
+        not in ("0", "false", "off", "no")
     session_id = str(payload.get("session_id") or "unknown")
+    # Read the transcript tail FIRST — reply-to-origin routing needs it.
     tp = norm_path(str(payload.get("transcript_path") or ""))
     raw = None
     if tp:
         try:
             with open(tp, "rb") as f:
-                # Only the tail matters (gate substring + last-turn parse).
-                # Bounding the read keeps peak memory flat on huge, ever-growing
-                # transcripts instead of loading the whole file every tool call.
+                # Only the tail matters (gate substring + last-turn parse +
+                # reply-to-origin tag). Bounding the read keeps peak memory
+                # flat on huge, ever-growing transcripts.
                 f.seek(0, os.SEEK_END)
                 size = f.tell()
                 f.seek(size - TAIL_READ_BYTES if size > TAIL_READ_BYTES else 0)
                 raw = f.read()
         except OSError as e:
             log("WARN", "transcript unreadable: %r" % (e,))
+    # Reply-to-origin: destination = chat_id (+ topic) of THIS turn's inbound
+    # channel message; fall back to MIRROR_CHAT_ID/access.json (+ payload
+    # thread) when the tail has no inbound tag.
+    chat_id, thread_id = resolve_destination(raw, payload, env)
+    if chat_id is None:
+        if dry:
+            chat_id = "0"
+        else:
+            log("ERROR", "config: no destination chat_id")
+            return "no-chat-id"
+    cfg = Cfg(token=token, proxy=proxy, chat_id=chat_id,
+              prefix=(env.get("MIRROR_PREFIX") or "").strip() or None,
+              max_chunks=max_chunks,
+              force=str(env.get("MIRROR_FORCE", "")).strip() == "1",
+              rich=rich_on, thread_id=thread_id)
     if raw is None:
         if ev == "PostToolUse":
             return "interim-skip:no-transcript"
@@ -1567,9 +1925,12 @@ def run(payload: dict, send_func=None, dry: bool = False) -> str:
         log("DEBUG", "gate-no-channel sid=%s" % session_id[:8])
         return "gate-no-channel"
     if ev == "PostToolUse":
-        decision = _run_interim(raw, cfg, send_func, session_id, start, dry)
+        decision = _run_interim(raw, cfg, send_func, rich_send_func,
+                                session_id, start, dry, cfg.thread_id)
         del raw
         return decision
+    if dry:
+        print("[DEST chat_id=%s thread_id=%s]" % (cfg.chat_id, cfg.thread_id))
     res = extract_turn(raw)
     del raw
     if isinstance(res, Skip):
@@ -1597,6 +1958,39 @@ def run(payload: dict, send_func=None, dry: bool = False) -> str:
             return "idempotent"
         text_md = "\n\n".join(t for _, t in items).strip()
         new_keys = [k for k, _ in items]
+
+        if cfg.rich:
+            # HYBRID: split into ordered rich/code segments. Prose -> native
+            # sendRichMessage (HTML fallback on failure); code -> HTML <pre>.
+            # Ledger the whole turn only after EVERY segment delivers.
+            try:
+                segments = split_code_segments(text_md)
+            except Exception:
+                log("WARN", "splitter crash: %s — legacy HTML path"
+                    % redact(traceback.format_exc(limit=3)))
+                segments = None
+            if segments is not None:
+                if not segments:
+                    return "empty-render"
+                if dry:
+                    _print_segments(segments, cfg.prefix)
+                    return "mirror-dry"
+                ok = deliver_segments(segments, cfg, send_func, rich_send_func,
+                                      session_id, start, cfg.thread_id,
+                                      cfg.prefix)
+                if ok:
+                    sess["keys"] = list(sess.get("keys", [])) + new_keys
+                    sess["ts"] = time.time()
+                    save_state(st)
+                    log("INFO", "sid=%s decision=mirror-rich segments=%d "
+                        "chars=%d ms=%d"
+                        % (session_id[:8], len(segments), len(text_md),
+                           int((time.monotonic() - start) * 1000)))
+                    return "mirror"
+                log("ERROR", "sid=%s hybrid delivery incomplete — "
+                    "keys unmarked (retry next pass)" % session_id[:8])
+                return "mirror-failed"
+
         plain_fb = False
         try:
             chunks = chunk(md_to_blocks(text_md), cfg.prefix, cfg.max_chunks)

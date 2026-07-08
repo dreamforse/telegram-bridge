@@ -586,10 +586,12 @@ def U(content, **kw):
     return o
 
 
-def CH(text="привет", **kw):
+def CH(text="привет", chat_id="111111111", thread_id=None, **kw):
+    tid = ('message_thread_id="%s" ' % thread_id) if thread_id is not None \
+        else ""
     content = ('<channel source="plugin:ozon-bridge:ozon-bridge" '
-               'chat_id="111111111" message_id="5" user="the owner" ts="1">'
-               '%s</channel>' % text)
+               'chat_id="%s" message_id="5" %suser="the owner" ts="1">'
+               '%s</channel>' % (chat_id, tid, text))
     return U(content, isMeta=True, origin={"kind": "channel"}, **kw)
 
 
@@ -808,11 +810,16 @@ class RunBase(unittest.TestCase):
         tm._TOKEN = None
         shutil.rmtree(self.dir, ignore_errors=True)
 
+    # Base env pins the LEGACY (whole-message HTML) path so the pre-hybrid
+    # suite keeps asserting HTML-sender behavior unchanged. Hybrid tests use
+    # RichBase (MIRROR_RICH=1). `extra` is appended last, so a test can flip
+    # the flag (later key wins in load_env).
     def write_env(self, extra=""):
         with open(tm.ENV_PATH, "w", encoding="utf-8") as f:
             f.write("TELEGRAM_BOT_TOKEN=%s\n"
                     "TELEGRAM_PROXY=http://127.0.0.1:10809\n"
-                    "MIRROR_CHAT_ID=111111111\n%s" % (FAKE_TOKEN, extra))
+                    "MIRROR_CHAT_ID=111111111\nMIRROR_RICH=0\n%s"
+                    % (FAKE_TOKEN, extra))
 
     def write_transcript(self, *objs):
         with open(self.transcript, "wb") as f:
@@ -1328,6 +1335,556 @@ class TestHookModeSubprocess(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout, b"")
         self.assertEqual(p.stderr, b"")
+
+
+# ============================================================ hybrid splitter
+class TestSplitter(Base):
+    def test_interleaved_order(self):
+        segs = tm.split_code_segments(
+            "вступление **b**\n\n```python\nx = 1\n```\n\nхвост *i*")
+        self.assertEqual([s[0] for s in segs], ["rich", "code", "rich"])
+        self.assertEqual(segs[0][1], "вступление **b**")
+        self.assertEqual(segs[1][1], "python")
+        self.assertEqual(segs[1][2], "x = 1")
+        self.assertEqual(segs[2][1], "хвост *i*")
+
+    def test_tilde_fence(self):
+        segs = tm.split_code_segments("до\n\n~~~js\nlet a=1;\n~~~\n\nпосле")
+        self.assertEqual([s[0] for s in segs], ["rich", "code", "rich"])
+        self.assertEqual(segs[1][1], "js")
+        self.assertEqual(segs[1][2], "let a=1;")
+
+    def test_nested_longer_outer_fence(self):
+        # inner ``` inside a ```` block stays part of the code body
+        segs = tm.split_code_segments("````\n```\ninner\n```\n````")
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], "code")
+        self.assertIn("```\ninner\n```", segs[0][2])
+
+    def test_indented_fence_dedents_body(self):
+        segs = tm.split_code_segments("  ```\n  code line\n  ```")
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], "code")
+        self.assertEqual(segs[0][2], "code line")   # opening indent stripped
+
+    def test_no_code_single_rich(self):
+        segs = tm.split_code_segments("# Заголовок\n\nтолько проза `inline`")
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], "rich")
+        self.assertIn("только проза", segs[0][1])
+
+    def test_only_code_no_rich(self):
+        segs = tm.split_code_segments("```bash\nls -la\n```")
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0][0], "code")
+        self.assertEqual(segs[0][1], "bash")
+
+    def test_two_adjacent_code_blocks(self):
+        segs = tm.split_code_segments("```\na\n```\n\n```\nb\n```")
+        self.assertEqual([s[0] for s in segs], ["code", "code"])
+
+    def test_unclosed_fence_at_eof(self):
+        segs = tm.split_code_segments("текст\n\n```py\nx = 1")
+        self.assertEqual([s[0] for s in segs], ["rich", "code"])
+        self.assertEqual(segs[1][1], "py")
+        self.assertEqual(segs[1][2], "x = 1")
+
+    def test_empty_and_whitespace(self):
+        self.assertEqual(tm.split_code_segments(""), [])
+        self.assertEqual(tm.split_code_segments("   \n\n  "), [])
+
+    def test_split_rich_under_limit(self):
+        self.assertEqual(tm.split_rich("короткий текст"), ["короткий текст"])
+
+    def test_split_rich_over_limit_paragraphs(self):
+        md = "\n\n".join("параграф %d %s" % (k, "x" * 1000)
+                         for k in range(40))
+        self.assertGreater(tm.u8len(md), tm.RICH_LIMIT)
+        parts = tm.split_rich(md)
+        self.assertGreater(len(parts), 1)
+        for p in parts:
+            self.assertLessEqual(tm.u8len(p), tm.RICH_LIMIT)
+        # visible content preserved (order + all paragraphs)
+        self.assertEqual("\n\n".join(parts), md)
+
+    def test_split_rich_single_giant_paragraph(self):
+        md = "y" * (tm.RICH_LIMIT + 5000)          # one paragraph, no \n\n
+        parts = tm.split_rich(md)
+        self.assertGreater(len(parts), 1)
+        for p in parts:
+            self.assertLessEqual(tm.u8len(p), tm.RICH_LIMIT)
+        self.assertEqual("".join(parts), md)
+
+
+# ============================================================ rich sender
+class TestRichSender(unittest.TestCase):
+    """telegram_send_rich builds a correct sendRichMessage request without
+    ever opening a socket (fake opener) and never surfaces the token."""
+
+    def test_builds_request(self):
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok":true,"result":{"message_id":77}}'
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["url"] = req.full_url
+                captured["data"] = req.data
+                captured["ctype"] = req.get_header("Content-type")
+                return FakeResp()
+
+        orig = tm.urllib.request.build_opener
+        tm.urllib.request.build_opener = lambda *a, **k: FakeOpener()
+        try:
+            cfg = tm.Cfg(token=FAKE_TOKEN, proxy="http://127.0.0.1:10809",
+                         chat_id="111111111")
+            r = tm.telegram_send_rich("# H\n\n**b**", cfg, thread_id=42)
+        finally:
+            tm.urllib.request.build_opener = orig
+        self.assertTrue(r.ok)
+        self.assertEqual(r.message_id, 77)
+        self.assertIn("sendRichMessage", captured["url"])
+        self.assertEqual(captured["ctype"], "application/json")
+        body = json.loads(captured["data"].decode("utf-8"))
+        self.assertEqual(body["chat_id"], "111111111")
+        self.assertEqual(body["rich_message"], {"markdown": "# H\n\n**b**"})
+        self.assertEqual(body["message_thread_id"], 42)
+
+    def test_no_thread_id_omitted(self):
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok":true,"result":{"message_id":1}}'
+
+        captured = {}
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["data"] = req.data
+                return FakeResp()
+
+        orig = tm.urllib.request.build_opener
+        tm.urllib.request.build_opener = lambda *a, **k: FakeOpener()
+        try:
+            cfg = tm.Cfg(token=FAKE_TOKEN, proxy="", chat_id="1")
+            tm.telegram_send_rich("plain", cfg)
+        finally:
+            tm.urllib.request.build_opener = orig
+        body = json.loads(captured["data"].decode("utf-8"))
+        self.assertNotIn("message_thread_id", body)
+
+    def test_ok_false_parsed(self):
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok":false,"description":"bad markdown"}'
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResp()
+
+        orig = tm.urllib.request.build_opener
+        tm.urllib.request.build_opener = lambda *a, **k: FakeOpener()
+        try:
+            cfg = tm.Cfg(token=FAKE_TOKEN, proxy="", chat_id="1")
+            r = tm.telegram_send_rich("x", cfg)
+        finally:
+            tm.urllib.request.build_opener = orig
+        self.assertFalse(r.ok)
+        self.assertIn("bad markdown", r.description)
+
+
+# ============================================================ hybrid run/interim
+class RichBase(RunBase):
+    """MIRROR_RICH=1 harness with BOTH senders mocked (zero network)."""
+
+    def write_env(self, extra=""):
+        with open(tm.ENV_PATH, "w", encoding="utf-8") as f:
+            f.write("TELEGRAM_BOT_TOKEN=%s\n"
+                    "TELEGRAM_PROXY=http://127.0.0.1:10809\n"
+                    "MIRROR_CHAT_ID=111111111\nMIRROR_RICH=1\n%s"
+                    % (FAKE_TOKEN, extra))
+
+    def senders(self):
+        html_calls, rich_calls = [], []
+
+        def html_send(html, cfg, plain=False):
+            html_calls.append((html, plain))
+            return tm.SendResult(True, 200, "", message_id=len(html_calls))
+
+        def rich_send(md, cfg, thread_id=None):
+            rich_calls.append((md, thread_id))
+            return tm.SendResult(True, 200, "", message_id=len(rich_calls))
+
+        return html_calls, rich_calls, html_send, rich_send
+
+
+class TestRunHybrid(RichBase):
+    def test_routing_prose_to_rich_code_to_html(self):
+        md = "Вступление **жирный**\n\n```python\nx = 1\n```\n\nхвост *i*"
+        self.write_transcript(CH(), A(T(md)))
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+        # two rich (intro, tail), one html (code)
+        self.assertEqual(len(rc), 2)
+        self.assertEqual(len(hc), 1)
+        self.assertIn("**жирный**", rc[0][0])          # raw markdown to rich
+        self.assertIn("хвост *i*", rc[1][0])
+        self.assertIn('<pre><code class="language-python">', hc[0][0])
+        self.assertIn("x = 1", hc[0][0])
+        self.assertFalse(hc[0][1])                      # HTML, not plain
+
+    def test_rich_failure_falls_back_to_html(self):
+        self.write_transcript(CH(), A(T("только **проза** без кода")))
+        hc = []
+
+        def rich_send(md, cfg, thread_id=None):
+            return tm.SendResult(False, 400, "Bad Request: rich rejected")
+
+        def html_send(html, cfg, plain=False):
+            hc.append((html, plain))
+            return tm.SendResult(True, 200, "", message_id=len(hc))
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=html_send,
+                   rich_send_func=rich_send), "mirror")
+        self.assertGreaterEqual(len(hc), 1)
+        self.assertIn("<b>проза</b>", hc[0][0])         # HTML converter used
+        self.assertIn("HTML fallback", self.read(tm.LOG_PATH))   # logged
+
+    def test_rich_over_limit_chunks_on_paragraphs(self):
+        big = "\n\n".join("параграф %d %s" % (k, "x" * 1000)
+                          for k in range(40))
+        self.write_transcript(CH(), A(T(big)))
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+        self.assertGreater(len(rc), 1)                  # split into >1 rich
+        self.assertEqual(len(hc), 0)                    # no code
+        for md, _ in rc:
+            self.assertLessEqual(len(md.encode("utf-8")), tm.RICH_LIMIT)
+
+    def test_default_rich_on_when_key_absent(self):
+        with open(tm.ENV_PATH, "w", encoding="utf-8") as f:
+            f.write("TELEGRAM_BOT_TOKEN=%s\n"
+                    "TELEGRAM_PROXY=http://127.0.0.1:10809\n"
+                    "MIRROR_CHAT_ID=111111111\n" % FAKE_TOKEN)
+        self.write_transcript(CH(), A(T("просто проза")))
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+        self.assertEqual(len(rc), 1)                    # rich path by default
+        self.assertEqual(len(hc), 0)
+
+    def test_mirror_rich_off_uses_legacy_html(self):
+        self.write_env("MIRROR_RICH=0\n")               # later key wins
+        self.write_transcript(CH(), A(T("проза **b**")))
+        calls, send = self.ok_sender()
+
+        def boom_rich(*a, **k):
+            raise AssertionError("rich sender used with MIRROR_RICH=0")
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=send, rich_send_func=boom_rich),
+            "mirror")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("<b>b</b>", calls[0][0])          # legacy HTML render
+
+    def test_thread_id_forwarded_to_rich(self):
+        # topic parsed from the inbound channel tag -> forwarded to rich send
+        self.write_transcript(CH(thread_id=555), A(T("проза")))
+        hc, rc, hs, rs = self.senders()
+        tm.run(self.payload(), send_func=hs, rich_send_func=rs)
+        self.assertEqual(rc[0][1], 555)
+
+    def test_idempotent_after_hybrid_delivery(self):
+        self.write_transcript(CH(), A(T("проза\n\n```\ncode\n```")))
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs),
+            "idempotent")
+        self.assertEqual(len(rc), 1)
+        self.assertEqual(len(hc), 1)
+
+    def test_no_mark_on_partial_failure_then_retry(self):
+        # rich ok, code (HTML) fails -> whole turn unledgered -> retry works
+        self.write_transcript(CH(), A(T("проза один\n\n```\ncode\n```")))
+
+        def rich_ok(md, cfg, thread_id=None):
+            return tm.SendResult(True, 200, "", 1)
+
+        orig_sleep = time.sleep
+        tm.time.sleep = lambda s: None
+        try:
+            def html_fail(html, cfg, plain=False):
+                return tm.SendResult(False, 500, "server error")
+
+            self.assertEqual(
+                tm.run(self.payload(), send_func=html_fail,
+                       rich_send_func=rich_ok), "mirror-failed")
+        finally:
+            tm.time.sleep = orig_sleep
+        st = self.read(tm.STATE_PATH)
+        self.assertNotIn("a1#0", st)                    # keys NOT marked
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+
+    def test_dry_run_prints_rich_and_code_segments(self):
+        self.write_transcript(CH(), A(T("проза\n\n```python\nx=1\n```")))
+        buf = io.StringIO()
+
+        def boom(*a, **k):
+            raise AssertionError("send called in dry-run")
+
+        with contextlib.redirect_stdout(buf):
+            dec = tm.run(self.payload(), send_func=boom, rich_send_func=boom,
+                         dry=True)
+        self.assertEqual(dec, "mirror-dry")
+        out = buf.getvalue()
+        self.assertIn("[RICH]", out)
+        self.assertIn("[CODE python]", out)
+        # order preserved: rich header appears before the code header
+        self.assertLess(out.index("[RICH]"), out.index("[CODE python]"))
+        self.assertIn("проза", out)
+        self.assertIn("x=1", out)
+
+
+class TestInterimRich(RichBase):
+    def test_interim_hybrid_routing(self):
+        self.write_transcript(
+            CH("задача"),
+            A(T("смотрю логи\n\n```\ntail -f x\n```"), uuid="a1"),
+            A(TU("Bash", command="ls"), uuid="a2"),
+            A(T("финальный ответ"), uuid="a5"),
+        )
+        hc, rc, hs, rs = self.senders()
+        dec = tm.run(self.payload(hook_event_name="PostToolUse"),
+                     send_func=hs, rich_send_func=rs)
+        self.assertEqual(dec, "interim")
+        self.assertTrue(any("смотрю логи" in m for m, _ in rc))
+        self.assertIn(tm.INTERIM_PREFIX, rc[0][0])       # ⚙️ on first rich
+        self.assertTrue(any("tail -f x" in h for h, _ in hc))
+        self.assertTrue(all("финальный ответ" not in m for m, _ in rc))
+
+    def test_interim_rich_idempotent_then_stop(self):
+        turn = [
+            CH("задача"),
+            A(T("нарация раз"), uuid="a1"),
+            A(TU("Bash", command="ls"), uuid="a2"),
+            A(T("финал"), uuid="a5"),
+        ]
+        self.write_transcript(*turn)
+        hc, rc, hs, rs = self.senders()
+        self.assertEqual(
+            tm.run(self.payload(hook_event_name="PostToolUse"),
+                   send_func=hs, rich_send_func=rs), "interim")
+        self.assertEqual(
+            tm.run(self.payload(hook_event_name="PostToolUse"),
+                   send_func=hs, rich_send_func=rs), "interim-empty")
+        n_rich = len(rc)
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=rs), "mirror")
+        # Stop pass delivered the final answer as a NEW rich message
+        self.assertIn("финал", rc[-1][0])
+        self.assertGreater(len(rc), n_rich)
+
+
+# ============================================================ reply-to-origin
+class TestDestination(Base):
+    """resolve_destination(raw, payload, env) parses the LAST inbound channel
+    tag from the JSONL bytes (escaped quotes) and returns (chat_id, thread)."""
+
+    def test_group_negative_chat_id(self):
+        raw = jsonl(CH(chat_id="-1001111111111"), A(T("ответ")))
+        cid, tid = tm.resolve_destination(
+            raw, {}, {"MIRROR_CHAT_ID": "111111111"})
+        self.assertEqual(cid, "-1001111111111")       # group wins over env
+        self.assertIsNone(tid)
+
+    def test_dm_positive_chat_id(self):
+        raw = jsonl(CH(chat_id="111111111"), A(T("ответ")))
+        cid, tid = tm.resolve_destination(raw, {}, {"MIRROR_CHAT_ID": "999"})
+        self.assertEqual(cid, "111111111")
+        self.assertIsNone(tid)
+
+    def test_thread_id_parsed(self):
+        raw = jsonl(CH(chat_id="-100777", thread_id=88), A(T("ответ")))
+        cid, tid = tm.resolve_destination(raw, {}, {})
+        self.assertEqual(cid, "-100777")
+        self.assertEqual(tid, 88)
+
+    def test_last_inbound_wins(self):
+        # two inbound messages in the tail -> the MOST RECENT is the target
+        raw = jsonl(CH(chat_id="-100111", uuid="u1"), A(T("a"), uuid="a1"),
+                    CH(chat_id="-100222", uuid="u2"), A(T("b"), uuid="a2"))
+        cid, _ = tm.resolve_destination(raw, {}, {})
+        self.assertEqual(cid, "-100222")
+
+    def test_assistant_echoed_tag_never_hijacks(self):
+        # a LATER assistant message literally reproduces a channel tag with a
+        # bogus chat_id -> routing must stay on the real prior inbound.
+        echo = ('вот пример: <channel source="plugin:ozon-bridge:ozon-bridge" '
+                'chat_id="999999" message_id="1">образец</channel> — конец')
+        raw = jsonl(CH(chat_id="-100333", uuid="u1"),
+                    A(T(echo), uuid="a1"))
+        cid, _ = tm.resolve_destination(raw, {}, {"MIRROR_CHAT_ID": "111"})
+        self.assertEqual(cid, "-100333")
+        self.assertNotEqual(cid, "999999")
+
+    def test_assistant_echo_only_falls_back(self):
+        # ONLY an assistant echo, no genuine inbound -> fallback, not the echo
+        echo = ('<channel source="plugin:ozon-bridge:ozon-bridge" '
+                'chat_id="999999">образец</channel>')
+        raw = jsonl(U("консоль"), A(T(echo), uuid="a1"))
+        cid, _ = tm.resolve_destination(raw, {}, {"MIRROR_CHAT_ID": "111"})
+        self.assertEqual(cid, "111")
+        self.assertNotEqual(cid, "999999")
+
+    def test_no_tag_falls_back_to_mirror_chat_id(self):
+        raw = jsonl(U("консольный ввод"), A(T("ответ")))   # no channel tag
+        cid, tid = tm.resolve_destination(
+            raw, {"message_thread_id": 9}, {"MIRROR_CHAT_ID": "555"})
+        self.assertEqual(cid, "555")                   # env fallback
+        self.assertEqual(tid, 9)                        # payload thread
+
+    def test_no_raw_falls_back(self):
+        cid, tid = tm.resolve_destination(None, {}, {"MIRROR_CHAT_ID": "42"})
+        self.assertEqual(cid, "42")
+        self.assertIsNone(tid)
+
+
+class TestRunReplyToOrigin(RichBase):
+    def test_run_replies_to_group_not_mirror_chat_id(self):
+        # env MIRROR_CHAT_ID=111111111, but inbound came from a group
+        self.write_transcript(CH(chat_id="-1001111111111"), A(T("проза")))
+        seen = {}
+
+        def html_send(html, cfg, plain=False):
+            seen["html_chat"] = cfg.chat_id
+            return tm.SendResult(True, 200, "", 1)
+
+        def rich_send(md, cfg, thread_id=None):
+            seen["rich_chat"] = cfg.chat_id
+            seen["rich_thread"] = thread_id
+            return tm.SendResult(True, 200, "", 1)
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=html_send,
+                   rich_send_func=rich_send), "mirror")
+        self.assertEqual(seen["rich_chat"], "-1001111111111")
+        self.assertIsNone(seen["rich_thread"])
+
+    def test_run_replies_to_dm(self):
+        self.write_transcript(CH(chat_id="111111111"), A(T("проза")))
+        seen = {}
+
+        def rich_send(md, cfg, thread_id=None):
+            seen["chat"] = cfg.chat_id
+            return tm.SendResult(True, 200, "", 1)
+
+        tm.run(self.payload(), send_func=self.senders()[2],
+               rich_send_func=rich_send)
+        self.assertEqual(seen["chat"], "111111111")
+
+    def test_thread_flows_to_rich_and_html(self):
+        # a topic in the tag reaches BOTH senders (rich param + cfg.thread_id
+        # read by the HTML/code path)
+        self.write_transcript(
+            CH(chat_id="-100999", thread_id=7),
+            A(T("проза\n\n```\ncode\n```")))
+        seen = {}
+
+        def html_send(html, cfg, plain=False):
+            seen["html_chat"] = cfg.chat_id
+            seen["html_thread"] = cfg.thread_id
+            return tm.SendResult(True, 200, "", 1)
+
+        def rich_send(md, cfg, thread_id=None):
+            seen["rich_thread"] = thread_id
+            return tm.SendResult(True, 200, "", 1)
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=html_send,
+                   rich_send_func=rich_send), "mirror")
+        self.assertEqual(seen["rich_thread"], 7)        # rich param
+        self.assertEqual(seen["html_chat"], "-100999")  # code segment dest
+        self.assertEqual(seen["html_thread"], 7)        # HTML path topic
+
+    def test_interim_replies_to_origin(self):
+        self.write_transcript(
+            CH(chat_id="-100555", thread_id=3),
+            A(T("нарация раз"), uuid="a1"),
+            A(TU("Bash", command="ls"), uuid="a2"),
+            A(T("финал"), uuid="a5"),
+        )
+        seen = {}
+
+        def rich_send(md, cfg, thread_id=None):
+            seen["chat"] = cfg.chat_id
+            seen["thread"] = thread_id
+            return tm.SendResult(True, 200, "", 1)
+
+        dec = tm.run(self.payload(hook_event_name="PostToolUse"),
+                     send_func=self.senders()[2], rich_send_func=rich_send)
+        self.assertEqual(dec, "interim")
+        self.assertEqual(seen["chat"], "-100555")
+        self.assertEqual(seen["thread"], 3)
+
+    def test_run_ignores_assistant_echoed_tag(self):
+        # end-to-end: assistant trailing text quotes a literal channel tag with
+        # a bogus chat_id -> mirror still routes to the real inbound group.
+        echo = ('готово, см пример '
+                '<channel source="plugin:ozon-bridge:ozon-bridge" '
+                'chat_id="999999">x</channel> — конец')
+        self.write_transcript(CH(chat_id="-1001111111111"), A(T(echo)))
+        seen = {}
+
+        def rich_send(md, cfg, thread_id=None):
+            seen["chat"] = cfg.chat_id
+            return tm.SendResult(True, 200, "", 1)
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=self.senders()[2],
+                   rich_send_func=rich_send), "mirror")
+        self.assertEqual(seen["chat"], "-1001111111111")
+
+    def test_no_inbound_tag_run_falls_back(self):
+        # missing transcript -> resolve_destination falls back to
+        # MIRROR_CHAT_ID (env) + payload thread; _fallback delivers there.
+        self.write_env("MIRROR_RICH=0\nMIRROR_FORCE=1\n")
+        p = self.payload(
+            transcript_path=os.path.join(self.dir, "nope.jsonl"),
+            last_assistant_message="fallback prose")
+        seen = {}
+
+        def send(html, cfg, plain=False):
+            seen["chat"] = cfg.chat_id
+            return tm.SendResult(True, 200, "", 1)
+
+        self.assertEqual(tm.run(p, send_func=send), "mirror-fallback")
+        self.assertEqual(seen["chat"], "111111111")     # env fallback
 
 
 if __name__ == "__main__":
