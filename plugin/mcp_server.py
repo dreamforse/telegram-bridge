@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from contextlib import suppress
@@ -551,6 +552,56 @@ def _is_owner(message: types.Message) -> bool:
 
 STOP_FLAG = mcp_access.STATE_DIR / "stop.flag"
 
+# ---------------------------------------------------------------------------
+# Poller singleton lock — prevents the 409 storm.
+# Every /plugin reconnect spawns a fresh mcp_server; old instances sometimes
+# survive (host keeps their stdin open) and keep long-polling the same bot
+# token -> Telegram 409 Conflict -> flaky delivery. Rule: NEWEST instance
+# wins. On startup we kill the previous lock-holder; on 409 an instance that
+# no longer owns the lock exits itself.
+# ---------------------------------------------------------------------------
+
+POLLER_LOCK = mcp_access.STATE_DIR / "poller.lock"
+
+
+def _pid_is_python(pid: int) -> bool:
+    """True if pid is alive and is a python process (identity check before kill)."""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        return "python" in out.lower()
+    except Exception:
+        return False
+
+
+def _acquire_poller_lock() -> None:
+    """Take over polling for this bot: kill the previous holder, write our pid."""
+    try:
+        if POLLER_LOCK.exists():
+            old_pid = int(json.loads(POLLER_LOCK.read_text()).get("pid", 0))
+            if old_pid and old_pid != os.getpid() and _pid_is_python(old_pid):
+                logger.warning(
+                    "Poller singleton: killing stale instance pid=%s", old_pid
+                )
+                with suppress(Exception):
+                    os.kill(old_pid, signal.SIGTERM)
+                time.sleep(1.5)
+    except Exception as exc:
+        logger.warning("Poller lock check failed: %r", exc)
+    with suppress(Exception):
+        POLLER_LOCK.write_text(
+            json.dumps({"pid": os.getpid(), "started": time.time()})
+        )
+
+
+def _poller_lock_owner() -> int:
+    try:
+        return int(json.loads(POLLER_LOCK.read_text()).get("pid", 0))
+    except Exception:
+        return 0
+
 
 @dp.message(Command("stop"))
 async def cmd_stop(message: types.Message) -> None:
@@ -1066,6 +1117,8 @@ async def main() -> None:
         # Start bot polling and MCP server concurrently
         async def run_bot() -> None:
             global bot_username
+            # Singleton: kill any stale poller of this bot, claim the lock.
+            _acquire_poller_lock()
             # Get bot info
             me = await bot.get_me()
             bot_username = me.username or ""
@@ -1093,6 +1146,15 @@ async def main() -> None:
                 except Exception as exc:
                     exc_str = str(exc)
                     if "409" in exc_str or "Conflict" in exc_str:
+                        # Self-heal: if a newer instance took the lock, WE are
+                        # the stale one — exit instead of fighting for updates.
+                        owner = _poller_lock_owner()
+                        if owner and owner != os.getpid():
+                            logger.warning(
+                                "409 + lock owned by newer pid=%s — exiting "
+                                "this stale instance", owner
+                            )
+                            os._exit(0)
                         delay = min(1.0 * attempt, 15.0)
                         if attempt == 1:
                             logger.warning(
