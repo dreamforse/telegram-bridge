@@ -705,6 +705,35 @@ async def _handle_inbound(
     assert isinstance(result, mcp_access.GateDeliver)
     access = result.access
 
+    # Group mention-gating (DMs unaffected). When the group's require_mention is
+    # True, only deliver messages that address the orchestrator — text matching
+    # any access.mention_patterns entry (case-insensitive regex, literal-substring
+    # fallback for invalid regex) OR @<bot_username>. Fail-open: if there is no
+    # configured way to be mentioned (no patterns AND no bot_username), deliver.
+    if chat_type in ("group", "supergroup"):
+        policy = access.groups.get(chat_id)
+        if policy and policy.require_mention:
+            haystack = message.text or message.caption or ""
+            patterns = list(access.mention_patterns)
+            addressed = False
+            for pat in patterns:
+                try:
+                    if re.search(pat, haystack, re.IGNORECASE):
+                        addressed = True
+                        break
+                except re.error:
+                    if pat.lower() in haystack.lower():
+                        addressed = True
+                        break
+            if not addressed and bot_username and (
+                f"@{bot_username}".lower() in haystack.lower()
+            ):
+                addressed = True
+            no_mention_config = not patterns and not bot_username
+            if not addressed and not no_mention_config:
+                logger.debug(">>> group: no orchestrator mention, dropped")
+                return
+
     # Permission-reply intercept
     perm_match = mcp_access.PERMISSION_REPLY_RE.match(text)
     if perm_match:
@@ -748,6 +777,10 @@ async def _handle_inbound(
             message.date.timestamp(), tz=timezone.utc
         ).isoformat() if message.date else datetime.now(tz=timezone.utc).isoformat(),
     }
+    # Forum topic: include the thread id so a reply can target the same topic.
+    # Only when the message is genuinely a topic message (not General/DM).
+    if message.is_topic_message and message.message_thread_id is not None:
+        meta["message_thread_id"] = str(message.message_thread_id)
     if image_path:
         meta["image_path"] = str(image_path)
     if attachment:
