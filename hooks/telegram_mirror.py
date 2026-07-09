@@ -20,7 +20,10 @@ import urllib.parse
 import urllib.request
 
 # ------------------------------------------------------------------ constants
-CHANNEL_DIR = r"C:\Users\user\.claude\channels\ozon-bridge"
+# Per-agent instances: the launching `claude` process exports OZON_BRIDGE_STATE_DIR
+# and every child (MCP server + these hooks) inherits it; default = the original channel.
+CHANNEL_DIR = (os.environ.get("OZON_BRIDGE_STATE_DIR", "").strip()
+               or r"C:\Users\user\.claude\channels\ozon-bridge")
 ENV_PATH    = CHANNEL_DIR + r"\.env"
 ACCESS_PATH = CHANNEL_DIR + r"\access.json"
 KILL_SWITCH = CHANNEL_DIR + r"\mirror.off"

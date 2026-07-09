@@ -12,9 +12,9 @@ import os
 import sys
 import time
 
-FLAG = os.path.join(
-    os.path.expanduser("~"), ".claude", "channels", "ozon-bridge", "stop.flag"
-)
+_BASE = (os.environ.get("OZON_BRIDGE_STATE_DIR", "").strip()
+         or os.path.join(os.path.expanduser("~"), ".claude", "channels", "ozon-bridge"))
+FLAG = os.path.join(_BASE, "stop.flag")
 MAX_AGE_S = 600  # ignore stale flags
 
 
