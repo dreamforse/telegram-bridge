@@ -1,4 +1,4 @@
-# ozon-bridge
+# telegram-bridge
 
 Telegram ↔ Claude Code мост: MCP-плагин канала + зеркальные hooks. Превращает
 Telegram-бота в полноценный пульт управления сессией Claude Code.
