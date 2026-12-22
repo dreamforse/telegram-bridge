@@ -1631,6 +1631,51 @@ class T(unittest.TestCase):
         self.addCleanup(hub.HUBS.remove, again)
         self.assertEqual((again.st["offset"], again.kept), (500000003, 500000003))
 
+    def test_a_save_during_the_request_is_not_a_restart_of_the_ids(self):
+        import copy
+        import threading
+        h = self.real_hub(state='{"offset": 41}')
+        self.fake_time()
+        updates, during = [{"update_id": n, "message": self.msg(n, text="m%d" % n)} for n in (41, 42)], []
+
+        def net(m, p):
+            got = [copy.deepcopy(u) for u in updates if u["update_id"] >= p["offset"]]
+            if during:
+                during.pop()()
+            return {"ok": True, "result": got}
+        self.net = net
+        held, go = threading.Event(), threading.Event()
+        t = threading.Thread(target=lambda: hub.LOCK.acquire() and (held.set(), go.wait(10), h.save(), hub.LOCK.release()))
+        t.start()
+        held.wait(5)
+        h.poll()                                             # taken, but not written: the lock is held
+        self.assertEqual((h.st["offset"], h.kept), (43, 41))
+        during.append(lambda: (go.set(), t.join(10)))        # the holder writes the state while the request is on its way
+        h.poll()
+        h.poll()
+        self.assertEqual([p["offset"] for _, p in self.calls], [41, 41, 43])
+        self.assertEqual([u["message"]["text"] for u in h.st["work"]], ["m41", "m42"])
+
+    def test_a_slow_save_does_not_bring_the_old_ids_back(self):
+        import copy
+        import threading
+        from unittest import mock
+        h = self.real_hub(state='{"offset": 900000000}')
+        self.fake_time()
+        update = {"update_id": 500000001, "message": self.msg(1, text="new")}
+        self.net = lambda m, p: {"ok": True, "result": [copy.deepcopy(update)] if p["offset"] != 500000002 else []}
+        h.st["known"], writing, go, fsync = ["s", "x"], threading.Event(), threading.Event(), os.fsync
+        with mock.patch.object(hub.os, "fsync", lambda fd: (writing.set(), go.wait(0.5), fsync(fd))):
+            t = threading.Thread(target=h.save)              # the old offset is already in its text
+            t.start()
+            self.assertTrue(writing.wait(5))
+            h.poll()                                         # the ids start again meanwhile
+            go.set()
+            t.join(10)
+        h.poll(), h.poll()
+        self.assertEqual([u["message"]["text"] for u in h.st["work"]], ["new"])
+        self.assertEqual((h.kept, h.stored()["offset"]), (500000002, 500000002))
+
     def test_settings_without_a_session(self):
         h = self.owner_hub("HUB_PERMISSION_MODE=plan\n")
         h.on_callback({"from": {"id": 1}, "data": "opt:8:mode:bypassPermissions"})

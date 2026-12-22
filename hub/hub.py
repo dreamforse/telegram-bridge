@@ -3126,15 +3126,17 @@ class Hub(Groups):
 
     def poll(self):
         """One getUpdates. Telegram deletes the updates before the offset, so only what is on the disk is confirmed; the others come again."""
-        r = self.api("getUpdates", offset=self.kept, timeout=25,
+        asked = self.kept                    # save() of another thread can raise it during the request
+        r = self.api("getUpdates", offset=asked, timeout=25,
                      allowed_updates=["message", "edited_message", "callback_query", "stopped_message_generation", "my_chat_member"])
         if r.get("ok"):
-            low = min([u["update_id"] for u in r["result"]], default=self.kept)
-            if low < self.kept:              # new numbers: after a quiet week or for another bot
-                for u in self.st["work"] + [self.st.get("doing") or {}]:
-                    u.pop("update_id", None)         # the old ones must not raise the offset after a restart
-                self.log("update ids start again", self.kept, "->", low)
-                self.st["offset"] = self.kept = low
+            low = min([u["update_id"] for u in r["result"]], default=asked)
+            if low < asked:                  # new numbers: after a quiet week or for another bot
+                with self.lock:              # a save() in progress would bring the old offset back
+                    for u in self.st["work"] + [self.st.get("doing") or {}]:
+                        u.pop("update_id", None)     # the old ones must not raise the offset after a restart
+                    self.st["offset"] = self.kept = low
+                self.log("update ids start again", asked, "->", low)
             new = [u for u in r["result"] if u["update_id"] >= self.st["offset"]]
             for u in new:
                 self.receive(u)
