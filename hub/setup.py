@@ -51,8 +51,11 @@ def main():
     print("Бот: @%s\n\nКак показывать сессии?\n  1. Темы: у каждой сессии своя тема в личке с ботом"
           "\n  2. Один чат: сессию выбирает команда /chats" % me["result"]["username"])
     single = input("Выбор [1]: ").strip() == "2"
-    if not single and not me["result"].get("has_topics_enabled"):
-        print("Включите у бота Threaded Mode: @BotFather → Bot Settings. Без него темы не создаются.")
+    while not single and not (me.get("result") or {}).get("has_topics_enabled"):
+        print("Без Threaded Mode темы не создаются. Включите его: @BotFather → Bot Settings → Threaded Mode, "
+              "и выключите «Disallow users to create new threads».")
+        single = input("Enter — проверить ещё раз, 2 — один чат: ").strip() == "2"
+        me = api(token, proxy, "getMe")
     cwd = input("Папка для новых сессий [%s]: " % os.path.expanduser("~")).strip() or os.path.expanduser("~")
     if not os.path.isdir(cwd):
         sys.exit("Нет такой папки: " + cwd)

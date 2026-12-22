@@ -47,6 +47,39 @@ def clean(text, limit=3000):
     return "> " + text.replace("@", "@ ").replace("\n", "\n> ")
 
 
+def rich_plain(b):
+    """Rich text or a block of a rich message -> plain text."""
+    if isinstance(b, list):
+        return "".join(rich_plain(x) for x in b)
+    if not isinstance(b, dict):
+        return str(b or "")
+    kind, inner = b.get("type"), lambda x: "\n".join(rich_plain(y) for y in x.get("blocks") or [])
+    if kind == "list":
+        text = "\n".join("%s %s" % (x.get("label") or "-", inner(x)) for x in b.get("items") or [])
+    elif kind == "table":
+        text = "\n".join(" | ".join(rich_plain(x.get("text")) for x in row) for row in b.get("cells") or [])
+    elif "blocks" in b:
+        text = "\n".join(x for x in (rich_plain(b.get("summary")), inner(b)) if x)
+    else:
+        text = rich_plain(b.get("text") or b.get("alternative_text") or b.get("expression") or b.get("button"))
+        if kind == "url" and b.get("url") != text:
+            text += " (%s)" % b.get("url")
+        elif not text and kind in b and kind != "buttons":
+            text = "[%s]" % kind             # a picture or a file
+    return "\n".join(x for x in (text, rich_plain(b.get("caption"))) if x)
+
+
+def plain(m):
+    """Text of a message of any kind."""
+    return (m.get("text") or m.get("caption") or "\n".join(rich_plain(b) for b in (m.get("rich_message") or {}).get("blocks") or [])).strip()
+
+
+def author(origin):
+    """Who wrote a forwarded message."""
+    chat = origin.get("sender_chat") or origin.get("chat") or {}
+    return person(origin.get("sender_user") or {"first_name": origin.get("sender_user_name") or chat.get("title")})
+
+
 def person(u):
     name = " ".join(((u.get("first_name") or "") + " " + (u.get("last_name") or "")).split())
     return re.sub(r"[^\w .\-]", "", name)[:40].strip() or "без имени"
@@ -239,8 +272,8 @@ class Groups:
             self.st["places"][str(g["place"])]["chat"] = m["migrate_to_chat_id"]
             return self.save()
         admin = who.get("id") in self.admins and not m.get("sender_chat")
-        text, g = (m.get("text") or m.get("caption") or "").strip(), self.st["groups"].get(cid)
-        if text.startswith("/"):
+        text, g, origin = plain(m), self.st["groups"].get(cid), m.get("forward_origin")
+        if text.startswith("/") and not origin:
             name, _, bot = text.split()[0].partition("@")
             if admin and (not bot or bot.lower() == (self.me() or "").lower()):
                 self.group_command(chat, g, name.lower(), text.split()[1:], m)
@@ -264,10 +297,11 @@ class Groups:
         if heard:
             parts.append("[До этого в чате, для справки]\n" + clean("\n".join(heard)))
             heard.clear()
-        old = quoted.get("text") or quoted.get("caption")
+        old = plain(quoted)
         if old and (quoted.get("from") or {}).get("username") != self.me():
             parts.append("[Ответ на сообщение %s]\n%s" % (person(quoted.get("from") or {}), clean(old, 1500)))
-        parts.append("[%s %s]\n%s" % ("Администратор" if admin else "Участник", name, text if admin else clean(text)))
+        parts.append("[%s %s%s]\n%s" % ("Администратор" if admin else "Участник", name, " переслал чужое сообщение: " + author(origin)
+                                       if origin else "", text if admin and not origin else clean(text)))
         self.group_send(cid, g, "\n\n".join(parts), m, text)
 
     def group_send(self, cid, g, body, m, title):
@@ -277,9 +311,7 @@ class Groups:
             place["reply"] = m["message_id"]
             sid, ln = self.by_topic(g["place"])
             if sid:
-                if not self.deliver(sid, body):
-                    ln["queue"].append(body)
-                return self.save()
+                return self.push(sid, ln, body)
             name = "%s: %s" % (g["title"][:20], " ".join(title.split())[:30])
             sid = self.new_session(body, name, g["place"], flags=self.group_flags(g), cwd=self.group_cwd(cid, g))
             if sid:
@@ -303,7 +335,7 @@ class Groups:
             self.group_new_chat(g)
             done = "Начинаю новый чат."
         elif cmd == "/stop" and sid:
-            return self.stop(sid)
+            return self.stop(g["place"])
         elif cmd == "/when" and arg in WHEN:
             g["when"], done = arg, "Отвечаю " + WHEN[arg] + "."
         elif cmd in ("/model", "/effort") and arg in (MODELS if cmd == "/model" else EFFORTS):
