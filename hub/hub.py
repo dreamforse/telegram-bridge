@@ -474,6 +474,16 @@ def digest(path):
         return None
 
 
+def undos(ln):
+    """Rewinds that can be undone, the last one at the end. Before the upgrade there was only one, not in a list."""
+    u = ln.get("undo") or []
+    return u if isinstance(u, list) else [u]
+
+
+def undo_button(ln, u, text="↩️ Отменить откат"):
+    return [[{"text": text, "callback_data": "rwu:%d:%s" % (ln["topic"], u.get("id", ""))}]]
+
+
 def meter(p):
     n = max(0, min(10, round(p / 10)))
     return ("🟥" if p >= 95 else "🟧" if p >= 80 else "🟩") * n + "⬜" * (10 - n)
@@ -790,10 +800,10 @@ class Hub(Groups):
                            capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
         return p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
 
-    def launch(self, *args, cwd=None, timeout=60):
+    def launch(self, *args, **kw):
         """claude() that does not raise: the name of the error is returned instead of the output."""
         try:
-            return self.claude(*args, cwd=cwd, timeout=timeout)
+            return self.claude(*args, **kw)
         except (OSError, subprocess.SubprocessError) as e:
             self.log("claude", type(e).__name__)
             return type(e).__name__
@@ -1362,25 +1372,45 @@ class Hub(Groups):
         with open(path, "rb") as f:
             return f.read().splitlines(keepends=True)
 
-    def changed(self, sid, scope):
-        """scope: a - the whole session, l - since the last message, g - git."""
-        cwd = (self.sessions.get(sid) or {}).get("cwd") or self.cwd
-        if scope == "g":
+    def git_changes(self, cwd):
+        """(uncommitted changes and new files, folder of the repository, note for the reader)"""
+        def git(*args):
+            r = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=cwd, capture_output=True, timeout=40,
+                               env=dict(os.environ, LC_ALL="C"), creationflags=NO_WINDOW)
+            if r.returncode:
+                raise ValueError(r.stderr.decode("utf-8", "replace").strip())
+            return r.stdout.decode("utf-8", "replace")
+        try:
+            cwd = git("rev-parse", "--show-toplevel").rstrip("\n") or cwd
             try:
-                r = subprocess.run(["git", "-c", "core.quotepath=off", "diff", "HEAD", "--no-color", "--no-ext-diff"],
-                                   cwd=cwd, capture_output=True, timeout=40, creationflags=NO_WINDOW)
-                return masked(changes.from_git(r.stdout.decode("utf-8", "replace"))), cwd
-            except (OSError, subprocess.SubprocessError) as e:
-                self.log("git diff", str(e)[:200])
-                return [], cwd
-        prompts, edits = changes.prompts_and_edits(self.lines(sid))
-        return masked(changes.net(edits, len(prompts) - 1 if scope == "l" else -1)), cwd
+                git("rev-parse", "--verify", "HEAD")
+            except ValueError:
+                return [], cwd, "В репозитории ещё нет коммитов, сравнивать не с чем."
+            files = changes.from_git(git("diff", "HEAD", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"))
+            new = [x for x in git("ls-files", "--others", "--exclude-standard", "-z").split("\0") if x]
+            return files + changes.untracked(cwd, new[:100]), cwd, (
+                "Новых файлов слишком много, не показано: %d." % (len(new) - 100) if len(new) > 100 else "")
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            self.log("git", type(e).__name__, str(e)[:200])
+            if "not a git repository" in str(e):
+                return [], cwd, "Папка сессии — не репозиторий Git."
+            return [], cwd, "⚠️ Git ответил ошибкой:\n\n" + fence(str(e) or type(e).__name__, 400)
+
+    def changed(self, sid, scope):
+        """scope: a - the whole session, l - since the last message, g - git. -> (files, folder, note)"""
+        cwd, note = (self.sessions.get(sid) or {}).get("cwd") or self.cwd, ""
+        if scope == "g":
+            files, cwd, note = self.git_changes(cwd)
+        else:
+            prompts, edits = changes.prompts_and_edits(self.lines(sid))
+            files = changes.net(edits, len(prompts) - 1 if scope == "l" else -1)
+        return masked(files), cwd, note
 
     def show_diff(self, topic, scope="a", idx=None, pg=0, msg=None):
         sid, ln = self.by_topic(topic)
         if not sid:
             return self.say(topic, "Эта команда работает в теме с сессией.")
-        files, cwd = self.changed(sid, scope)
+        files, cwd, note = self.changed(sid, scope)
         cb = lambda *a: "df:" + ":".join(str(x) for x in (topic,) + a)
         if idx is not None and idx < len(files):
             f = files[idx]
@@ -1406,8 +1436,9 @@ class Hub(Groups):
                     " 🆕" if f["new"] else " ⚠️" if f["foreign"] else "", f["add"], f["rem"]) for f in files[:30])
                 if any(f["foreign"] for f in files):
                     text += "\n\n⚠️ — файл потом менял кто-то ещё."
+                text += "\n\n" + note if note else ""
             else:
-                text += "Изменений нет."
+                text += note or "Изменений нет."
             if scope != "g":
                 text += "\n\n*Правки через Bash сюда не попадают, их видно в «Git».*"
             kb = [[{"text": "%s  +%d −%d" % (os.path.basename(f["file"])[:36], f["add"], f["rem"]),
@@ -1422,13 +1453,13 @@ class Hub(Groups):
 
     def send_diff_page(self, topic, scope):
         sid, ln = self.by_topic(topic)
-        files, cwd = self.changed(sid, scope) if sid else ([], "")
+        files, cwd, note = self.changed(sid, scope) if sid else ([], "", "")
         if not files:
-            return self.say(topic, "Изменений нет.")
+            return self.say(topic, note or "Изменений нет.")
         files = [dict(f, file=redact(f["file"])) for f in files]     # the lines are masked by changed()
         page = changes.page(redact(ln["name"] or sid[:8]), time.strftime("Изменения на %d.%m.%Y %H:%M"), files, cwd)
         return self.document(topic, time.strftime("diff-%m%d-%H%M.html"), page.encode("utf-8", "replace"),
-                             "Файлов: %d. Открой в браузере." % len(files))
+                             "Файлов: %d. Открой в браузере. %s" % (len(files), note))
 
     def document(self, topic, name, data, caption):
         r = self.api("sendDocument", _read=60, _files={"document": (name, data)}, caption=caption,
@@ -1439,9 +1470,9 @@ class Hub(Groups):
     # ---- rewind ------------------------------------------------------------------
     def rewind_menu(self, sid, ln):
         prompts, edits = changes.prompts_and_edits(self.lines(sid))
+        kb = undo_button(ln, undos(ln)[-1], "↩️ Отменить последний откат") if undos(ln) else []
         if len(prompts) < 2:
-            return self.say(ln["topic"], "Откатывать пока нечего.")
-        kb = []
+            return self.say(ln["topic"], "Откатывать пока нечего.", buttons=kb)
         for i in range(len(prompts) - 1, max(0, len(prompts) - 9), -1):
             n = len({e["file"] for e in edits if e["turn"] == i})
             kb.append([{"text": "%s  %s%s" % (clock(prompts[i]["ts"]), " ".join(prompts[i]["text"].split())[:40],
@@ -1451,13 +1482,33 @@ class Hub(Groups):
                         "Сначала покажу, что изменится.", buttons=kb, silent=True)
 
     def rewind_point(self, sid, key):
+        """(lines, prompts, index of the prompt, prompt, files that would change, every path that may change)"""
         lines = self.lines(sid)
         prompts, edits = changes.prompts_and_edits(lines)
         i = next((i for i, p in enumerate(prompts) if p["uuid"].startswith(key)), None)
-        return (None,) * 5 if i is None else (lines, prompts, i, prompts[i], changes.net(edits, i))
+        if i is None:
+            return (None,) * 6
+        cwd = (self.sessions.get(sid) or {}).get("cwd") or self.cwd
+        norm = lambda p: os.path.normcase(os.path.normpath(os.path.join(cwd, p)))
+        files, paths = changes.net(edits, i), {norm(e["file"]): e["file"] for e in edits}
+        point = changes.checkpoint(lines, prompts[i]["uuid"])
+        if point is None:
+            return lines, prompts, i, prompts[i], files, list(paths.values())
+        out, wrote = [], {norm(f["file"]): f for f in files}
+        for path, name in point.items():     # Claude Code sets back every file it follows, whoever changed it
+            path, f = os.path.normpath(os.path.join(cwd, path)), wrote.pop(norm(path), None)
+            paths[norm(path)] = path
+            copy = os.path.join(HOME, ".claude", "file-history", sid, name) if name else None
+            if name is False or copy and not os.path.isfile(copy):
+                out += [f] if f else []
+            elif digest(path) != digest(copy or ""):
+                old, now = changes.read(copy or ""), changes.read(path)
+                out.append(dict(changes.entry(path, changes.compare(changes.split(old), changes.split(now)), not copy,
+                                              f["foreign"] if f else False), other=not f))
+        return lines, prompts, i, prompts[i], out + [dict(f, lost=True) for f in wrote.values()], list(paths.values())
 
     def rewind_preview(self, sid, ln, key):
-        _, prompts, i, p, files = self.rewind_point(sid, key)
+        _, prompts, i, p, files, _ = self.rewind_point(sid, key)
         if not p:
             return self.say(ln["topic"], "Этого сообщения в сессии уже нет.")
         cwd = (self.sessions.get(sid) or {}).get("cwd") or self.cwd
@@ -1466,8 +1517,12 @@ class Hub(Groups):
         if files:
             text += "\n\nФайлы, которые вернутся назад:\n" + "\n".join("- `%s` +%d −%d%s%s" % (
                 changes.short(f["file"], cwd), f["add"], f["rem"], " 🆕 будет удалён" if f["new"] else "",
-                " ⚠️ потом менял кто-то ещё, эти правки тоже пропадут" if f["foreign"] else "") for f in files[:20])
-        text += "\n\n*Правки через Bash не откатываются. Откат можно отменить кнопкой.*"
+                " ⚠️ у Claude Code нет его копии, может не вернуться" if f.get("lost") else
+                " ⚠️ изменён через Bash или вручную, это тоже пропадёт" if f.get("other") else
+                " ⚠️ потом менял кто-то ещё, эти правки тоже пропадут" if f["foreign"] else
+                " (менял ли его потом кто-то ещё, неизвестно)" if f["foreign"] is None else "") for f in files[:20])
+            text += "\n- …и ещё %d" % (len(files) - 20) if len(files) > 20 else ""
+        text += "\n\n*Правки через Bash в других файлах не откатываются. Откат можно отменить кнопкой.*"
         cb = lambda w: "rwd:%d:%s:%s" % (ln["topic"], key, w)
         kb = [[{"text": "💬 Только разговор", "callback_data": cb("t")}]]
         if files:
@@ -1488,43 +1543,70 @@ class Hub(Groups):
         with self.lock:
             sid = self.by_topic(ln["topic"])[0] or sid       # it could move while we waited for the lock
             row = self.refresh().get(sid) or {}
-            lines, _, _, p, files = self.rewind_point(sid, key)
+            lines, _, _, p, files, paths = self.rewind_point(sid, key)
             if not p:
                 return self.say(ln["topic"], "Этого сообщения в сессии уже нет.")
+            if what == "f" and not files:
+                return self.say(ln["topic"], "Файлы уже в этом состоянии, возвращать нечего.")
             if is_busy(row) or row.get("status") == "waiting":
                 return self.say(ln["topic"], "Сначала дождись конца хода или нажми «Стоп»: откат перезапускает сессию.")
             if not force and self.tasks_block(sid, ln, row, "rwd:%d:%s:%s:k" % (ln["topic"], key, what)):
                 return None
             cwd = row.get("cwd") or self.cwd
-            undo = {"sid": None, "files": [], "flags": self.flags_of(sid, ln)}
+            undo = {"id": uuid.uuid4().hex[:8], "sid": sid if what in "bt" else None, "files": [], "flags": self.flags_of(sid, ln)}
             undo["ultra"] = self.keeps_ultra(sid, ln, undo["flags"])
             if row.get("pid") and not self.halt(sid):        # neither rewind works on a live process
                 return self.say(ln["topic"], "⚠️ Сессия не остановилась, попробуй ещё раз.")
             row = dict(row, pid=None)
-            if what in "bf" and files:
-                undo["files"] = self.backup([f["file"] for f in files])
-                out = self.claude("-p", "--resume", sid, "--rewind-files", p["uuid"], cwd=cwd,
+            try:
+                undo["files"] = self.backup(paths) if what in "bf" and files else []
+            except OSError as e:
+                self.log("backup", type(e).__name__, str(e)[:200])
+                return self.say(ln["topic"], "⚠️ Не смог сделать копии файлов, поэтому ничего не менял.")
+            ln["undo"] = undos(ln)[-9:] + [undo]             # stored before anything changes
+            self.save()
+            if undo["files"]:
+                out = self.launch("-p", "--resume", sid, "--rewind-files", p["uuid"], cwd=cwd,
                                   extra={"CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1"})
-                if "Files rewound" not in out:
-                    self.log("rewind files", sid[:8], out[:300])
-                    return self.say(ln["topic"], "⚠️ Файлы откатить не вышло, разговор я не трогал:\n```\n%s\n```" % out[-400:])
                 for f in undo["files"]:
                     f["now"] = digest(f["path"])
+                undo["files"] = [f for f in undo["files"] if f["now"] != digest(f["copy"] or "")]
+                if "Files rewound" not in out:
+                    self.log("rewind files", sid[:8], out[:300])
+                    return self.rewind_failed(ln, undo, "⚠️ Файлы откатить не вышло, разговор я не трогал:\n\n%s" % fence(out[-400:]))
             if what in "bt":
-                new = self.cut(sid, ln, row, lines[:p["line"]], cwd)
-                if not new:
-                    self.restore(undo["files"])
-                    return self.say(ln["topic"], "⚠️ Разговор откатить не вышло, вернул всё как было.")
-                undo["sid"], sid = sid, new
+                try:
+                    new = self.cut(sid, ln, row, lines[:p["line"]], cwd)
+                except Exception as e:
+                    self.log("cut", type(e).__name__, str(e)[:200])
+                    new = self.by_topic(ln["topic"])[0]      # it may have failed after the move
+                if not new or new == sid:
+                    return self.rewind_failed(ln, undo, "⚠️ Разговор откатить не вышло.")
+                sid = new
             else:
-                self.claude("--resume", sid, "--bg", cwd=cwd)            # wake it up again
+                self.launch("--resume", sid, "--bg", cwd=cwd)            # wake it up again
+                if not undo["files"]:
+                    return self.rewind_failed(ln, undo, "Ни один файл не изменился.")
             undo["at"] = len(self.lines(sid))
-            ln["undo"] = undo
             self.save()
-            return self.say(ln["topic"], "⏪ Готово: %s. Твоё сообщение было таким, можно поправить и отправить снова:\n\n%s" % (
+            shown = {os.path.normcase(os.path.normpath(os.path.join(cwd, f["file"]))) for f in files}
+            more = [f["path"] for f in undo["files"] if os.path.normcase(os.path.normpath(f["path"])) not in shown]
+            return self.say(ln["topic"], "⏪ Готово: %s.%s Твоё сообщение было таким, можно поправить и отправить снова:\n\n%s" % (
                 {"b": "разговор и файлы вернулись", "t": "разговор вернулся, файлы не тронуты",
-                 "f": "файлы вернулись, разговор прежний"}[what], quote(p["text"])),
-                buttons=[[{"text": "↩️ Отменить откат", "callback_data": "rwu:%d" % ln["topic"]}]])
+                 "f": "файлы вернулись, разговор прежний"}[what],
+                "\n\n⚠️ Изменились и файлы, которых не было в списке:\n%s\n\n" % "\n".join("- `%s`" % x for x in more[:20]) if more else "",
+                quote(p["text"])), buttons=undo_button(ln, undo))
+
+    def rewind_failed(self, ln, undo, text):
+        """Put the files back. The undo record stays only if that did not work for all of them."""
+        n, left = len(undo["files"]), self.restore(undo["files"])
+        if left:
+            text += "\n\nЭти файлы вернуть не удалось:\n%s" % "\n".join("- `%s`" % x for x in left)
+        else:
+            ln["undo"] = [u for u in undos(ln) if u is not undo]
+            text += "\n\nФайлы вернул как были." if n else ""
+        self.save()
+        return self.say(ln["topic"], text, buttons=undo_button(ln, undo, "↩️ Попробовать ещё раз") if left else None)
 
     def cut(self, sid, ln, row, lines, cwd):
         """Continue from a shorter copy of the transcript. The original stays on disk for the undo."""
@@ -1535,17 +1617,22 @@ class Hub(Groups):
             return None
         self.drain(sid)
         path = os.path.join(os.path.dirname(old), new + ".jsonl")
-        with open(path, "wb") as f:
-            f.write(b"".join(lines).replace(sid.encode(), new.encode()))
         history = os.path.join(HOME, ".claude", "file-history")
-        if os.path.isdir(os.path.join(history, sid)):
-            shutil.copytree(os.path.join(history, sid), os.path.join(history, new))
-        name, before = row.get("name") or ln["name"], set(self.sessions)
-        out = self.launch("--resume", new, "--bg", "-n", name, *flags, cwd=cwd)
-        got = self.started(out, name, before)
+        name, before, got = row.get("name") or ln["name"], set(self.sessions), None
+        try:
+            with open(path, "wb") as f:
+                f.write(b"".join(lines).replace(sid.encode(), new.encode()))
+            if os.path.isdir(os.path.join(history, sid)):
+                shutil.copytree(os.path.join(history, sid), os.path.join(history, new))
+            out = self.launch("--resume", new, "--bg", "-n", name, *flags, cwd=cwd)
+            got = self.started(out, name, before)
+        except OSError as e:
+            out = "%s %s" % (type(e).__name__, e)
         if not got:
             self.log("rewind failed", sid[:8], out[:300])
-            os.remove(path)
+            shutil.rmtree(os.path.join(history, new), ignore_errors=True)
+            if os.path.exists(path):
+                os.remove(path)
             return None
         self.move(sid, got, ln)
         self.retire(sid)
@@ -1621,8 +1708,8 @@ class Hub(Groups):
 
     def backup(self, paths):
         """Copies of the files before a rewind: [{path, copy}], copy is None for a missing file."""
-        folder = os.path.join(os.path.dirname(self.state), "rewind", time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(folder, exist_ok=True)
+        folder = os.path.join(os.path.dirname(self.state), "rewind", time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
+        os.makedirs(folder)
         out = []
         for i, p in enumerate(paths):
             copy = os.path.join(folder, "%d-%s" % (i, os.path.basename(p))) if os.path.isfile(p) else None
@@ -1632,49 +1719,71 @@ class Hub(Groups):
         return out
 
     def restore(self, files):
-        """Undo of a file rewind. Files changed since then are left alone and returned."""
+        """Undo of a file rewind. Files changed since then, or locked ones, are left alone and returned."""
         left = []
         for f in files:
-            if digest(f["path"]) != f.get("now", digest(f["path"])):
+            here = digest(f["path"])
+            if here == digest(f["copy"] or "") and (f["copy"] is None or here):
+                continue                     # done by an earlier attempt
+            if here != f.get("now", here):
                 left.append(f["path"])
-            elif f["copy"]:
-                os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
-                shutil.copy2(f["copy"], f["path"])
-            elif os.path.isfile(f["path"]):
-                os.remove(f["path"])
+                continue
+            try:
+                if f["copy"]:
+                    os.makedirs(os.path.dirname(f["path"]), exist_ok=True)
+                    shutil.copy2(f["copy"], f["path"])
+                else:
+                    os.remove(f["path"])
+            except OSError as e:
+                self.log("restore", type(e).__name__)
+                left.append(f["path"])
         return left
 
-    def rewind_undo(self, sid, ln, force=False):
+    def rewind_undo(self, sid, ln, key="", force=False):
         with self.lock:
             sid = self.by_topic(ln["topic"])[0] or sid       # it could move while we waited for the lock
-            u, row = ln.get("undo"), self.refresh().get(sid) or {}
-            if not u:
+            row, stack = self.refresh().get(sid) or {}, undos(ln)
+            if not stack:
                 return self.say(ln["topic"], "Отменять нечего.")
+            u = stack[-1]
+            if key != u.get("id", ""):       # a button of another rewind
+                return self.say(ln["topic"], "После этого отката был ещё один, сначала надо отменить его." if any(
+                    x.get("id", "") == key for x in stack) else "Эта кнопка уже не действует.",
+                    buttons=undo_button(ln, u, "↩️ Отменить последний откат"))
             if is_busy(row):
                 return self.say(ln["topic"], "Сессия работает. Останови её и нажми ещё раз.")
-            if u["sid"] and not force and self.tasks_block(sid, ln, row, "rwu:%d:k" % ln["topic"]):
+            back = u["sid"] if u["sid"] != sid else None     # the same id: the rewind did not get that far
+            if back and not force and self.tasks_block(sid, ln, row, "rwu:%d:%s:k" % (ln["topic"], key)):
                 return None
-            fresh = changes.prompts_and_edits(self.lines(sid)[u["at"]:])[0]
+            if back and row.get("pid") and not self.halt(sid):
+                return self.say(ln["topic"], "⚠️ Сессия не остановилась, попробуй ещё раз.")
+            lines = self.lines(sid)
+            fresh = changes.prompts_and_edits(lines[u.get("at", len(lines)):])[0]
             left = self.restore(u["files"])
-            if u["sid"]:
-                cwd = row.get("cwd") or self.cwd
-                if row.get("pid") and not self.halt(sid):
-                    return self.say(ln["topic"], "⚠️ Сессия не остановилась, попробуй ещё раз.")
+            if back:
                 self.drain(sid)
-                saved = [] if self.job(u["sid"]).get("respawnFlags") else ["-n", row.get("name") or ln["name"], *u["flags"]]
-                out = self.claude("--resume", u["sid"], "--bg", *saved, cwd=cwd)
-                if spawned_id(out) != u["sid"][:8]:
+                saved = [] if self.job(back).get("respawnFlags") else ["-n", row.get("name") or ln["name"], *u["flags"]]
+                out = self.launch("--resume", back, "--bg", *saved, cwd=row.get("cwd") or self.cwd)
+                if spawned_id(out) != back[:8]:
                     self.log("undo failed", out[:300])
-                    return self.say(ln["topic"], "⚠️ Прежний разговор не поднялся. Он цел: `claude --resume %s`" % u["sid"])
-                self.move(sid, u["sid"], ln)
-                self.refresh()
-                self.retire(sid)
-                u.get("ultra") and self.ultra_again(ln)
-            ln["undo"] = None
+                    return self.say(ln["topic"], "⚠️ Прежний разговор не поднялся. Он цел: `claude --resume %s`" % back,
+                                    buttons=undo_button(ln, u, "↩️ Попробовать ещё раз"))
+                self.move(sid, back, ln)
+            ln["undo"] = stack[:-1]          # before the rest: a failure there must not offer the same undo again
             self.save()
+            if back:
+                try:
+                    self.refresh()
+                    self.retire(sid)
+                except (ValueError, OSError, subprocess.SubprocessError) as e:
+                    self.log("retire", type(e).__name__)
+                u.get("ultra") and self.ultra_again(ln)
+            folder = next((os.path.dirname(f["copy"]) for f in u["files"] if f["copy"] and f["path"] in left), "")
             return self.say(ln["topic"], "↩️ Вернул как было до отката." + (
-                "\n\nФайлы изменились после отката, их не тронул:\n" + "\n".join("- `%s`" % x for x in left) if left else "")
-                + ("\n\nНаписанное после отката осталось в `claude --resume %s`" % sid if fresh and u["sid"] else ""))
+                "\n\nЭти файлы не тронул, они изменились после отката или заняты:\n" + "\n".join("- `%s`" % x for x in left) if left else "")
+                + ("\n\nИх копии: `%s`" % folder if folder else "")
+                + ("\n\nНаписанное после отката осталось в `claude --resume %s`" % sid if fresh and back else ""),
+                buttons=undo_button(ln, stack[-2], "↩️ Отменить и предыдущий откат") if stack[1:] else None)
 
     # ---- topic icon -------------------------------------------------------------
     def icons(self):
@@ -2381,7 +2490,7 @@ class Hub(Groups):
                 return
             self.refresh()
             return (self.rewind_preview(sid, ln, a[1]) if act == "rw" else
-                    self.rewind(sid, ln, a[1], a[2], a[3:] == ["k"]) if act == "rwd" else self.rewind_undo(sid, ln, a[1:] == ["k"]))
+                    self.rewind(sid, ln, a[1], a[2], a[3:] == ["k"]) if act == "rwd" else self.rewind_undo(sid, ln, "".join(a[1:2]), a[2:] == ["k"]))
         if act == "ico":
             topic, val = rest.split(":", 1)
             return self.choose_icon(int(topic), val)
@@ -2680,7 +2789,7 @@ class Hub(Groups):
         """Once a day: old files, and ids of sessions that no longer exist."""
         with self.lock:
             used = {os.path.dirname(f["copy"]) for o in HUBS for ln in o.st["links"].values()
-                    for f in (ln.get("undo") or {}).get("files", []) if f.get("copy")}
+                    for u in undos(ln) for f in u.get("files", []) if f.get("copy")}
             here = os.path.join(glob.escape(os.path.dirname(self.state)), "rewind", "*")
             for p in glob.glob(os.path.join(glob.escape(INBOX), "*")) + glob.glob(here):
                 if p in used or time.time() - os.path.getmtime(p) < KEEP_DAYS * 86400:

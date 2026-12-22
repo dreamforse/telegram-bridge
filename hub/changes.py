@@ -17,8 +17,8 @@ def unwrap(text):
 def prompts_and_edits(lines):
     """Transcript lines -> (prompts, edits), both in time order.
 
-    prompt: {uuid, line, text, ts}; edit: {turn, file, before, after}. `turn` is the index of the
-    prompt that caused the edit; `before` is None for a new file; `after` is None if unknown."""
+    prompt: {uuid, line, text, ts}; edit: {turn, file, before, after, new, patch}. `turn` is the index of
+    the prompt that caused the edit; `before` and `after` are None if unknown (files above about 10 KB)."""
     prompts, edits = [], []
     for n, raw in enumerate(lines):
         if b'"user"' not in raw:
@@ -32,7 +32,7 @@ def prompts_and_edits(lines):
         r = d.get("toolUseResult")
         if isinstance(r, dict) and r.get("filePath") and "structuredPatch" in r:
             edits.append({"turn": len(prompts) - 1, "file": r["filePath"], "before": r.get("originalFile"),
-                          "after": after(r), "new": r.get("type") == "create"})
+                          "after": after(r), "new": r.get("type") == "create", "patch": r["structuredPatch"] or []})
             continue
         c = (d.get("message") or {}).get("content")
         if isinstance(c, list):
@@ -54,34 +54,130 @@ def after(r):
     return text.replace(old, new) if r.get("replaceAll") else text.replace(old, new, 1)
 
 
+def checkpoint(lines, uuid):
+    """What `claude --rewind-files` does for a message: {path: name of the saved copy that comes back}.
+    None: the file did not exist, False: unknown. The whole result is None if there is no checkpoint."""
+    points, seen = {}, {}
+    for raw in lines:
+        if b'"file-history-' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not str(d.get("type")).startswith("file-history-"):
+            continue
+        s = d.get("snapshot") or d
+        files = s.get("trackedFileBackups") or ({d["trackingPath"]: d.get("backup")} if d.get("trackingPath") else {})
+        files = {p: b if isinstance(b, dict) else {} for p, b in files.items()}
+        key = d.get("snapshotMessageId") or s.get("messageId") or d.get("messageId")
+        points[key] = files if d.get("snapshot") else {**points.get(key, {}), **files}
+        for p, b in files.items():           # a file that was not known yet returns to its first copy
+            if not seen.get(p):
+                seen[p] = b if b.get("version") == 1 else {}
+    if uuid not in points:
+        return None
+    return {p: points[uuid].get(p, b).get("backupFileName", False) for p, b in seen.items()}
+
+
 def read(path):
     try:
-        with open(path, encoding="utf-8", newline="") as f:
+        with open(path, encoding="utf-8-sig", newline="") as f:
             return f.read().replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError):
         return None
 
 
+def split(text):
+    text = (text or "").replace("\r\n", "\n")
+    return text[:-1 if text.endswith("\n") else None].split("\n") if text else []
+
+
+def flat(rows):
+    """Recorded patches hold two spaces for every leading tab."""
+    return [re.sub(r"^\t+", lambda m: "  " * len(m[0]), x.rstrip("\r")) for x in rows]
+
+
+def walk(text, edits, back=False):
+    """Lines of the text after the recorded patches, or before them (back). None if they do not fit."""
+    if text is None:
+        return None
+    rows = flat(split(text))
+    for e in reversed(edits) if back else edits:
+        for h in reversed(e["patch"]):
+            old, new = (flat(x[1:] for x in h["lines"] if x[:1] not in (c, "\\")) for c in "+-")
+            was, now, at = (new, old, h["newStart"]) if back else (old, new, h["oldStart"])
+            at = max(at - 1, 0)
+            if rows[at:at + len(was)] != was:
+                return None
+            rows[at:at + len(was)] = now
+    return rows
+
+
+def rebuild(es, disk):
+    """(diff, foreign) of edits whose full texts are not all in the transcript."""
+    n, here = len(es), None if disk is None else flat(split(disk))
+    known = [(k + 1, e["after"]) for k, e in enumerate(es)] + [(k, e["before"]) for k, e in enumerate(es)]
+    known = sorted((x for x in known if x[1] is not None), key=lambda x: x[0])      # (number of edits done, text)
+    k, text = known[0] if known else (n, disk)
+    start = [] if es[0]["new"] else walk(text, es[:k], True)
+    k, text = known[-1] if known else (n, disk)
+    end = walk(text, es[k:])
+    foreign = here != end if known else None     # the only text is the one on disk: nothing to compare with
+    if end is None and es[0]["new"]:
+        end, foreign = here or [], True
+    if start is not None and end is not None:
+        return compare(start, end), foreign
+    return (["@@ -%d,%d +%d,%d @@" % tuple(h[x] for x in ("oldStart", "oldLines", "newStart", "newLines")) if x is None else x
+             for e in es for h in e["patch"] for x in [None] + h["lines"]],
+            True if walk(disk, es[-1:], True) is None else None)
+
+
+def compare(a, b):
+    return list(difflib.unified_diff(a, b, n=3, lineterm=""))[2:]
+
+
+def entry(path, lines, new=False, foreign=False):
+    return {"file": path, "lines": lines, "new": new, "foreign": foreign,
+            "add": sum(x[:1] == "+" for x in lines), "rem": sum(x[:1] == "-" for x in lines)}
+
+
 def net(edits, first_turn=0):
     """Total change per file from the given turn on:
     [{file, lines (unified diff), add, rem, new, foreign}]. `foreign`: the file on disk is no longer
-    what the session wrote, so someone else (or a shell command) changed it afterwards."""
+    what the session wrote, so someone else (or a shell command) changed it afterwards. None: unknown."""
     files = {}
     for e in edits:
         if e["turn"] >= first_turn:
             files.setdefault(os.path.normcase(e["file"]), []).append(e)
     out = []
     for es in files.values():
-        disk, path = read(es[0]["file"]), es[0]["file"]
-        end = es[-1]["after"]
-        known = end is not None
-        end = (end if known else disk) or ""
-        lines = list(difflib.unified_diff((es[0]["before"] or "").replace("\r\n", "\n").splitlines(),
-                                          end.replace("\r\n", "\n").splitlines(), n=3, lineterm=""))[2:]
+        first, end, disk = es[0], es[-1]["after"], read(es[0]["file"])
+        if end is not None and (first["new"] or first["before"] is not None):
+            lines = compare(split(first["before"]), split(end))
+            foreign = disk is None or split(disk) != split(end)
+        else:
+            lines, foreign = rebuild(es, disk)
         if lines:
-            out.append({"file": path, "lines": lines, "new": es[0]["new"] and es[0]["before"] is None,
-                        "add": sum(x[0] == "+" for x in lines), "rem": sum(x[0] == "-" for x in lines),
-                        "foreign": known and disk != end.replace("\r\n", "\n")})
+            out.append(entry(first["file"], lines, first["new"] and first["before"] is None, foreign))
+    return out
+
+
+def untracked(root, names):
+    """New files that git does not know yet -> the same list as net()."""
+    out = []
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            kb, text = os.path.getsize(path) // 1024, None
+            if os.path.islink(path) or not os.path.isfile(path):
+                lines = [" (ссылка или папка)"]
+            else:
+                text = read(path) if kb < 200 else None
+                lines = [" (двоичный или большой файл, %d КБ)" % kb] if text is None or "\0" in text else compare([], split(text))
+        except OSError:
+            lines = [" (файл не читается)"]
+        out.append(entry(name, lines, True))
     return out
 
 
@@ -92,9 +188,7 @@ def from_git(text):
         head, _, body = part.partition("\n@@")
         name = re.search(r"(?m)^\+\+\+ b/(.+?)\t?$", head) or re.search(r"(?m)^--- a/(.+?)\t?$", head)
         if name and body:
-            lines = ("@@" + body).rstrip("\n").split("\n")
-            out.append({"file": name[1], "lines": lines, "new": "new file mode" in head, "foreign": False,
-                        "add": sum(x[:1] == "+" for x in lines), "rem": sum(x[:1] == "-" for x in lines)})
+            out.append(entry(name[1], ("@@" + body).rstrip("\n").split("\n"), "new file mode" in head))
     return out
 
 

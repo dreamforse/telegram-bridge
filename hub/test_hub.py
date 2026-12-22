@@ -644,7 +644,7 @@ class T(unittest.TestCase):
         h = self.owner_hub()
         h.rows["s"]["pid"] = 1
         h.job = lambda sid: {"inFlight": {"tasks": 1}}
-        h.rewind_point = lambda sid, key: ([], [], 0, {"uuid": key, "text": "x"}, [])
+        h.rewind_point = lambda sid, key: ([], [], 0, {"uuid": key, "text": "x"}, [], [])
         h.halted = []
         h.halt = lambda sid: h.halted.append(sid)
         ln = h.st["links"]["s"]
@@ -652,6 +652,206 @@ class T(unittest.TestCase):
         self.assertEqual((h.halted, h.st["outbox"][-1]["kb"][0][0]["callback_data"]), ([], "rwd:7:k:t:k"))
         h.on_callback({"from": {"id": 1}, "data": "rwd:7:k:t:k"})
         self.assertEqual(h.halted, ["s"])
+
+    def test_diff_of_large_files(self):
+        import changes
+        d = self.real_hub().base
+        path = os.path.join(d, "big.txt")
+
+        def write(rows):
+            with open(path, "w", newline="") as f:
+                f.write("\r\n".join(rows) + "\r\n")
+
+        def edit(at, old, new, **k):         # one replaced line, the way Claude Code records it for a large file
+            ctx = lambda n: " " + (rows[n - 1].replace("\t", "  "))
+            p = [{"oldStart": at - 1, "oldLines": 3, "newStart": at - 1, "newLines": 3,
+                  "lines": [ctx(at - 1), "-  " + old, "+  " + new, ctx(at + 1)]}]
+            rows[at - 1] = "\t" + new
+            return dict({"turn": 0, "file": path, "before": None, "after": None, "new": False, "patch": p}, **k)
+        rows = ["\tline %d" % n for n in range(1, 3001)]
+        es = [edit(1500, "line 1500", "one"), edit(1500, "one", "two"), edit(9, "line 9", "nine")]
+        write(rows)
+        f, = changes.net(es)
+        self.assertEqual((f["add"], f["rem"], f["new"], f["foreign"]), (2, 2, False, None))
+        self.assertNotIn("+  one", f["lines"])
+        self.assertIn("@@ -1497,7 +1497,7 @@", f["lines"])
+        write(rows[:-1] + ["mine"])                          # not a change of the session
+        self.assertEqual((changes.net(es)[0]["add"], changes.net(es)[0]["rem"]), (2, 2))
+        write(["mine"] + rows)
+        f, = changes.net(es)
+        self.assertEqual((f["add"], f["rem"], f["foreign"]), (3, 3, True))      # the recorded patches one by one
+        es.append(edit(20, "line 20", "x", before="\n".join(rows) + "\n"))      # one full text is enough
+        f, = changes.net(es)
+        self.assertEqual((f["add"], f["rem"], f["foreign"]), (3, 3, True))
+        write(rows)
+        self.assertFalse(changes.net(es)[0]["foreign"])
+        os.remove(path)
+        self.assertEqual(changes.net(es[:1])[0]["foreign"], True)
+
+    def test_diff_page_hides_secrets(self):
+        h = self.owner_hub()
+        old, new = "1234567890:" + "A" * 35, "1234567890:" + "A" * 9 + "B-" * 13
+        sent = []
+        h.document = lambda topic, name, data, caption: sent.append(data.decode())
+        h.changed = lambda sid, scope: (hub.masked([{"file": "a", "new": False, "add": 4, "rem": 2, "lines": [
+            "@@ -1,2 +1,4 @@", "-use " + old, "-PASSWORD=oldvalue1", "+use " + new, "+PASSWORD=newvalue1", "+EMPTY_TOKEN=", "+b"]}]), "/", "")
+        h.send_diff_page(7, "a")
+        for x in ("AAAA", "B-B", "value1"):
+            self.assertNotIn(x, sent[0])
+        self.assertEqual((sent[0].count("<tr"), sent[0].count("</tr>")), (7, 7))
+
+    def test_git_view(self):
+        import subprocess
+        h = self.owner_hub()
+        d = h.rows["s"]["cwd"] = os.path.join(h.base, "repo")
+        os.makedirs(os.path.join(d, "sub"))
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=h.base, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        old, os.environ = os.environ, env
+        self.addCleanup(setattr, os, "environ", old)
+        git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *a], cwd=d, check=True, capture_output=True)
+        h.refresh()
+        self.assertIn("не репозиторий", h.changed("s", "g")[2])
+        git("init")
+        self.assertIn("нет коммитов", h.changed("s", "g")[2])
+        for name, data in (("a.txt", b"1\n"), (".gitignore", b"skip\n")):
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(data)
+        git("add", "."), git("commit", "-m", "x")
+        self.assertEqual(h.changed("s", "g")[::2], ([], ""))
+        for name, data in (("a.txt", b"2\n"), ("sub/\u043d.txt", b"x\ny\n"), ("b.bin", b"\0\1"), ("skip", b"x")):
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(data)
+        h.rows["s"]["cwd"] = os.path.join(d, "sub")          # the whole repository, not only the folder of the session
+        for key in ("diff.noprefix", "diff.mnemonicPrefix"):
+            git("config", key, "true")
+            files = {f["file"]: (f["add"], f["rem"], f["new"]) for f in h.changed("s", "g")[0]}
+            self.assertEqual(files, {"a.txt": (1, 1, False), "sub/\u043d.txt": (2, 0, True), "b.bin": (0, 0, True)})
+        with open(os.path.join(d, ".git", "index"), "wb") as f:
+            f.write(b"broken")
+        files, _, note = h.changed("s", "g")
+        self.assertEqual(files, [])
+        self.assertIn("ошибкой", note)
+        h.show_diff(7, "g")
+        self.assertNotIn("Изменений нет", h.told())
+
+    def rewind_hub(self):
+        """Edited by the session: a.txt; followed by Claude Code but changed later by a command: b.txt, new.txt."""
+        import json
+        import pathlib
+        h = self.owner_hub()
+        home, hub.HOME = hub.HOME, h.base
+        self.addCleanup(setattr, hub, "HOME", home)
+        d = h.rows["s"]["cwd"] = os.path.join(h.base, "w")
+        copies = os.path.join(h.base, ".claude", "file-history", "s")
+        os.makedirs(d), os.makedirs(copies)
+        h.put = lambda name, text, folder=d: pathlib.Path(folder, name).write_text(text)
+        h.disk = lambda: {n: pathlib.Path(d, n).read_text() for n in sorted(os.listdir(d))}
+        h.put("a@v1", "OLD", copies), h.put("b@v2", "b2", copies)
+        for name, text in (("a.txt", "MINE"), ("b.txt", "b3"), ("new.txt", "n")):
+            h.put(name, text)
+        snap = lambda key, **files: {"type": "file-history-snapshot", "messageId": key, "snapshot": {"messageId": key, "trackedFileBackups": {
+            p.replace("_", "."): {"backupFileName": n, "version": v} for p, (n, v) in files.items()}}}
+        user = lambda key: {"type": "user", "uuid": key, "message": {"content": "text " + key}}
+        lines = [user("u1"), snap("u1", b_txt=("b@v1", 1)), user("u2"), snap("u2", b_txt=("b@v2", 2)),
+                 {"type": "user", "message": {"content": []}, "toolUseResult": {"filePath": os.path.join(d, "a.txt"), "structuredPatch": [],
+                  "oldString": "OLD", "newString": "MINE", "originalFile": "OLD"}},
+                 snap("u3", b_txt=("b@v2", 2), a_txt=("a@v1", 1), new_txt=(None, 1))]
+        h.lines = lambda sid: [json.dumps(x).encode() + b"\n" for x in lines]
+        h.job = h.meta = lambda sid: {}
+        h.ran, h.fail = [], None
+
+        def claude(*a, **k):
+            h.ran.append(a)
+            if "--rewind-files" in a:
+                h.put("a.txt", "OLD"), h.put("b.txt", "b2")
+                if h.fail:
+                    raise h.fail
+                if "new.txt" in h.disk():
+                    os.remove(os.path.join(d, "new.txt"))
+                return "Files rewound to state"
+            return "backgrounded"
+        h.claude = claude
+        h.button = lambda: h.st["outbox"][-1]["kb"][0][0]["callback_data"]
+        h.press = lambda data: h.on_callback({"from": {"id": 1}, "data": data})
+        return h
+
+    def test_rewind_covers_every_followed_file(self):
+        h = self.rewind_hub()
+        was = h.disk()
+        h.press("rw:7:u2")
+        for x in ("a.txt` +1 −1\n", "b.txt` +1 −1 ⚠️ изменён через Bash", "new.txt` +1 −0 🆕 будет удалён"):
+            self.assertIn(x, h.told())
+        h.press("rwd:7:u2:f")
+        self.assertEqual(h.disk(), {"a.txt": "OLD", "b.txt": "b2"})
+        self.assertNotIn("не было в списке", h.told())
+        button, n = h.button(), len(h.ran)
+        h.press("rwd:7:u2:f")                                # a second tap has nothing to do and keeps the undo
+        self.assertEqual((len(h.ran), len(hub.undos(h.stored()["links"]["s"]))), (n, 1))
+        h.press(button)
+        self.assertEqual((h.disk(), h.st["links"]["s"]["undo"]), (was, []))
+        h.press(button)
+        self.assertIn("Отменять нечего", h.told())
+
+    def test_two_rewinds_are_undone_in_order(self):
+        h = self.rewind_hub()
+        was = h.disk()
+        h.press("rwd:7:u2:f")
+        first = h.button()
+        h.put("a.txt", "NEXT")
+        h.press("rwd:7:u2:f")
+        second = h.button()
+        h.press(first)                                       # the older one has to wait
+        self.assertEqual((h.disk()["a.txt"], h.button()), ("OLD", second))
+        h.press(second)
+        self.assertEqual((h.disk()["a.txt"], h.button()), ("NEXT", first))
+        h.put("a.txt", "OLD")
+        h.press(first)
+        self.assertEqual(h.disk(), was)
+        h.st["links"]["s"]["undo"] = {"sid": None, "files": [], "flags": [], "at": 0}      # written by the old version
+        h.press("rwu:7")
+        self.assertEqual(h.st["links"]["s"]["undo"], [])
+
+    def test_failed_rewind_puts_files_back(self):
+        import subprocess
+        h = self.rewind_hub()
+        was, ln = h.disk(), h.st["links"]["s"]
+        h.fail = subprocess.TimeoutExpired("claude", 60)
+        h.press("rwd:7:u2:b")
+        self.assertEqual((h.disk(), ln["undo"]), (was, []))
+        self.assertIn("Файлы вернул как были", h.told())
+        h.fail = None
+
+        def cut(*a):
+            self.assertEqual(len(h.stored()["links"]["s"]["undo"]), 1)          # stored before the risky step
+            raise OSError()
+        h.cut = cut
+        h.press("rwd:7:u2:b")
+        self.assertEqual((h.disk(), ln["undo"]), (was, []))
+        restore, h.restore = h.restore, lambda files: [f["path"] for f in files]
+        h.press("rwd:7:u2:b")                                # locked files: the copies stay within reach
+        h.restore = restore
+        h.press(h.button())
+        self.assertEqual((h.disk(), ln["undo"]), (was, []))
+
+    def test_failed_undo_can_be_repeated(self):
+        h = self.rewind_hub()
+        was = h.disk()
+        h.rows["new-id"] = dict(h.rows["s"], sessionId="new-id")
+        h.pump = lambda *a: None
+        h.transcript = lambda sid: None
+        h.cut = lambda sid, ln, *a: h.move(sid, "new-id", ln) or "new-id"
+        h.press("rwd:7:u2:b")
+        button, claude = h.button(), h.claude
+        h.claude = lambda *a, **k: "error"
+        h.press(button)
+        self.assertEqual((h.by_topic(7)[0], h.disk()), ("new-id", was))
+        self.assertEqual(h.button(), button)
+        h.claude = lambda *a, **k: "backgrounded · s"
+        old, hub.spawned_id = hub.spawned_id, lambda out: "s"
+        self.addCleanup(setattr, hub, "spawned_id", old)
+        h.press(button)
+        self.assertEqual((h.by_topic(7)[0], h.st["links"]["s"]["undo"]), ("s", []))
+        self.assertNotIn("Эти файлы не тронул", h.told())
 
     def test_agent_list_with_warnings(self):
         h = self.real_hub()
