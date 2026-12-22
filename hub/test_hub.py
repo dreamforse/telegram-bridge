@@ -193,6 +193,17 @@ class T(unittest.TestCase):
             self.assertIn("скрыт", groups.guest_safe(leak, p))
         self.assertEqual(groups.guest_safe("обычный ответ", p), "обычный ответ")
 
+    def test_nothing_is_lost(self):
+        wrapped = '<pasted_content id="5">\nhello\n</pasted_content id="5">\n\nmy note'
+        want = [("user", "hello\n\nmy note")]
+        self.assertEqual(hub.parse_entry({"type": "user", "message": {"content": wrapped}}), want)
+        self.assertEqual(hub.parse_entry({"type": "attachment", "attachment": {"type": "queued_command", "prompt": wrapped}}), want)
+        pic = [{"type": "text", "text": "look"}, {"type": "image"}]
+        self.assertEqual(hub.parse_entry({"type": "user", "message": {"content": pic}}), [("user", "look")])
+        self.assertEqual(hub.parse_entry({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}), [])
+        th = lambda x: hub.parse_entry({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": x}]}})
+        self.assertEqual((th("plan"), th("")), ([("think", "plan")], []))
+
     def test_copy_detection(self):
         self.assertEqual(hub.spawned_id("note: started a copy as 355449e7\nbackgrounded · 355449e7\n"), "355449e7")
         self.assertIsNone(hub.spawned_id("error"))

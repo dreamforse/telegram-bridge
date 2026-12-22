@@ -9,6 +9,11 @@ import os
 import re
 
 
+def unwrap(text):
+    """Claude Code puts pasted text into a tag; for the reader it is an ordinary message."""
+    return re.sub(r"</?pasted_content\b[^>]*>\n?", "", text).strip()
+
+
 def prompts_and_edits(lines):
     """Transcript lines -> (prompts, edits), both in time order.
 
@@ -32,7 +37,7 @@ def prompts_and_edits(lines):
         c = (d.get("message") or {}).get("content")
         if isinstance(c, list):
             c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
-        c = (c or "").strip() if isinstance(c, str) else ""
+        c = unwrap(c) if isinstance(c, str) else ""
         if (not c or d.get("isMeta") or d.get("isCompactSummary") or c.startswith(("<", "[Request interrupted"))
                 or (d.get("origin") or {}).get("kind") not in (None, "human")):
             continue

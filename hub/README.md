@@ -20,6 +20,7 @@
   прежний журнал остаётся на диске, копии файлов — в `~/.claude/channels/session-hub/rewind/`.
 - `/btw вопрос` — вопрос в сторону, сессия его не запоминает. `/usage` — лимиты; предупреждения на 80 и 95 %.
 - Запрос прав: разрешить один раз, отклонить или дать полный доступ.
+- Комментарии сессии по ходу работы (💭) приходят без звука.
 - Ход воркфлоу и субагентов: фазы, готовые и работающие агенты.
 - Живой статус с кнопкой «Стоп», голос и файлы.
 
@@ -48,6 +49,8 @@
 
 ## Запуск
 
+`python hub/setup.py` создаёт настройки сам. Вручную:
+
 `~/.claude/channels/session-hub/.env`:
 
 ```
@@ -60,7 +63,7 @@ HUB_HIDE_PREFIX=<начало имени>          # необязательно:
 ```
 
 В @BotFather включить Threaded Mode, выключить «Disallow users to create new threads»,
-включить «Restrict bot usage». Затем `pip install requests pywinpty pyte` и `python hub/hub.py`.
+включить «Restrict bot usage» (не включайте, если бот будет отвечать другим людям в группе). Затем `pip install -r hub/requirements.txt` и `python hub/hub.py`.
 Тесты: `python hub/test_hub.py` (без сети). Голосовым нужен внешний модуль `tools.stt_transcribe`.
 
 ## Как устроено

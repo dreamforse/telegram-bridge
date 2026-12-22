@@ -122,21 +122,26 @@ def parse_entry(d):
             return []
         peer = parse_peer(a.get("origin"))
         text = a.get("prompt")
-        return peer or ([("user", text.strip())] if isinstance(text, str) and text.strip()
-                        and not text.lstrip().startswith("<") else [])
+        if isinstance(text, list):               # text with images
+            text = "\n".join(x.get("text", "") for x in text if isinstance(x, dict) and x.get("type") == "text")
+        text = changes.unwrap(text) if isinstance(text, str) else ""
+        return peer or ([("user", text)] if text and not text.startswith("<") else [])
     if d.get("type") == "user":
         if isinstance(c, str) and c.startswith("<local-command-stdout>"):
             return parse_output(c)
-        if isinstance(c, str) and c.strip() and not c.lstrip().startswith("<"):
-            return [("user", c.strip())]
-        return []
+        if isinstance(c, list) and not any(b.get("type") == "tool_result" for b in c if isinstance(b, dict)):
+            c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        c = changes.unwrap(c) if isinstance(c, str) else ""
+        return [("user", c)] if c and not c.startswith(("<", "[Request interrupted")) else []
     if d.get("type") != "assistant" or not isinstance(c, list):
         return []
     out = []
     for b in c:
         if (b.get("text") or "").strip() == "No response requested.":
             continue                     # synthetic line that appears after an interrupted turn
-        if b.get("type") == "text" and (b.get("text") or "").strip():
+        if b.get("type") == "thinking" and (b.get("thinking") or "").strip():
+            out.append(("think", b["thinking"].strip()))
+        elif b.get("type") == "text" and (b.get("text") or "").strip():
             out.append(("text", b["text"].strip(), m.get("stop_reason") == "end_turn"))
         elif b.get("type") == "tool_use":
             i = b.get("input") or {}
@@ -1861,6 +1866,10 @@ class Hub(Groups):
                     if not e[1].startswith(("Ultracode on", "Session renamed", "Compacted")):
                         self.say(ln["topic"], "```\n%s\n```" % e[1][:6000].replace("```", "") if "\n" in e[1] else e[1],
                                  silent=True)
+                    continue
+                if e[0] == "think":          # the terminal shows it as "... · summary"
+                    self.say(ln["topic"], "💭 *%s*" % " ".join(e[1].replace("*", "").split())[:1500], silent=True)
+                    lv["draft"] = 0
                     continue
                 if e[0] == "note":
                     self.say(ln["topic"], "*%s*" % e[1].replace("*", ""), silent=True)
