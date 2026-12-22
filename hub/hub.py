@@ -29,11 +29,13 @@ from datetime import datetime
 import requests
 
 import changes
+from groups import Groups, guest_safe
 
 HOME = os.path.expanduser("~")
 BASE = os.environ.get("SESSION_HUB_DIR") or os.path.join(HOME, ".claude", "channels", "session-hub")
 STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
+HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 LOCK_PORT = 47619
 SYNC_S = 3
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
@@ -454,17 +456,20 @@ def spawned_id(out):
     return m.group(1) if m else None
 
 
-class Hub:
-    def __init__(self):
+class Hub(Groups):
+    def __init__(self, base=None):
+        self.base = base or BASE
+        self.state = os.path.join(base, "state.json") if base else STATE
         self.env = {}
-        for line in open(os.path.join(BASE, ".env"), encoding="utf-8"):
+        for line in open(os.path.join(self.base, ".env"), encoding="utf-8"):
             if "=" in line and not line.startswith("#"):
                 k, v = line.strip().split("=", 1)
                 self.env[k] = v
         self.owner = int(self.env["OWNER_ID"])
         self.cwd = self.env.get("HUB_CWD") or HOME
         self.mode = self.env.get("HUB_PERMISSION_MODE") or "auto"
-        self.lock = threading.RLock()
+        self.lock = LOCK
+        self.single = self.env.get("HUB_LAYOUT") == "single"     # one chat instead of topics
         self.sessions = {}      # sessionId -> last `claude agents` row
         self.hide = self.env.get("HUB_HIDE_PREFIX")      # sessions with such names get no topics
         self.tidy = False
@@ -476,28 +481,52 @@ class Hub:
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
         try:
-            self.st = json.load(open(STATE, encoding="utf-8"))
+            self.st = json.load(open(self.state, encoding="utf-8"))
         except FileNotFoundError:
             self.st = {"offset": 0, "known": None, "links": {}, "topic_names": {}}
 
-        for key, val in (("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {})):
+        for key, val in (("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {})):
             self.st.setdefault(key, val)
         for ln in self.st["links"].values():
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
                 ln.setdefault(key, val)
+        self.groups_init()
+        HUBS.append(self)
+
+    # ---- places ---------------------------------------------------------------
+    # A positive number is a topic of the private chat. A negative one is a place without a topic:
+    # a session in the "one chat" layout or a group.
+    def new_place(self, chat):
+        n = min([0] + [int(k) for k in self.st["places"]]) - 1
+        self.st["places"][str(n)] = {"chat": chat}
+        return n
+
+    def where(self, topic):
+        p = self.st["places"].get(str(topic)) if topic else None
+        thread = p.get("thread") if p else topic
+        return dict({"chat_id": p["chat"] if p else self.owner}, **({"message_thread_id": thread} if thread else {}))
+
+    def me(self):
+        if not self.username:
+            self.username = (self.api("getMe").get("result") or {}).get("username")
+        return self.username
+
+    def quiet(self, topic):
+        """Only final answers go to a group and to the sessions that are not open in the one chat."""
+        return bool(self.group_of(topic)) or self.single and topic != self.st["cur"]
 
     # ---- plumbing -------------------------------------------------------------
     def log(self, *a):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + redact(" ".join(str(x) for x in a))
-        with open(os.path.join(BASE, "hub.log"), "a", encoding="utf-8") as f:
+        with open(os.path.join(self.base, "hub.log"), "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
     def save(self):
         with self.lock:
-            tmp = STATE + ".tmp"
+            tmp = self.state + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.st, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, STATE)
+            os.replace(tmp, self.state)
 
     def api(self, method, _read=40, **params):
         url = "https://api.telegram.org/bot%s/%s" % (self.env["TELEGRAM_BOT_TOKEN"], method)
@@ -536,9 +565,12 @@ class Hub:
 
     # ---- sending --------------------------------------------------------------
     def say(self, thread, text, silent=False, buttons=None, reply_to=None):
-        base = {"chat_id": self.owner, "disable_notification": silent}
-        if thread:
-            base["message_thread_id"] = thread
+        base, group = dict(self.where(thread), disable_notification=silent), self.group_of(thread)
+        if group:
+            text = guest_safe(text, self.private)
+            reply_to = reply_to or self.st["places"][str(thread)].pop("reply", None)
+        elif self.single and thread and thread != self.st["cur"]:
+            text = "▫️ **%s**\n\n%s" % ((self.by_topic(thread)[1] or {}).get("name"), text)
         if reply_to:
             base["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         res = {}
@@ -552,6 +584,8 @@ class Hub:
                     return res
                 for j in range(0, len(part), 4000):
                     res = self.api("sendMessage", text=part[j:j + 4000], **base, **kb)
+            if self.single and thread and not group and res.get("ok"):       # a reply goes to the same session
+                self.st["msgs"] = dict(list(self.st["msgs"].items())[-300:], **{str(res["result"]["message_id"]): thread})
         return res
 
     def draft(self, sid, link, force=False):
@@ -561,7 +595,11 @@ class Hub:
             return
         lv["draft"] = lv["draft"] or int(now * 10) % 2000000000 + 1
         lv["at"] = now
-        self.api("sendMessageDraft", chat_id=self.owner, message_thread_id=link["topic"],
+        if self.group_of(link["topic"]):
+            return self.api("sendChatAction", action="typing", **self.where(link["topic"]))
+        if self.quiet(link["topic"]):
+            return
+        self.api("sendMessageDraft", **self.where(link["topic"]),
                  draft_id=lv["draft"], text="\n\n".join(x for x in (
                      agents_text(*self.agents.get(sid, ([], []))), status_text(lv, now) if busy else "") if x)[:4000],
                  can_stop=bool(busy))         # Esc does not stop a background workflow
@@ -590,6 +628,8 @@ class Hub:
         with self.lock:
             if sid in self.st["links"]:
                 return self.st["links"][sid]
+            if not topic and self.single:
+                topic = self.new_place(self.owner)
             if not topic:
                 r = self.api("createForumTopic", chat_id=self.owner, name=(name or sid[:8])[:128])
                 if not r.get("ok"):
@@ -607,10 +647,8 @@ class Hub:
         """Name of a session, as a link when it has a topic."""
         name = re.sub(r" \[[0-9a-f]+\]$", "", name)
         label = "другая сессия" if name.startswith(("uds:", "bridge:")) else re.sub(r"[\[\]*`]", "", name)
-        if not self.username:
-            self.username = (self.api("getMe").get("result") or {}).get("username")
         for ln in self.st["links"].values():
-            if ln["name"] == name and self.username:
+            if ln["name"] == name and ln["topic"] > 0 and self.me():
                 return "[«%s»](https://t.me/%s/%d)" % (label, self.username, ln["topic"])
         return "**«%s»**" % label
 
@@ -723,6 +761,8 @@ class Hub:
     def card(self, sid, ln, new=False):
         """Pinned summary of the session; edited in place when something changes."""
         lv = self.live.setdefault(sid, new_live())
+        if not new and not ln["card"] and ln["topic"] < 0:
+            return
         if not new and ln["card"] and time.time() - lv.get("card_at", 0) < 30:
             return
         text = self.card_text(sid, ln)
@@ -730,15 +770,16 @@ class Hub:
             lv["card_at"] = time.time()
             if text != lv.get("card"):
                 lv["card"] = text
-                self.api("editMessageText", chat_id=self.owner, message_id=ln["card"],
+                self.api("editMessageText", chat_id=self.where(ln["topic"])["chat_id"], message_id=ln["card"],
                          rich_message={"markdown": text})
             return
-        r = self.api("sendRichMessage", chat_id=self.owner, message_thread_id=ln["topic"],
+        r = self.api("sendRichMessage", **self.where(ln["topic"]),
                      disable_notification=True, rich_message={"markdown": text})
         if r.get("ok"):
             ln["card"] = r["result"]["message_id"]
             lv["card"], lv["card_at"] = text, time.time()
-            self.api("pinChatMessage", chat_id=self.owner, message_id=ln["card"], disable_notification=True)
+            if ln["topic"] > 0:
+                self.api("pinChatMessage", chat_id=self.owner, message_id=ln["card"], disable_notification=True)
             self.save()
 
     # ---- rename and fork --------------------------------------------------------
@@ -761,7 +802,8 @@ class Hub:
             ok = (self.sessions.get(sid) or {}).get("name") == name
             if ok:
                 ln["name"] = name
-                self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"], name=name)
+                if ln["topic"] > 0:
+                    self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"], name=name)
                 self.save()
             return self.say(ln["topic"], "✏️ Сессия и тема теперь «%s»." % name if ok else
                             "⚠️ Имя пока не сменилось. Если сессия занята, сменится после хода.", silent=True)
@@ -946,8 +988,7 @@ class Hub:
         try:
             proxies = {"https": self.env["TELEGRAM_PROXY"]} if self.env.get("TELEGRAM_PROXY") else None
             return requests.post("https://api.telegram.org/bot%s/sendDocument" % self.env["TELEGRAM_BOT_TOKEN"], proxies=proxies,
-                                 data={"chat_id": self.owner, "message_thread_id": topic, "caption": caption,
-                                       "disable_notification": True}, files={"document": (name, data)}, timeout=60).json()
+                                 data=dict(self.where(topic), caption=caption, disable_notification=True), files={"document": (name, data)}, timeout=60).json()
         except (requests.RequestException, ValueError) as e:
             self.log("sendDocument", type(e).__name__)
             return self.say(topic, "⚠️ Файл отправить не удалось.")
@@ -1058,6 +1099,9 @@ class Hub:
         return got
 
     def flags_of(self, sid, ln):
+        g = self.group_of(ln["topic"])
+        if g:
+            return self.group_flags(g)
         m = self.meta(sid)
         opts = {k: v for k, v in (("effort", "ultracode" if m.get("ultra") else m.get("effort")), ("mode", m.get("mode"))) if v}
         flags = merge_flags(self.job(sid).get("respawnFlags"), dict(opts, **ln["opts"]))
@@ -1070,15 +1114,31 @@ class Hub:
                   since=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
                   offset=os.path.getsize(path) if path else 0)
         self.st["links"][new] = self.st["links"].pop(sid)
+        self.others(sid, new, ln)
         self.st["known"] = sorted(set(self.st["known"]) | {new})
         self.st["replaced"] = [s for s in self.st["replaced"] if s != new] + [sid]
         self.live.pop(sid, None)
         self.save()
         self.log("moved", sid[:8], "->", new[:8])
 
+    def others(self, sid, new, ln):
+        for o in HUBS:
+            if o is self:
+                continue
+            o.st["known"] = sorted(set(o.st["known"] or []) | {new}) if sid in o.st["links"] else o.st["known"]
+            if sid in o.st["links"]:
+                x = o.st["links"][new] = o.st["links"].pop(sid)
+                x.update(opts={}, ask=None, asked=None, since=ln["since"], offset=ln["offset"])
+                o.live.pop(sid, None)
+                o.st["replaced"] = [s for s in o.st["replaced"] if s != new] + [sid]
+                o.save()
+        for g in self.st["groups"].values():
+            for c in g["chats"]:
+                c["sid"] = new if c["sid"] == sid else c["sid"]
+
     def backup(self, paths):
         """Copies of the files before a rewind: [{path, copy}], copy is None for a missing file."""
-        folder = os.path.join(os.path.dirname(STATE), "rewind", time.strftime("%Y%m%d-%H%M%S"))
+        folder = os.path.join(os.path.dirname(self.state), "rewind", time.strftime("%Y%m%d-%H%M%S"))
         os.makedirs(folder, exist_ok=True)
         out = []
         for i, p in enumerate(paths):
@@ -1139,7 +1199,7 @@ class Hub:
     def show_icon(self, ln, row):
         """⚡ works, ❓ waits for a decision, otherwise the icon chosen by the owner (or 💬)."""
         want = "⚡" if is_busy(row) else "❓" if row.get("status") == "waiting" else ln.get("icon") or "💬"
-        if want != ln.get("shown") and want in self.icons():
+        if ln["topic"] > 0 and want != ln.get("shown") and want in self.icons():
             r = self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"],
                          icon_custom_emoji_id=self.icons()[want])
             if r.get("ok") or "not modified" in str(r.get("description")).lower():
@@ -1147,7 +1207,7 @@ class Hub:
 
     def choose_icon(self, topic, val):
         sid, ln = self.by_topic(topic)
-        if not ln:
+        if not ln or topic < 0:
             return self.say(topic, "Иконку можно задать в теме с сессией.")
         val = val.replace("\ufe0f", "")
         if val != "off" and val not in self.icons():
@@ -1356,6 +1416,9 @@ class Hub:
     def deliver(self, sid, text):
         with self.lock:
             ln, row = self.st["links"][sid], self.refresh().get(sid) or {}
+            g = self.group_of(ln["topic"])
+            if g and not row.get("cwd"):
+                row = dict(row, name=ln["name"], cwd=self.group_cwd(str(self.st["places"][str(ln["topic"])]["chat"]), g))
             if ln["opts"] and not self.background_tasks(sid) and not is_busy(row):
                 if row.get("pid") and not self.halt(sid):
                     return False
@@ -1386,12 +1449,14 @@ class Hub:
                 if not self.landed(sid, text, offset):
                     # Enter was pressed, so a repeat could send it twice: only tell the owner
                     self.log("no trace of the message", sid[:8])
-                    self.say(ln["topic"], "⏳ Команду передал, ответ придёт, когда сессия её выполнит."
+                    not g and self.say(ln["topic"], "⏳ Команду передал, ответ придёт, когда сессия её выполнит."
                              if text.startswith("/") else "⚠️ Напечатал сообщение в сессию, но не вижу его в журнале. "
                              "Проверь на компьютере, прежде чем повторять.")
                 self.draft(sid, ln, force=True)
                 self.save()
                 return True
+            if g and "--restricted" not in (self.job(sid).get("respawnFlags") or []):
+                return self.deliver_to_copy(sid, ln, row, text)      # never wake it without the limits
             for _ in range(2):
                 out = self.claude("--resume", sid, "--bg", "--", text, cwd=row.get("cwd"))
                 new = spawned_id(out)
@@ -1420,9 +1485,7 @@ class Hub:
 
     def deliver_to_copy(self, sid, ln, row, text):
         """Continue the talk in a copy started with the new options; the topic follows it."""
-        m = self.meta(sid)
-        effort = "ultracode" if m.get("ultra") else m.get("effort")
-        flags = merge_flags(self.job(sid).get("respawnFlags"), dict({"effort": effort}, **ln["opts"]))
+        flags = self.flags_of(sid, ln)
         since = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
         name = row.get("name") or ln["name"] or sid[:8]
         out = self.claude("--resume", sid, "--bg", "-n", name, *flags, "--", text, cwd=row.get("cwd"))
@@ -1437,6 +1500,7 @@ class Hub:
             return False
         ln.update(opts={}, since=since, offset=0, sent=(ln["sent"] + [text])[-20:])
         self.st["links"][new] = self.st["links"].pop(sid)
+        self.others(sid, new, ln)
         self.st["known"] = sorted(set(self.st["known"]) | {new})
         self.st["replaced"].append(sid)
         self.live.pop(sid, None)
@@ -1458,11 +1522,11 @@ class Hub:
                 self.save()
                 self.say(ln["topic"], "🕓 Сейчас передать не вышло, повторю сам.", silent=True, reply_to=msg_id)
 
-    def new_session(self, text, name=None, topic=None):
+    def new_session(self, text, name=None, topic=None, flags=None, cwd=None):
         with self.lock:                  # sync must not see the session before it is linked
             name = (name or " ".join(text.split())[:40]).strip()
-            flags = merge_flags(["--permission-mode", self.mode], self.st["defaults"])
-            out = self.claude("--bg", "-n", name, *flags, "--", text, cwd=self.cwd)
+            flags = flags or merge_flags(["--permission-mode", self.mode], self.st["defaults"])
+            out = self.claude("--bg", "-n", name, *flags, "--", text, cwd=cwd or self.cwd)
             sid8, sid = spawned_id(out), None
             for _ in range(10):
                 sid = next((s for s in self.refresh() if sid8 and s.startswith(sid8)), None)
@@ -1471,10 +1535,12 @@ class Hub:
                 time.sleep(1)
             if not sid:
                 self.log("spawn failed", out[:300])
-                self.say(topic, "⚠️ Не удалось создать сессию:\n```\n%s\n```" % out[:500])
+                self.say(None if self.group_of(topic) else topic, "⚠️ Не удалось создать сессию:\n```\n%s\n```" % out[:500])
                 return None
             ln = self.link(sid, name, topic, from_start=True)
             if ln:
+                if self.single and not topic:
+                    self.st["cur"] = ln["topic"]
                 ln["sent"].append(text)
                 self.card(sid, ln)
                 self.draft(sid, ln, force=True)
@@ -1523,6 +1589,11 @@ class Hub:
         if (m.get("from") or {}).get("id") != self.owner or m["chat"]["type"] != "private":
             return
         topic = m.get("message_thread_id")
+        if self.single:
+            topic = self.st["msgs"].get(str((m.get("reply_to_message") or {}).get("message_id"))) or self.st["cur"]
+            if topic and not self.by_topic(topic)[0]:
+                topic = self.st["cur"] = None
+            m = dict(m, message_thread_id=topic)
         if m.get("forum_topic_edited"):          # the owner renamed the topic in Telegram
             name = m["forum_topic_edited"].get("name")
             sid, ln = self.by_topic(topic)
@@ -1544,7 +1615,18 @@ class Hub:
                             "- /bypass и /bypass off — дать полный доступ и вернуть обычный.\n"
                             "- /rename имя — переименовать (или просто переименуй тему).\n"
                             "- /fork [текст] — новая тема с той же памятью.\n- /diff — что изменено в файлах, /rewind — откат, его можно отменить.\n- /btw вопрос — спросить, не отвлекая сессию.\n- /usage — лимиты.\n- /icon — смайлик темы; ⚡ и ❓ ставятся сами.\n- /stop — прервать текущий ход (как Esc).\n- /unlink — отвязать тему, сессию не трогать.\n\n"
-                            "Другие команды с косой чертой, например /compact, уходят в саму сессию.")
+                            "- /groups — группы, где бот отвечает.\n"
+                            + ("- /chats — выбрать сессию, /new — начать новую. Ответ на сообщение уходит в его сессию.\n" if self.single else "")
+                            + "\nДругие команды с косой чертой, например /compact, уходят в саму сессию.")
+        if cmd == "/groups":
+            return self.groups_menu()
+        if cmd == "/new" and self.single:
+            self.st["cur"] = None
+            self.save()
+            rest = (m["text"].split(None, 1) + [""])[1].strip()
+            return self.new_session(rest) if rest else self.say(None, "Следующее сообщение начнёт новую сессию.")
+        if cmd in ("/sessions", "/chats") and self.single:
+            return self.choose_chat()
         if cmd == "/sessions":
             return self.list_sessions(topic)
         if cmd == "/info":
@@ -1619,6 +1701,33 @@ class Hub:
         self.say(topic, "**Сессии: %d** (📌 — есть тема)\n\n| Сессия | Состояние | Проект | Модель | Контекст |\n"
                  "|---|---|---|---|---|\n%s" % (len(rows), "\n".join(rows)))
 
+    def choose_chat(self):
+        """The one chat: pick the session it talks to."""
+        with self.lock:
+            rows = [(s, r) for s, r in self.refresh().items() if s not in self.st["replaced"]
+                    and not any(s in o.st["links"] and o.group_of(o.st["links"][s]["topic"]) for o in HUBS)]
+            cur, _ = self.by_topic(self.st["cur"])
+        icon = lambda r: "🟢" if is_busy(r) else "🟡" if r.get("state") == "blocked" else "⚪"
+        rows.sort(key=lambda x: (not x[1].get("pid"), -(x[1].get("startedAt") or 0)))
+        kb = [[{"text": "%s%s %s" % ("✅ " if s == cur else "", icon(r), (r.get("name") or s[:8])[:50]),
+                "callback_data": "sel:" + s[:8]}] for s, r in rows[:40]]
+        self.say(None, "С какой сессией говорить (🟢 работает, 🟡 ждёт тебя, ⚪ свободна)?\n\n*Ответ на сообщение бота уходит "
+                 "в ту сессию, от которой оно пришло.*", buttons=kb + [[{"text": "➕ Новая", "callback_data": "sel:new", "style": "primary"}]])
+
+    def select(self, key):
+        with self.lock:
+            sid = next((s for s in self.refresh() if s.startswith(key)), None)
+            if not sid:
+                self.st["cur"] = None
+                self.save()
+                return self.say(None, "Следующее сообщение начнёт новую сессию." if key == "new" else "Этой сессии уже нет.")
+            ln = self.st["links"].get(sid) or self.link(sid, self.sessions[sid].get("name"))
+            self.st["cur"] = ln["topic"]
+            self.save()
+            last = self.last_answer(sid)
+            self.card(sid, ln, new=True)
+            self.say(ln["topic"], "Последний ответ:\n\n" + last if last else "Сессия открыта, пиши.", silent=True)
+
     def list_sessions(self, topic):
         with self.lock:
             rows = [r for s, r in self.refresh().items()
@@ -1644,6 +1753,14 @@ class Hub:
         if act == "opt":
             topic, key, val = rest.split(":", 2)
             return self.choose(int(topic) or None, key, val)
+        if act == "sel" and self.single:
+            return self.select(rest)
+        if act == "g":
+            cid, key, val = (rest.split(":", 2) + [""])[:3]
+            return self.group_button(cid, key, val, (q.get("message") or {}).get("message_id"))
+        if act == "gadd":
+            chat = self.st.get("offers", {}).pop(rest, None)
+            return self.group_panel(self.group_add(chat)[0]) if chat else None
         if act == "df":
             a, msg = rest.split(":"), (q.get("message") or {}).get("message_id")
             self.refresh()
@@ -1694,13 +1811,16 @@ class Hub:
 
     def handle(self, u):
         if u.get("message"):
-            self.on_message(u["message"])
+            private = u["message"]["chat"]["type"] == "private"
+            (self.on_message if private else self.on_group)(u["message"])
+        elif u.get("my_chat_member"):
+            self.on_member(u["my_chat_member"])
         elif u.get("callback_query"):
             self.on_callback(u["callback_query"])
         elif u.get("stopped_message_generation"):
             g = u["stopped_message_generation"]
             if g["chat"]["id"] == self.owner:
-                sid, _ = self.by_topic(g.get("message_thread_id"))
+                sid, _ = self.by_topic(self.st["cur"] if self.single else g.get("message_thread_id"))
                 if sid:
                     self.stop(sid)
 
@@ -1726,8 +1846,8 @@ class Hub:
                 continue
             track(lv, entry)
             for e in events:
-                if e[0] == "tool":
-                    continue                 # shown in the status line
+                if e[0] == "tool" or self.quiet(ln["topic"]) and not (e[0] == "text" and e[2]):
+                    continue                 # tools are shown in the status line
                 if e[0] in ("peer", "sent"):
                     if e[0] == "peer":
                         self.st["peers"][e[2]] = e[1]        # address -> name, for the replies
@@ -1769,6 +1889,8 @@ class Hub:
                 self.st["known"] = sorted(rows)
                 self.save()
             for sid, r in rows.items():
+                if self.single or any(sid in o.st["links"] and o.group_of(o.st["links"][sid]["topic"]) for o in HUBS):
+                    continue                 # the one chat takes sessions by /chats; groups are apart
                 if sid not in self.st["known"]:
                     ln = self.link(sid, r.get("name"), from_start=True)
                     if ln:
@@ -1782,9 +1904,10 @@ class Hub:
                     continue
                 if r.get("name") and r["name"] != ln["name"]:
                     ln["name"] = r["name"]
-                    self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"],
-                             name=r["name"][:128])
-                flows = self.watch_agents(sid, ln) if r.get("pid") else False
+                    if ln["topic"] > 0:
+                        self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"],
+                                 name=r["name"][:128])
+                flows = self.watch_agents(sid, ln) if r.get("pid") and not self.quiet(ln["topic"]) else False
                 self.show_icon(ln, dict(r, status="busy") if flows and r.get("status") == "idle" else r)
                 if flows and r.get("status") == "idle":
                     self.draft(sid, ln)      # the session waits, its workflow works
@@ -1793,6 +1916,10 @@ class Hub:
                     self.draft(sid, ln)
                     continue
                 waiting = r.get("status") == "waiting"
+                if waiting and self.group_of(ln["topic"]):
+                    self.log("group session waits", sid[:8], r.get("waitingFor"))
+                    self.keys(sid, esc=True)         # a guest must never open or answer a dialog
+                    continue
                 tid, qs = open_questions(self.tail(sid)) if waiting else (None, None)
                 if ln["ask"] and ln["ask"]["id"] != tid:
                     self.close_question(ln, "Закрыт: отвечено на компьютере или вышло время.")
@@ -1821,7 +1948,7 @@ class Hub:
         while True:
             try:
                 self.sync()
-                if time.time() - self.usage_at > 1800:
+                if self is HUBS[0] and time.time() - self.usage_at > 1800:
                     self.usage_at = time.time()
                     threading.Thread(target=self.usage, kwargs={"alert": True}, daemon=True).start()
             except Exception as e:
@@ -1829,8 +1956,11 @@ class Hub:
             time.sleep(SYNC_S)
 
     def run(self):
-        self.api("setMyCommands", commands=[
+        self.api("deleteMyCommands")             # the full list is for the owner's private chat only
+        self.api("setMyCommands", scope={"type": "chat", "chat_id": self.owner}, commands=[
+            {"command": "chats", "description": "Выбрать сессию"} if self.single else
             {"command": "sessions", "description": "Подключить идущие сессии"},
+            {"command": "groups", "description": "Группы и их настройки"},
             {"command": "info", "description": "Карточка сессии или сводка по всем"},
             {"command": "model", "description": "Модель"},
             {"command": "effort", "description": "Усилие рассуждений"},
@@ -1855,7 +1985,7 @@ class Hub:
         threading.Thread(target=self.sync_loop, daemon=True).start()
         while True:
             r = self.api("getUpdates", offset=self.st["offset"], timeout=25,
-                         allowed_updates=["message", "callback_query", "stopped_message_generation"])
+                         allowed_updates=["message", "callback_query", "stopped_message_generation", "my_chat_member"])
             if not r.get("ok"):
                 self.log("poll", r.get("description"))
                 time.sleep(5)
@@ -1875,4 +2005,8 @@ if __name__ == "__main__":
         guard.bind(("127.0.0.1", LOCK_PORT))     # one hub per machine
     except OSError:
         sys.exit("session hub is already running")
-    Hub().run()
+    extra = [os.path.dirname(p) for p in sorted(glob.glob(os.path.join(BASE, "bots", "*", ".env")))]
+    bots = [Hub()] + [Hub(d) for d in extra]     # every bot has its own folder, token and state
+    for b in bots[1:]:
+        threading.Thread(target=b.run, daemon=True).start()
+    bots[0].run()
