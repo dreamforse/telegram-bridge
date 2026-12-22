@@ -1,4 +1,8 @@
-# telegram_mirror.py — FINAL Implementation Spec v2.0 (synthesis: robustness skeleton × fidelity renderer)
+# telegram_mirror.py — implementation spec v2.0 (historical)
+
+> **Historical document, not a description of the current code.** It was written before the mirror moved to
+> `sendRichMessage` and was not updated. Where it differs from `telegram_mirror.py`, the code is right. It is kept
+> because comments in the code refer to its section numbers. Paths, ids and names in it are placeholders.
 
 Single-file, **Python 3.14 stdlib-only** Claude Code Stop hook at
 `C:\Users\user\.claude\hooks\telegram_mirror.py`.

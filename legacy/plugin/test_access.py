@@ -8,6 +8,7 @@ themselves into the allowlist. Runs fully offline in an isolated state dir.
 """
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -82,6 +83,28 @@ class TestOwnerGating(unittest.TestCase):
         self.assertEqual(len(m._sent), 1, "owner gets a response")
 
 
+    def test_only_a_delivered_message_clears_stop(self):
+        async def nothing(*a, **k):
+            pass
+
+        kept = srv.emit_channel, srv.bot
+        srv.emit_channel = nothing
+        srv.bot = types.SimpleNamespace(send_chat_action=nothing,
+                                        set_message_reaction=nothing)
+        try:
+            for uid, kind, left in ((STRANGER, "private", True),
+                                    (STRANGER, "supergroup", True),
+                                    (OWNER, "private", False)):
+                self.flag.write_text("1")
+                m = msg(uid, "hi", kind)
+                m.date = m.message_id = m.message_thread_id = None
+                m.is_topic_message = False
+                run(srv._handle_inbound(m, "hi"))
+                self.assertEqual(self.flag.exists(), left)
+        finally:
+            srv.emit_channel, srv.bot = kept
+
+
 class TestInboundGate(unittest.TestCase):
     def test_stranger_not_delivered_in_pairing(self):
         seed("pairing")
@@ -136,6 +159,44 @@ class TestOutboundGuard(unittest.TestCase):
             acc.assert_sendable(str(acc.STATE_DIR / "access.json"))
         # inbox attachments are allowed
         acc.assert_sendable(str(acc.STATE_DIR / "inbox" / "photo.jpg"))
+
+    def test_reply_stays_in_its_topic(self):
+        seed()
+        seen = []
+
+        async def send(*a, **k):
+            seen.append(k)
+
+        photo = acc.STATE_DIR / "inbox" / "a.png"
+        photo.parent.mkdir(exist_ok=True)
+        photo.write_bytes(b"x")
+        kept, srv.bot = srv.bot, types.SimpleNamespace(
+            send_message=send, send_photo=send)
+        try:
+            run(srv._handle_reply({"chat_id": OWNER, "text": "hi",
+                                   "message_thread_id": "7",
+                                   "files": [str(photo)]}))
+        finally:
+            srv.bot = kept
+        self.assertEqual(seen, [{"message_thread_id": 7}] * 2)
+
+
+class TestNoSecretsInLogs(unittest.TestCase):
+    def test_token_and_proxy_password_are_hidden(self):
+        url = "https://api.telegram.org/file/bot%s/a.jpg" % srv.TOKEN
+        try:
+            raise RuntimeError("404 " + url)
+        except RuntimeError:
+            record = logging.LogRecord(
+                "x", logging.ERROR, "", 0, "proxy %s",
+                ("http://user:pa55@host:1",), sys.exc_info())
+        text = srv._SafeFormatter("%(message)s").format(record)
+        self.assertNotIn(srv.TOKEN, text)
+        self.assertNotIn("pa55", text)
+        self.assertIn("host:1", text)
+
+    def test_import_opens_no_log_file(self):
+        self.assertFalse((acc.STATE_DIR / "debug.log").exists())
 
 
 if __name__ == "__main__":

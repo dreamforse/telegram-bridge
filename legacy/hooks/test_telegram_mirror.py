@@ -21,14 +21,8 @@ except Exception:
     pass
 
 HOOKS = os.path.dirname(os.path.abspath(__file__))
-REAL_TRANSCRIPT = (r"C:\Users\user\.claude\projects\C--Users-user"
-                   r"\00000000-0000-0000-0000-000000000000.jsonl")
-# Frozen one-time copy of the live transcript (2026-07-07). NEVER regenerate:
-# exact counts below are pinned to THIS snapshot. The live file keeps growing,
-# so it only gets monotonic-bound assertions (test_live_transcript_bounds).
-FIXTURE_SNAPSHOT = os.path.join(HOOKS, "fixtures", "transcript_snapshot.jsonl")
-FROZEN_COUNTS = (566, 396, 170)     # turns, mirrors, skips @ freeze
-FROZEN_MAX_CHARS = 3287
+# the module takes its paths from the home folder at import: keep the real one out of the tests
+os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="tm_home_")
 
 if "telegram_mirror" in sys.modules:
     tm = sys.modules["telegram_mirror"]
@@ -740,46 +734,20 @@ class TestExtraction(Base):
         r3 = tm.extract_turn(jsonl(CH(), a_nouuid("первый ответ")))
         self.assertEqual(k1, [k for k, _ in r3])
 
-    @unittest.skipUnless(os.path.exists(FIXTURE_SNAPSHOT),
-                         "frozen fixture absent")
-    def test_frozen_snapshot_replay(self):
-        """Exact counts against the FROZEN copy — fully reproducible."""
+    def test_replay_counts(self):
+        """Whole-file replay: totals and reasons of a small transcript."""
+        path = os.path.join(tempfile.mkdtemp(prefix="tm_test_"), "t.jsonl")
+        with open(path, "wb") as f:
+            f.write(jsonl(CH(), A(T("ответ")),
+                          CH(uuid="u2"), A(TU(REPLY, chat_id="1", text="x")),
+                          U("вопрос", uuid="u3"), A(T("раз"), T("два")))
+                    + b"not json\n")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            total, mirrors, skips, max_chars = tm.replay_all(
-                FIXTURE_SNAPSHOT, verbose=False)
-        self.assertEqual((total, mirrors, skips), FROZEN_COUNTS,
-                         buf.getvalue()[-2000:])
-        self.assertEqual(max_chars, FROZEN_MAX_CHARS)
-        self.assertLess(max_chars, 4096)
-
-    @unittest.skipUnless(os.path.exists(REAL_TRANSCRIPT),
-                         "real transcript absent")
-    def test_live_transcript_bounds(self):
-        """The live file GROWS — assert monotonic bounds, never exact counts
-        (exact-count pinning against a live file made the suite red)."""
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            total, mirrors, skips, max_chars = tm.replay_all(
-                REAL_TRANSCRIPT, verbose=False)
-        # Only the LAST turn of a live file is in-flight: it can flip
-        # mirror<->skip as blocks append (text -> then tool_use). All earlier
-        # turns are final, hence the -1 slack on the two partition counts
-        # (observed live: frozen skips=170 -> live 169 after the in-flight
-        # turn gained trailing text).
-        self.assertGreaterEqual(total, FROZEN_COUNTS[0])
-        self.assertGreaterEqual(mirrors, FROZEN_COUNTS[1] - 1)
-        self.assertGreaterEqual(skips, FROZEN_COUNTS[2] - 1)
-        self.assertEqual(total, mirrors + skips)
-        self.assertLess(max_chars, 4096)
-        # skip-reason set unchanged: only the three known live reasons
-        allowed = {"skip:no-trailing-text",
-                   "mirror (live-skip:compact-summary)",
-                   "mirror (live-skip:manual-duplicate)"}
-        for line in buf.getvalue().splitlines():
-            m = re.match(r"^  (\S.*): \d+$", line)
-            if m:
-                self.assertIn(m.group(1), allowed, buf.getvalue()[-2000:])
+            got = tm.replay_all(path, verbose=False)
+        self.assertEqual(got, (3, 2, 1, len("раз\n\nдва")), buf.getvalue())
+        self.assertIn("bad_lines=1", buf.getvalue())
+        self.assertIn("skip:no-trailing-text: 1", buf.getvalue())
 
 
 # ============================================================ run()/delivery
@@ -1571,6 +1539,34 @@ class TestRunHybrid(RichBase):
         self.assertIn("<b>проза</b>", hc[0][0])         # HTML converter used
         self.assertIn("HTML fallback", self.read(tm.LOG_PATH))   # logged
 
+    def test_rich_failure_later_repeats_nothing(self):
+        big = "\n\n".join("параграф%d %s" % (k, "x" * 1000)
+                          for k in range(40))
+        self.write_transcript(CH(), A(T(big)))
+        hc, rc, hs, rs = self.senders()
+
+        def fail_second(md, cfg, thread_id=None):
+            if rc:
+                return tm.SendResult(False, 500, "server error")
+            return rs(md, cfg, thread_id)
+
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs, rich_send_func=fail_second),
+            "mirror")
+        got = re.findall(r"параграф\d+", rc[0][0] + "".join(h for h, _ in hc))
+        self.assertEqual(got, ["параграф%d" % k for k in range(40)])
+
+    def test_rich_429_is_waited_out(self):
+        self.write_transcript(CH(), A(T("проза")))
+        hc, rc, hs, rs = self.senders()
+        results = [tm.SendResult(False, 429, "Too Many Requests",
+                                 retry_after=0.01)]
+        self.assertEqual(
+            tm.run(self.payload(), send_func=hs,
+                   rich_send_func=lambda *a: results.pop() if results
+                   else rs(*a)), "mirror")
+        self.assertEqual((len(rc), len(hc)), (1, 0))
+
     def test_rich_over_limit_chunks_on_paragraphs(self):
         big = "\n\n".join("параграф %d %s" % (k, "x" * 1000)
                           for k in range(40))
@@ -1885,6 +1881,37 @@ class TestRunReplyToOrigin(RichBase):
 
         self.assertEqual(tm.run(p, send_func=send), "mirror-fallback")
         self.assertEqual(seen["chat"], "111111111")     # env fallback
+
+
+class TestStopGate(unittest.TestCase):
+    """stop_gate.py: only the session that talks to the channel takes the flag."""
+
+    def gate(self, d, *objs):
+        path = os.path.join(d, "t.jsonl")
+        with open(path, "wb") as f:
+            f.write(jsonl(*objs))
+        return subprocess.run(
+            [sys.executable, os.path.join(HOOKS, "stop_gate.py")],
+            input=json.dumps({"transcript_path": path}).encode(),
+            env=dict(os.environ, OZON_BRIDGE_STATE_DIR=d),
+            capture_output=True, timeout=30).stdout
+
+    def test_other_session_leaves_the_flag(self):
+        d = tempfile.mkdtemp(prefix="tm_test_")
+        flag = os.path.join(d, "stop.flag")
+        with open(flag, "w") as f:
+            f.write("1")
+        tag = CH()["message"]["content"]
+        quoted = U([{"type": "tool_result", "content": tag}], toolUseResult={})
+        self.assertEqual(self.gate(d, U("вопрос"), A(T(tag)), quoted), b"")
+        self.assertTrue(os.path.exists(flag))
+        self.assertIn(b"deny", self.gate(d, CH(), A(T("ответ"))))
+        self.assertFalse(os.path.exists(flag))
+        with open(flag, "w") as f:
+            f.write("1")
+        os.utime(flag, (1, 1))                 # stale: anyone removes it
+        self.assertEqual(self.gate(d, U("вопрос")), b"")
+        self.assertFalse(os.path.exists(flag))
 
 
 if __name__ == "__main__":

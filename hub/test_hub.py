@@ -1,5 +1,6 @@
 import unittest
 import os
+import re
 import groups
 import hub
 import lang
@@ -7,6 +8,18 @@ from lang import EN
 
 
 class T(unittest.TestCase):
+    def test_readme_names_all_settings_and_commands(self):
+        folder, code = os.path.dirname(os.path.abspath(hub.__file__)), ""
+        for name in ("hub.py", "groups.py", "conf.py", "setup.py", "autostart.py"):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                code += f.read()
+        names = re.findall(r'env(?:iron)?(?:\.get\(|\[)"(\w+)"', code) + re.findall(r'\{"command": "(\w+)"', code)
+        self.assertTrue({"OWNER_ID", "HUB_STT", "SESSION_HUB_DIR", "rewind"} <= set(names))
+        for readme in ("README.md", "README.ru.md"):
+            with open(os.path.join(folder, readme), encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual([x for x in names if not re.search(r"`/?%s\b" % x, text)], [])
+
     def test_redact(self):
         tok = "1234567890:" + "A" * 35
         self.assertNotIn(tok, hub.redact("x " + tok))
@@ -1550,7 +1563,6 @@ class T(unittest.TestCase):
     def test_every_text_has_a_translation(self):
         """Literals inside t(), self.t() and N(), and nothing else, are in the catalogue, with the same placeholders."""
         import ast
-        import re
         import lang_ru
         texts = lang_ru.TEXTS
         found, forms = {"Admin", "Guest"}, set()
@@ -1578,7 +1590,6 @@ class T(unittest.TestCase):
         """The code itself has no Cyrillic, except in patterns, and shows no plain English text without t()."""
         import ast
         import io
-        import re
         import tokenize
         cyr = re.compile("[\u0400-\u04ff]")
         for name in self.CODE:
@@ -1642,7 +1653,6 @@ class T(unittest.TestCase):
         return text
 
     def test_screens_in_both_languages(self):
-        import re
         cyr = re.compile("[\u0400-\u04ff]")
         for layout in ("", "HUB_LAYOUT=single\n"):
             english, russian = self.screens(layout), self.screens("HUB_LANG=ru\n" + layout)

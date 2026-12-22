@@ -45,17 +45,39 @@ import mcp_access
 # Logging — ALL output must go to stderr. stdout is MCP protocol.
 # ---------------------------------------------------------------------------
 
-_debug_log_path = Path.home() / ".claude" / "channels" / "ozon-bridge" / "debug.log"
-_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+TOKEN = ""  # set below, from the channel .env
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stderr),
-        logging.FileHandler(str(_debug_log_path), encoding="utf-8"),
-    ],
-)
+
+def _safe(text: str) -> str:
+    """Hide the bot token and proxy credentials: aiohttp puts the full file
+    URL, token included, into the text of its errors."""
+    if TOKEN:
+        text = text.replace(TOKEN, "***")
+    return re.sub(r"(?<=://)[^\s/@'\"]+@", "***@", text)
+
+
+class _SafeFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _safe(super().format(record))  # tracebacks included
+
+
+def _add_log_handler(handler: logging.Handler) -> None:
+    handler.setFormatter(
+        _SafeFormatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s")
+    )
+    logging.getLogger().addHandler(handler)
+
+
+def _open_debug_log() -> None:
+    """Called at start, not at import: tests must not write to a live log."""
+    mcp_access.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _add_log_handler(
+        logging.FileHandler(mcp_access.STATE_DIR / "debug.log", encoding="utf-8")
+    )
+
+
+logging.getLogger().setLevel(logging.DEBUG)
+_add_log_handler(logging.StreamHandler(sys.stderr))
 # Silence aiogram's default logging to stdout
 for name in ("aiogram", "aiohttp", "aiohttp.access"):
     logging.getLogger(name).setLevel(logging.WARNING)
@@ -132,7 +154,8 @@ mcp_server = Server(
         "the returned path. Reply with the reply tool — pass chat_id back. "
         "Use reply_to (set to a message_id) only when replying to an earlier "
         "message; the latest message doesn't need a quote-reply, omit "
-        "reply_to for normal responses.",
+        "reply_to for normal responses. If the tag has a message_thread_id "
+        "attribute, pass it back too, or the answer goes to the General topic.",
         "",
         "reply accepts file paths (files: [\"/abs/path.png\"]) for "
         "attachments. Use react to add emoji reactions, and edit_message for "
@@ -231,6 +254,13 @@ async def list_tools() -> list[Tool]:
                         "type": "string",
                         "description": "Message ID to thread under.",
                     },
+                    "message_thread_id": {
+                        "type": "string",
+                        "description": (
+                            "Forum topic to answer in: message_thread_id of "
+                            "the inbound message, if it has one."
+                        ),
+                    },
                     "files": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -325,7 +355,7 @@ async def call_tool(
         else:
             return [TextContent(type="text", text=f"unknown tool: {name}")]
     except Exception as exc:
-        return [TextContent(type="text", text=f"{name} failed: {exc}")]
+        return [TextContent(type="text", text=_safe(f"{name} failed: {exc}"))]
 
 
 async def _handle_reply(args: dict[str, Any]) -> list[TextContent]:
@@ -334,6 +364,8 @@ async def _handle_reply(args: dict[str, Any]) -> list[TextContent]:
     reply_to = args.get("reply_to")
     files = args.get("files", [])
     fmt = args.get("format", "text")
+    thread = args.get("message_thread_id")
+    topic = {"message_thread_id": int(thread)} if thread else {}
 
     mcp_access.assert_allowed_chat(chat_id)
 
@@ -350,7 +382,7 @@ async def _handle_reply(args: dict[str, Any]) -> list[TextContent]:
     sent_count = 0
 
     for i, chunk in enumerate(chunks):
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = dict(topic)
         if parse_mode:
             kwargs["parse_mode"] = parse_mode
 
@@ -385,11 +417,13 @@ async def _handle_reply(args: dict[str, Any]) -> list[TextContent]:
             await bot.send_photo(
                 int(chat_id),
                 types.FSInputFile(filepath),
+                **topic,
             )
         else:
             await bot.send_document(
                 int(chat_id),
                 types.FSInputFile(filepath),
+                **topic,
             )
 
     return [TextContent(type="text", text=f"Sent {sent_count} message(s)")]
@@ -778,11 +812,6 @@ async def _handle_inbound(
     chat_type = message.chat.type
     logger.debug(">>> sender=%s chat=%s type=%s", sender_id, chat_id, chat_type)
 
-    # A new instruction supersedes a pending /stop — clear the flag so the
-    # PreToolUse gate never blocks work the owner just asked for.
-    with suppress(OSError):
-        STOP_FLAG.unlink()
-
     result = mcp_access.gate(sender_id, chat_id, chat_type)
     logger.debug(">>> gate result: %s", result.action)
 
@@ -830,6 +859,12 @@ async def _handle_inbound(
             if not addressed and not no_mention_config:
                 logger.debug(">>> group: no orchestrator mention, dropped")
                 return
+
+    # A delivered instruction supersedes a pending /stop — clear the flag so
+    # the PreToolUse gate never blocks work that was just asked for. Dropped
+    # and unpaired senders never get here, so they cannot cancel a stop.
+    with suppress(OSError):
+        STOP_FLAG.unlink()
 
     # Permission-reply intercept
     perm_match = mcp_access.PERMISSION_REPLY_RE.match(text)
@@ -1240,6 +1275,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    _open_debug_log()
     if _channel_session_check() is False:
         logger.info(
             "Not the channel session (no ozon-bridge channel flag) — exiting "

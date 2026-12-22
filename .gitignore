@@ -1,11 +1,35 @@
+# Python
 __pycache__/
 *.pyc
+.venv/
+venv/
+
+# Settings and secrets. The services keep them outside the repository, unless SESSION_HUB_DIR
+# or OZON_BRIDGE_STATE_DIR points here.
 .env
+.env.*
 *.env
 gemini_sa.json
-*.state.json
+
+# Runtime files of the hub
+state.json
+state.json.*
 *.log
+*.log.*
+inbox/
+rewind/
+bots/
+groups/
+
+# Runtime files of the legacy plugin and hooks
+access.json
+access.tmp
+access.corrupt-*
+approved/
+poller.lock
 stop.flag
 mirror.off
-inbox/
-approved/
+telegram_mirror.lock
+*.state.json
+*.state.json.tmp
+*.failed.jsonl

@@ -1,114 +1,165 @@
+**English** | [Русский](README.ru.md)
+
 # Session hub
 
-Отдельная служба: один топик в личке с ботом = одна фоновая сессия Claude Code.
-Работает независимо от плагина и требует своего бота (два поллера на одном токене дают 409).
+Reference for the hub: commands, settings, groups and internals. For installation, autostart, security and troubleshooting
+see the [main page](../README.md).
 
-## Возможности
+## Commands
 
-- Новый топик создаёт сессию; новая фоновая сессия на компьютере сама создаёт топик.
-- `/sessions` подключает уже идущие сессии; `/info` — карточка сессии или сводка по всем.
-- `AskUserQuestion` приходит кнопками: несколько вопросов, мультивыбор, свой вариант текстом.
-- `/model`, `/effort`, `/mode`, `/bypass [off]` — для сессии топика; вне топика — для новых сессий.
-- `/rename имя` (или переименование топика) меняет имя сессии; `/fork [текст]` — новая сессия с той же памятью.
-- `/icon` — свой значок топика; ⚡ (работает) и ❓ (ждёт решения) ставятся сами.
-- Сообщения между сессиями видны в обоих топиках, со ссылкой на второй.
-- Команды Claude Code (`/compact`, `/context`…) уходят в сессию, их вывод приходит в топик.
-  Окна, которые работают только в терминале (`/config`, `/goal` без текста), хаб закрывает и сообщает об этом.
-- `/diff [git]` — изменения сессии: список файлов, просмотр по страницам, вся разница одной HTML-страницей.
-  Данные из журнала, поэтому правки через Bash видны только в режиме Git. Там же видны новые файлы, которых Git
-  ещё не знает (не больше 100, кроме перечисленных в `.gitignore`).
-- `/rewind` — вернуться к моменту перед выбранным сообщением: разговор, файлы или всё вместе. Файлы возвращает
-  Claude Code: все, за которыми он следит, даже если потом их менял Bash или ты сам; список виден заранее.
-  Откаты отменяются по одному, начиная с последнего (кнопка есть и в `/rewind`):
-  прежний журнал остаётся на диске, копии файлов — в `~/.claude/channels/session-hub/rewind/`.
-- `/btw вопрос` — вопрос в сторону, сессия его не запоминает. `/usage` — лимиты; предупреждения на 80 и 95 %.
-- Запрос прав: разрешить один раз, отклонить или дать полный доступ. Кнопки действуют только на показанный запрос:
-  когда он закрыт, они исчезают.
-- Комментарии сессии по ходу работы (💭) приходят без звука.
-- Ход воркфлоу и субагентов: фазы, готовые и работающие агенты.
-- Живой статус с кнопкой «Стоп», файлы. Голос — после отдельной настройки, см. «Голосовые».
-- Ответ на сообщение или выделенная цитата передаются сессии как контекст. Пересланный текст помечается как чужой
-  и командой не считается. Альбом и длинный текст, который Telegram разрезал, приходят в сессию одним сообщением.
-- Правка уже отправленного сообщения в сессию не передаётся, бот об этом напомнит.
+| Command | What it does |
+|---|---|
+| `/sessions` | Topics layout: connect sessions that already run |
+| `/chats`, `/new [text]` | One-chat layout: choose a session, start a new one |
+| `/info` | Card of the session, or a summary of all sessions |
+| `/model`, `/effort`, `/mode` | Settings of this session. Outside topics, or right after `/new` in one chat: settings for new sessions |
+| `/bypass`, `/bypass off` | Full access without questions, and back to `HUB_PERMISSION_MODE` |
+| `/rename name` | Rename the session. In the topics layout you can also rename the topic |
+| `/fork [text]` | New session with the same memory |
+| `/diff`, `/diff git` | Changes made by the session, or changes in the Git working tree |
+| `/rewind` (or `/undo`) | Return the conversation, the files or both to the moment before a message |
+| `/btw question` | Side question. The session does not stop and does not remember it |
+| `/usage` (or `/cost`) | Plan limits. Warnings at 80% and 95% come by themselves |
+| `/icon` | Topics layout: your own icon of the topic. ⚡ (working) and ❓ (waiting for you) appear automatically |
+| `/groups` | Groups and their settings |
+| `/stop` | Stop the current turn, like Esc, and clear the queue of the session |
+| `/unlink` | Disconnect the session from the chat. The session goes on |
+| `/help` | Short help |
 
-## Два вида: темы и один чат
+Other slash commands, such as `/compact`, `/context`, `/goal`, `/loop` or `/recap`, go to the session, and their output comes
+back to the chat. The hub closes windows that work only in the terminal, such as `/config`, and tells you about it.
 
-`HUB_LAYOUT=topics` (по умолчанию) — тема на сессию. `HUB_LAYOUT=single` — все сессии в одном чате:
-`/chats` выбирает сессию, `/new [текст]` начинает новую, ответ на сообщение бота уходит в ту сессию,
-от которой оно пришло. От невыбранных сессий приходят только итоговые ответы, с именем сессии.
+## How it behaves
 
-Один процесс обслуживает несколько ботов: основной настроен в `session-hub/.env`, остальные — в
-`session-hub/bots/<имя>/.env`, у каждого свой токен. Сессии у них общие.
+- **New sessions.** In the topics layout, a background session started on the computer gets a topic by itself.
+- **Questions** come as buttons. You can choose several options or reply with your own text.
+- **Permission requests** offer: allow once, deny, full access until cancelled. The buttons act only on the request that is
+  shown and disappear when it is closed.
+- **Progress.** The status line shows tools, subagents and workflow phases. Thinking summaries (💭) arrive without sound.
+- **Messages between sessions** are shown in both topics with a link to the other one.
+- **Replies and quotes** are passed to the session as context. A forwarded text is marked as someone else's and is never
+  treated as a command. An album, or a long text split by Telegram, arrives as one message.
+- **Files** up to 20 MB (the limit of Telegram for bots) are saved on the computer, and the session gets the path.
+- **Edits** of a message that was already passed to the session are not passed on. The bot tells you so.
+- **`/diff`** uses the session transcript, so changes made through Bash are visible only in `/diff git`. That view covers the
+  whole repository, including up to 100 new files that Git does not track yet and does not ignore.
+- **`/rewind`** shows first which files will change. Claude Code restores every file that it tracks, also if Bash or you
+  changed it later. Rewinds are undone one at a time, starting with the latest, up to 10 for a session.
 
-## Группы
+## Topics and one chat
 
-Бот отвечает в группе, если его добавил владелец (`OWNER_ID`) или администратор из `ADMIN_IDS` (через запятую).
-Если добавил кто-то другой, бот молчит и спрашивает владельца. Участники могут только писать; их команды игнорируются.
-`ADMIN_IDS` — числа через запятую; если там что-то ещё, администратором остаётся только владелец, и бот об этом напишет.
+`HUB_LAYOUT=topics` (default) gives every session a topic. With `HUB_LAYOUT=single` all sessions share one chat: `/chats`
+selects a session, `/new [text]` starts one, and a reply to a message of the bot goes to the session that the message came
+from. Sessions that are not selected send only their final answers, with the name of the session.
 
-- Настройки — в личке владельца, `/groups`: модель, усилие, доступ, проект, когда отвечать, чаты, выключить.
-- В группе администратору доступны `/on`, `/off`, `/new`, `/stop`, `/model`, `/effort`, `/when mention|all`, `/settings`.
-- Анонимный администратор для бота — обычный участник: Telegram не сообщает, кто это. Чтобы управлять ботом, выключите анонимность.
-- Вопросы идут в сессию по одному: следующий ждёт ответа на предыдущий, ответ приходит в ту тему и тому, кто спросил.
-- Из группы сессия получает только текст. Фото, файлы и голосовые не передаются: при подписи сессия узнаёт, что вложение было.
-- Сессия группы всегда запускается с `--restricted --safe-mode --strict-mcp-config` и явным списком инструментов:
-  веб-поиск либо веб-поиск и чтение одной папки. Выполнять команды и менять файлы она не может.
-- Доступ на чтение открывает участникам **любой** файл папки проекта. Домашнюю папку, папки над ней, `~/.claude` и папку хаба открыть нельзя.
-- Почту владельца Claude Code сам добавляет в контекст. Хаб вырезает из ответов её, имя пользователя, пути домашней папки, хаба и
-  открытого проекта. Короткое или общее имя (`max`, `admin`) скрывается только в путях. Фильтр не гарантия: хитрую
-  кодировку и другие пути он пропустит.
-- На участника — 20 сообщений в час.
-- Сессию группы нельзя подключить к личному чату ни в одном из ботов.
+## Settings
 
-## Запуск
-
-`python hub/setup.py` создаёт настройки сам, первым вопросом спрашивает язык. Вручную:
-
-`~/.claude/channels/session-hub/.env`:
+`python hub/setup.py` writes the main settings to `~/.claude/channels/session-hub/.env`. When run again, it keeps what it does
+not ask about. You can also edit the file by hand and restart the hub.
 
 ```
-TELEGRAM_BOT_TOKEN=<токен отдельного бота>
-OWNER_ID=<ваш user id>
-HUB_LANG=ru                             # язык бота: en (по умолчанию) или ru; у каждого бота свой
-TELEGRAM_PROXY=http://127.0.0.1:10809   # необязательно
-HUB_CWD=<папка для новых сессий>        # по умолчанию домашняя
-HUB_PERMISSION_MODE=auto                # к этому режиму возвращает /bypass off
-HUB_HIDE_PREFIX=<начало имени>          # необязательно: таким сессиям топик не создаётся
+TELEGRAM_BOT_TOKEN=<token of the bot>
+OWNER_ID=<your numeric Telegram id>
+HUB_LANG=en
+HUB_LAYOUT=topics
+HUB_CWD=C:/projects/my-app
 ```
 
-В @BotFather включить Threaded Mode, выключить «Disallow users to create new threads»,
-включить «Restrict bot usage» (не включайте, если бот будет отвечать другим людям в группе). Затем `pip install -r hub/requirements.txt` и `python hub/hub.py`.
-Тесты: `python hub/test_hub.py` (без сети).
+A value may be in quotes. A comment after a value starts with ` # `, with spaces around the sign.
 
-### Голосовые
+**Keys of `.env`**
 
-Распознавания в комплекте нет. Подключите свою функцию: она получает байты файла OGG/Opus и возвращает текст.
+| Key | Default | Meaning |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | required | Token of a bot that nothing else polls |
+| `OWNER_ID` | required | Numeric Telegram id of the owner |
+| `HUB_LANG` | `en` | Language of the bot: `en` or `ru` |
+| `HUB_LAYOUT` | `topics` | `topics` or `single` |
+| `HUB_CWD` | home folder | Folder for new sessions. Set it: Claude Code does not start background sessions in the home folder |
+| `HUB_PERMISSION_MODE` | `auto` | Mode of new sessions and of `/bypass off`: `auto`, `acceptEdits`, `plan`, `manual` or `bypassPermissions` |
+| `TELEGRAM_PROXY` | none | Proxy for Telegram: `http://host:port` or `socks5h://host:port` |
+| `ADMIN_IDS` | none | Numeric ids of more group administrators, separated by commas. Anything but numbers makes the whole list invalid |
+| `HUB_HIDE_PREFIX` | none | Sessions whose names start with this text are not listed and get no topics |
+| `HUB_STT` | see [Voice messages](#voice-messages) | Speech recognition function: `<file.py>:<function>` |
+
+**Environment variables of Windows**
+
+| Variable | Meaning |
+|---|---|
+| `SESSION_HUB_DIR` | Another folder instead of `~/.claude/channels/session-hub`. For autostart, set it permanently with `setx` |
+| `CLAUDE_CONFIG_DIR` | Folder of Claude Code instead of `~/.claude`. The hub reads transcripts there. Its own folder does not move |
+| `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*AUTH`, `CLAUDE_CODE_CLIENT_*`, `CLAUDE_CODE_CERT_STORE`, `CLAUDE_CODE_API_KEY_HELPER*` | Sign-in and provider, passed to Claude Code. **If `ANTHROPIC_API_KEY` is set, sessions may be billed to that key** |
+| `CLAUDE_CODE_GIT_BASH_PATH`, `CLAUDE_CODE_MAX_*`, `CLAUDE_CODE_DISABLE_*`, `CLAUDE_CODE_ENABLE_*`, `CLAUDE_CODE_PROXY_*`, `CLAUDE_CODE_SUBAGENT_MODEL*` | Also passed to Claude Code |
+
+The hub removes other variables that start with `CLAUDE`, because they may belong to the session that started it. All variables
+with other names are passed on.
+
+### Several bots
+
+One process serves several bots. The main bot uses `session-hub/.env`, the others use `session-hub/bots/<name>/.env`. Create
+those files by hand. Each needs its own token and all its own settings, including `OWNER_ID`, `HUB_LANG` and `HUB_LAYOUT`.
+All bots work with the same sessions, so the owner of any of them can run commands on this computer. A bot with wrong
+settings is skipped, and the main bot reports it.
+
+### Voice messages
+
+Speech recognition is not included. Connect a function that takes the bytes of an OGG/Opus file and returns the text:
 
 ```
-HUB_STT=C:/tools/stt.py:transcribe      # файл и функция в нём
+HUB_STT=C:/tools/stt.py:transcribe
 ```
 
-Без настройки берётся `~/.claude/channels/agents/_runtime/tools.py:stt_transcribe`, если такой файл есть.
-Если функции нет или она не сработала, бот отвечает, что голосовое не распознано.
+The hub runs this function in its own process. Without the setting it uses the function `stt_transcribe` from
+`~/.claude/channels/agents/_runtime/tools.py`, if that file exists. If recognition fails, the bot tells you.
 
-## Как устроено
+## Groups
 
-- Исходящие сообщения хранятся в `state.json`, пока Telegram их не примет: обрыв связи и лимиты их не теряют.
-  Если неясно, дошло ли сообщение, хаб повторит его не больше двух раз.
-- Если сессия не принимает сообщение, оно ждёт в очереди: 8 попыток примерно за 15 минут, потом бот спросит, повторить
-  или снять. Сообщение, на котором хаб перезапустили, само не повторяется: владелец получает предупреждение.
-- Предыдущая версия состояния — `state.json.bak`. Повреждённый файл откладывается как `state.json.bad-<время>`.
-- Полученные файлы (`inbox/`) и копии для отмены отката (`rewind/`) удаляются через 30 дней; копии последнего
-  отката сохраняются. Журнал `hub.log` обрезается на 2 МБ, прошлая часть — `hub.log.1`.
-- Состояние: `claude agents --json --all`; тексты: журнал сессии `~/.claude/projects/*/<id>.jsonl`.
-- Доставка: текст печатается в живую сессию через `claude attach` (ConPTY, только Windows), поэтому
-  таймеры и фоновые задачи не прерываются. «Стоп» = Esc. Закрытая сессия поднимается через `--resume`.
-- Модель, усилие и права у существующей сессии изменить нельзя: разговор продолжается в копии,
-  топик переезжает на неё, старая сессия
-  убирается из списка (журнал остаётся). `/effort ultracode` включается без копии.
-  Если ultracode включён поверх обычного усилия, копия стартует с этим усилием, а ultracode хаб включает в ней заново.
+The bot answers in a group if the owner or an administrator from `ADMIN_IDS` added it. If someone else added it, the bot stays
+silent and asks the owner. Members can only write messages, their commands are ignored.
 
-## Безопасность
+- The owner changes the settings with `/groups` in the private chat: model, effort, access, project, when to answer, chats, on
+  and off.
+- In the group, administrators can use `/on`, `/off`, `/new`, `/stop`, `/model`, `/effort`, `/when mention|all` and `/settings`.
+- An anonymous administrator is an ordinary member for the bot, because Telegram does not say who it is.
+- Questions go to the session one at a time. The answer goes to the topic and to the person who asked.
+- The session gets only text from a group. It is told that a photo or file was attached, but does not see it.
+- A member who is not an administrator can send 20 messages per hour.
+- A group session cannot be connected to a private chat in any bot of the hub.
 
-Хаб выполняет сообщения владельца на его компьютере. Все остальные отправители игнорируются по
-`OWNER_ID`. Тексты сессий проходят через Telegram; секреты маскируются по шаблонам, без гарантии.
+Before the first use, run `claude` once in `~/.claude/channels/session-hub/groups` and confirm that you trust the folder.
+
+What limits a group session:
+
+- It always runs with `--restricted --safe-mode --strict-mcp-config` and an explicit list of tools: web search only, or web
+  search and reading one folder. It cannot run commands or change files.
+- Read access opens **every** file of the project folder to the members. The home folder, its parents, `~/.claude` and the
+  folder of the hub cannot be opened.
+- Claude Code adds the e-mail of the account to the context by itself. The hub removes from the answers this e-mail, the name of the
+  Windows user and the paths of the home folder, the hub and the open project. A short or common user name (`max`, `admin`) is
+  hidden only inside paths. This filter is not a guarantee: it misses other paths and unusual encodings.
+
+## How it works
+
+- State of the sessions: `claude agents --json --all`. Texts: the transcripts `~/.claude/projects/*/<id>.jsonl`.
+- The hub types a message into the live session through `claude attach` in a Windows pseudo console (ConPTY), so timers and
+  background tasks go on. Stop is Esc. A closed session is started again with `--resume`.
+- Claude Code fixes the model, effort and permission mode when a session starts. To change them, the hub continues the
+  conversation in a copy, moves the topic to it and removes the old session from the list. Its transcript stays on disk.
+  `/effort ultracode` is switched on in the live session, without a copy.
+- Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
+  repeats it at most twice.
+- If a session does not accept a message, the message waits in a queue. After 8 attempts in about 15 minutes the bot asks
+  whether to try again or remove it. A message that was being handled when the hub restarted is not repeated: the owner gets a
+  warning.
+
+Files in `~/.claude/channels/session-hub/`:
+
+| File | Contents |
+|---|---|
+| `.env` | Settings and the token |
+| `state.json`, `state.json.bak` | State and its previous version. A damaged file is set aside as `state.json.bad-<time>` |
+| `hub.log`, `hub.log.1` | Log, up to 2 MB, and its previous part |
+| `inbox/` | Received files, kept for 30 days |
+| `rewind/` | Copies of files made before a rewind, kept for 30 days or while an undo needs them |
+| `groups/` | Empty working folders of group sessions |
+| `bots/<name>/` | The same for an extra bot. Received files of all bots are in the main `inbox/` |

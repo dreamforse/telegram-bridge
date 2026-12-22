@@ -1,108 +1,177 @@
+**English** | [Русский](README.ru.md)
+
 # telegram-bridge
 
-Telegram как пульт для Claude Code: пишите сессиям с телефона, отвечайте на их вопросы, смотрите изменения,
-откатывайте, управляйте моделью и правами. Работает с фоновыми сессиями, которые идут на вашем компьютере.
+Control the Claude Code sessions on your Windows computer from Telegram: send prompts, answer questions, approve
+actions, review and undo changes.
 
-## Что выбрать
+The bridge is a small Python service (the *hub*) that runs on the computer where Claude Code runs. It works with Claude
+Code background sessions. You can continue the same session at the computer at any time.
 
-| | Темы | Один чат |
-|---|---|---|
-| Как выглядит | У каждой сессии своя тема в личке с ботом | Все сессии в одном чате, нужную выбирает `/chats` |
-| Кому подходит | Ведёте несколько сессий сразу | Обычно одна сессия, нужен простой чат |
-| Новая сессия | Создайте тему и напишите | `/new текст` |
-| Что нужно от бота | Включить Threaded Mode в @BotFather | Ничего |
-| Настройка | `HUB_LAYOUT=topics` | `HUB_LAYOUT=single` |
+```mermaid
+flowchart LR
+    you["You: private chat"] <--> tg["Telegram Bot API"]
+    group["Group members"] <--> tg
+    tg <--> hub["hub.py on your computer"]
+    hub -- "types into the live session" --> s["Claude Code background sessions"]
+    s -- "session list and transcripts" --> hub
+```
 
-Остальные возможности одинаковы, формат можно сменить позже: поменяйте `HUB_LAYOUT`,
-удалите `state.json` рядом с `.env` и подключите сессии заново. В обоих бота можно добавить в **группу**:
-вы управляете, участники только пишут, доступа к командам и правке файлов у группы нет.
-
-## Установка
-
-Нужны Windows, Python 3.10+ и Claude Code с выполненным входом. На Linux и macOS не работает: ввод в живую сессию
-сделан через Windows ConPTY.
+What the private chat looks like, as a schematic:
 
 ```
-pip install -r hub/requirements.txt
-python hub/setup.py      # спросит токен, формат и папку, сам определит ваш id
+Chat with the bot
+├─ General                      /sessions, /usage, /groups, settings for new sessions
+├─ ⚡ Fix the login form        this session is working
+│     you   The form loses the password after an error
+│     bot   live status with a Stop button, then the answer
+├─ ❓ Update dependencies       this session is waiting for you
+│     bot   🔐 The session asks for permission: ...
+│           [Allow once]  [Deny]  [Full access until cancelled]
+└─ a new topic                  starts a new session
+```
+
+## Features
+
+- **Sessions.** Start a session from the phone, or connect one that already runs. Rename it, or fork it with its memory.
+- **Live status.** Current tool, elapsed time, subagents and workflow progress, with a Stop button.
+- **Questions and permissions as buttons.** This includes questions with several choices and answers in your own words.
+- **Review.** `/diff` shows changed files page by page or as one HTML file, `/diff git` shows the Git working tree.
+- **Undo.** `/rewind` returns the conversation, the files or both to the moment before a message. A rewind can be undone.
+- **Settings per session.** Model, reasoning effort and permission mode.
+- **Side questions** with `/btw`, plan limits with `/usage`, and warnings at 80% and 95% of a limit.
+- **Files and context.** Photos, documents, albums, replies, quotes and forwarded messages reach the session. Voice messages
+  need a speech recognition function of your own.
+- **Groups.** Members can ask Claude questions in a group chat with restricted tools.
+- **Several bots** in one process, each in **English or Russian**.
+- **Outages.** Messages wait on disk until Telegram or the session accepts them.
+
+## Topics or one chat
+
+| | Topics | One chat |
+|---|---|---|
+| Looks like | Every session has its own topic in the private chat with the bot | All sessions share one chat, `/chats` selects one |
+| Suits | Several sessions at the same time | Usually one session, a plain chat |
+| New session | Create a topic and write in it | `/new text` |
+| Needs | Threaded Mode, turned on in @BotFather | Nothing |
+| Setting | `HUB_LAYOUT=topics` (default) | `HUB_LAYOUT=single` |
+
+To change the layout later, edit `HUB_LAYOUT` in `.env` and restart the hub. Connected sessions, groups and undo records
+are kept.
+
+## Requirements
+
+- Windows. The hub types into live sessions through the Windows pseudo console, so it does not work on Linux or macOS.
+- Python 3.10 or newer from python.org.
+- Claude Code, signed in, in a version that has background sessions. The setup checks this.
+- A Telegram bot used only by the hub. Two programs cannot poll one bot.
+
+## Installation
+
+1. In your project folder, run `claude` once and confirm that you trust the folder. Background sessions start only in
+   trusted folders, and never in the home folder.
+2. Create a bot in [@BotFather](https://t.me/BotFather). For topics, turn on *Threaded Mode* in Bot Settings and turn off
+   *Disallow users to create new threads*. If you do not plan to use groups, also turn on *Restrict bot usage*.
+3. Run:
+
+```
+git clone <URL of this repository> telegram-bridge
+cd telegram-bridge
+python -m pip install -r hub/requirements.txt
+python hub/setup.py
 python hub/hub.py
 ```
 
-Все команды, группы, несколько ботов и устройство описаны в [hub/README.md](hub/README.md).
+`setup.py` checks Claude Code, asks for the language, token, proxy, layout and project folder, and finds your Telegram id:
+you send the bot a code shown on the screen. It writes the settings to `~/.claude/channels/session-hub/.env`. All settings
+are listed in [hub/README.md](hub/README.md#settings).
 
-**Важно.** Бот выполняет ваши сообщения на вашем компьютере, а тексты сессий проходят через Telegram.
-Не давайте никому токен и включите Restrict bot usage в @BotFather, если не пользуетесь группами.
+`hub.py` prints the bot name, the layout and the path of the log. Send the bot `/help` to see the commands.
 
----
+## Autostart
 
-Ниже описан прежний плагин канала (`plugin/`, `hooks/`). Новым пользователям он не нужен. Не включайте его на том же
-боте, что и хаб: два поллера на одном токене мешают друг другу.
+Started as above, the hub stops when you close the window. To run it without a window whenever you are signed in to Windows:
 
-# Прежний плагин
+```
+python hub/autostart.py install
+```
 
+This creates the Task Scheduler task `Claude session hub` and starts it. The task starts the hub at sign-in, and again within
+5 minutes if it is not running. The computer must be on, awake and signed in.
 
-Telegram ↔ Claude Code мост: MCP-плагин канала + зеркальные hooks. Превращает
-Telegram-бота в полноценный пульт управления сессией Claude Code.
-
-## Возможности
-
-| Функция | Как работает |
+| To do this | Run |
 |---|---|
-| Входящие сообщения | бот (aiogram, long-polling) → MCP channel-notification → сессия |
-| Авто-зеркало ответов | `Stop`-hook: финальный текст ответа → markdown→Telegram-HTML → чат |
-| ⚙️ Промежуточные сообщения | `PostToolUse`-hook: завершённые рабочие комментарии летят по ходу |
-| Голос → текст | плагин сам скачивает voice и транскрибирует через Gemini (Vertex AI) |
-| Фото/файлы | в обе стороны (`reply` c `files`, входящие фото/документы) |
-| `/stop` | мягкий Ctrl+C: флаг → `PreToolUse`-гейт блокирует следующее действие |
-| `/sess` | запрос статуса сессии (доставляется как обычное сообщение) |
-| `/reload` | перечитать `.env` канала на лету |
-| Доступ | pairing/allowlist (`skills/access`), приватные команды — только владельцу |
+| Update | `schtasks /End /TN "Claude session hub"`, `git pull`, `python -m pip install -r hub/requirements.txt`, `schtasks /Run /TN "Claude session hub"` |
+| Restart after a change in `.env` | `schtasks /End /TN "Claude session hub"`, then `schtasks /Run /TN "Claude session hub"` |
+| Pause | `schtasks /Change /TN "Claude session hub" /DISABLE`, then `schtasks /End /TN "Claude session hub"` |
+| Resume | `schtasks /Change /TN "Claude session hub" /ENABLE`, then `schtasks /Run /TN "Claude session hub"` |
+| Remove | `python hub/autostart.py remove` |
 
-## Структура
+If you move the folder, run `install` again.
+
+## Groups
+
+Add the bot to a group yourself, and it starts to answer there. If someone else adds it, it stays silent and asks you first.
+Members can only write messages. A group session has web search and, if you allow it, read access to one project folder. It
+cannot run commands or change files. You manage groups with `/groups` in the private chat. Read
+[the details and limits](hub/README.md#groups) before you open a folder to a group.
+
+## Security model and limits
+
+The hub gives a Telegram chat control over a program that can run commands on your computer.
+
+- **In the private chat only the owner is heard.** Messages are accepted only from the numeric Telegram id in `OWNER_ID`.
+  Whoever gets into that Telegram account can run commands on your computer, so use two-step verification there.
+- **The bot token is a secret.** With it, someone can read incoming messages and write as the bot. It is stored in `.env`,
+  and `setup.py` lets only your Windows user read that file.
+- **Text passes through Telegram** and is not end-to-end encrypted: prompts, answers, diffs and the files you send. The hub masks tokens, keys and
+  passwords that it recognizes by pattern. This is not a guarantee.
+- **Permissions are those of Claude Code.** New sessions start in `auto` mode unless you change `HUB_PERMISSION_MODE`.
+  `/bypass` lets the session run anything without asking.
+- **The owner of an extra bot has the same power as you.** All bots of the hub work with the same sessions.
+- **Groups are open to their members.** Guests can write to a restricted session and see its answers. `ADMIN_IDS` are
+  trusted people: they can turn the bot on in groups and manage it there.
+- **Local copies.** `state.json` holds undelivered messages, `inbox/` received files, `rewind/` copies of files before a
+  rewind. Files in the two folders are deleted after 30 days, except copies that an undo still needs.
+
+Other limits:
+
+- The hub relies on the terminal screen and on local files of Claude Code, which are not a stable interface. An update of
+  Claude Code can break it.
+- Delivery is not exactly once. If the connection breaks at the wrong moment, a message can arrive up to three times. It can
+  be lost if the result stays unknown after three attempts.
+- To change the model, effort or permission mode of an existing session, the hub continues it in a copy.
+- `/rewind` returns only files that Claude Code tracks. It does not undo other effects of commands.
+- Only one hub can run on a computer.
+
+## Troubleshooting
+
+Look first at the log, `~/.claude/channels/session-hub/hub.log`. An extra bot has its own in `bots/<name>/`. You can also
+stop the task and run `python hub/hub.py` in a terminal: it prints start-up and connection problems there.
+
+| Symptom | What to do |
+|---|---|
+| "The hub is already running." | Another copy runs, probably the autostart task. Stop it first |
+| "another program is already polling this bot" (409) | Stop the other program, or create a separate bot |
+| "Telegram did not accept the bot token" | Copy the token again from @BotFather and run `python hub/setup.py` |
+| "cannot connect to Telegram" | Check the network. If Telegram is blocked, set `TELEGRAM_PROXY` |
+| "Claude Code is not found" | Install it, open a new terminal, check `claude --version`, then restart the hub |
+| A session is not created, the folder is not trusted | Run `claude` once in that folder and confirm trust. The home folder cannot be used |
+| "Telegram did not create a topic" | Turn on Threaded Mode in @BotFather, or set `HUB_LAYOUT=single` |
+| The bot is silent in a group | Send `/on` there. To answer every message, it must be a group administrator or have Group Privacy turned off |
+| The bot speaks English after an update | Set `HUB_LANG=ru` in the `.env` of every bot and restart |
+| A message stays in the queue | Close an open dialog of that session in the terminal. If the bot has stopped trying, press *Try again* in the chat |
+
+## Tests
+
+The tests replace Telegram and Claude Code with stubs, so they do not prove that the hub works with a particular version of
+Claude Code. GitHub Actions runs them on Windows with Python 3.10 and 3.13.
 
 ```
-plugin/            # MCP-плагин (ставится в marketplace Claude Code)
-  .claude-plugin/plugin.json
-  .mcp.json        # stdio-сервер: python mcp_server.py
-  mcp_server.py    # aiogram-бот + MCP-сервер в одном процессе
-  mcp_access.py    # pairing / allowlist / gate
-  skills/access/   # /ozon-bridge:access — управление доступом
-hooks/             # ставятся в ~/.claude/hooks/ + регистрация в settings.json
-  telegram_mirror.py       # Stop + PostToolUse зеркало (md→TG HTML, чанкер 4096 UTF-16)
-  test_telegram_mirror.py  # 82 теста (unittest, без сети)
-  stop_gate.py             # PreToolUse гейт для /stop
-  TELEGRAM_MIRROR_SPEC.md  # полная спека зеркала
+python hub/test_hub.py
 ```
 
-## Установка
+## Repository
 
-1. Плагин: положить `plugin/` в marketplace и включить в `settings.json`
-   (`enabledPlugins` + `allowedChannelPlugins`, `channelsEnabled: true`).
-2. Конфиг канала `~/.claude/channels/ozon-bridge/.env`:
-   ```
-   TELEGRAM_BOT_TOKEN=<токен бота>
-   TELEGRAM_PROXY=http://127.0.0.1:10809   # если api.telegram.org блокирован
-   GEMINI_SA_KEY=<путь к JSON сервис-аккаунта Google>  # для голосовых
-   MIRROR_CHAT_ID=<chat_id владельца>      # иначе возьмётся из access.json
-   ```
-3. Hooks: скопировать `hooks/*` в `~/.claude/hooks/` и зарегистрировать:
-   ```json
-   "hooks": {
-     "PreToolUse":  [{"hooks": [{"type": "command", "command": "python \"~/.claude/hooks/stop_gate.py\"",       "timeout": 10}]}],
-     "PostToolUse": [{"hooks": [{"type": "command", "command": "python \"~/.claude/hooks/telegram_mirror.py\"", "timeout": 60, "async": true}]}],
-     "Stop":        [{"hooks": [{"type": "command", "command": "python \"~/.claude/hooks/telegram_mirror.py\"", "timeout": 60, "async": true}]}]
-   }
-   ```
-   (пути указывать абсолютные под свою машину)
-4. Зависимости: `pip install aiogram mcp anyio aiohttp-socks google-auth requests`
-5. Тесты: `python hooks/test_telegram_mirror.py` (82, сеть не нужна).
-
-## Заметки по безопасности
-
-- Секреты живут ТОЛЬКО в `~/.claude/channels/ozon-bridge/` (`.env`,
-  `gemini_sa.json`) — в репо их нет и быть не должно.
-- Приватные команды (`/stop`, `/sess`, `/reload`) отвечают только
-  allowlisted-владельцу; pairing-механика для новых отправителей.
-- Зеркало fail-safe: любой сбой → exit 0, сессия никогда не блокируется;
-  HTML-reject → plain-text fallback; kill-switch: файл `mirror.off` в папке
-  канала.
+- [hub/](hub/README.md): the service, with a full description of commands, settings and internals.
+- [legacy/](legacy/README.md): an older channel plugin, unsupported and kept for reference.

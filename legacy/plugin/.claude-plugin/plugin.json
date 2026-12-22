@@ -1,0 +1,12 @@
+{
+  "name": "ozon-bridge",
+  "description": "Older Telegram <-> Claude Code channel plugin, no longer supported: use the session hub (hub/) instead. ozon-bridge is only a historical name.",
+  "version": "1.0.0",
+  "keywords": [
+    "telegram",
+    "messaging",
+    "channel",
+    "mcp",
+    "bridge"
+  ]
+}

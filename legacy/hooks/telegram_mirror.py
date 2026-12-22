@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """telegram_mirror.py — Claude Code Stop hook: mirror the final assistant turn to Telegram.
 
-Spec: TELEGRAM_MIRROR_SPEC.md (v2.0) in this directory.
-Python 3.14 stdlib-only. Hook mode: prints nothing, always exits 0.
+Section numbers (§) refer to TELEGRAM_MIRROR_SPEC.md, a historical document.
+Stdlib-only. Hook mode: prints nothing, always exits 0.
 """
 from __future__ import annotations
 
@@ -1621,8 +1621,9 @@ def _deliver_rich_segment(md_seg, cfg, send_func, rich_send_func,
                           session_id, start, thread_id, prefix):
     """Deliver ONE rich segment via sendRichMessage (chunked on paragraph
     boundaries past RICH_LIMIT). If any rich POST is rejected (non-200 /
-    ok=false), fall back to the EXISTING md->HTML converter path for the
-    whole segment so delivery never fails. Returns True iff delivered."""
+    ok=false), fall back to the EXISTING md->HTML converter path for what is
+    not delivered yet. A 429 is waited out once first. Returns True iff
+    delivered."""
     head = (prefix + "\n" + md_seg) if prefix else md_seg
     parts = split_rich(head)
     for idx, part in enumerate(parts):
@@ -1631,13 +1632,18 @@ def _deliver_rich_segment(md_seg, cfg, send_func, rich_send_func,
             _spool_chunk(session_id, cfg, "deadline-rich", part)
             return False
         r = rich_send_func(part, cfg, thread_id)
+        if r.status == 429:
+            time.sleep(min(r.retry_after or 5, 15))
+            r = rich_send_func(part, cfg, thread_id)
         if r.ok:
             log("INFO", "sent rich part %d/%d u8=%d message_id=%s"
                 % (idx + 1, len(parts), u8len(part), r.message_id))
             if idx < len(parts) - 1:
                 time.sleep(PACING_S)
             continue
-        # FALLBACK: rich rejected -> HTML converter path for this segment
+        # FALLBACK: rich rejected -> HTML converter path for the rest
+        if idx:                        # the prefix went with the first part
+            md_seg, prefix = "\n\n".join(parts[idx:]), None
         log("WARN", "sendRichMessage failed status=%s (%s) -> HTML fallback"
             % (r.status, redact(r.description)))
         try:
