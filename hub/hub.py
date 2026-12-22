@@ -29,20 +29,21 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 import changes
 import conf
 import lang
-from groups import Groups, author, clean, guest_safe, inside, plain, rich_plain, trusted
+from groups import Groups, author, clean, guest_safe, inside, label, plain, rich_plain, trusted
 from lang import N
 
 HOME = os.path.expanduser("~")
@@ -50,7 +51,6 @@ BASE = conf.BASE
 STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
-LOCK_PORT = 47619
 SYNC_S = 3
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
@@ -59,6 +59,7 @@ LOG_BYTES = 2_000_000
 GROUP_SESSION = N("⚠️ This is a session of a group: the members see its answers. I do not connect it to the private chat.")
 FORK = N(" · fork")        # at the end of a session name
 RETRIES = 8               # attempts to deliver a queued text, about 15 minutes in all
+LATE_S = 120              # a session whose start was not confirmed may still appear in the list
 JOIN_S = 1.5              # parts of an album or of a long text arrive one after another
 LONG_PROMPT = 15000
 LONG_TEXT = 3500          # Telegram splits a text at 4096 characters or a little earlier
@@ -72,10 +73,13 @@ SECRET_RE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
 URL_RE = re.compile(r"(?<=://)([^\s/:@'\"]*):[^\s/@'\"]+(?=@)")
 AUTH_RE = re.compile(r"(?i)\b(bearer\s+|authorization\W{1,6}basic\s+)[\w.~+/-]{12,}=*")
-# key = value, "key": "value", key = 'value', \"key\": \"value\"
+# key = value, "key": "value", key = 'value', \"key\": \"value\", **key:** `value`. The runs are short: the time must not grow
+# with the square of the length.
+MASK = r"(?!(?:\\?\*){3,}(?![\w*]))"       # "***" is not masked again
 ASSIGN_RE = re.compile(
-    r"(?i)\b(\w*(?:password|passwd|secret|token|api[_-]?key|пароль)\w*(?:\\*[\"'])?\s*[=:]\s*(?:(?:bearer|basic)\s+)?)"
-    r"(?:(\\*[\"'`])(?!\*)(?:(?!\2)(?:\\.|[^\\\n])){4,}(?:\2)?|(?!\*|bearer\s|basic\s)[^\s`'\"|]{6,})")
+    r"(?i)((?:password|passwd|secret|token|api[_-]?key|пароль)\w{0,40}(?:\\*[\"']|[*_`]{1,3})?\s*[=:](?!\s*\*{3}(?![\w*]))"
+    r"(?:\*{1,2}|_{1,2}|`)?\s*(?:(?:bearer|basic)\s+)?(?:\*{1,2}(?=\\*[\"'`]))?)"
+    r"(?:(\\*[\"'`])" + MASK + r"(?:(?!\2)(?:\\.|[^\\\n])){4,}(?:\2)?|" + MASK + r"(?!bearer\s|basic\s)[^\s`'\"|]{6,})")
 
 
 def redact(s):
@@ -539,10 +543,17 @@ def side_answer(screen):
     return "\n".join(re.sub(r"^ {1,4}", "", x.rstrip()) for x in lines[start:end]).strip() or None
 
 
+def drawable(s):
+    """Without characters of zero width, such as the joints of an emoji: pyte stops at them and drops the rest of the text."""
+    from wcwidth import wcwidth              # comes with pyte
+    return s if s.isascii() else "".join(c for c in s if c < "\x80" or wcwidth(c) or unicodedata.combining(c))
+
+
 def typed(screen, text):
     """The text stands in the input box, which is the last line with "❯". In an open dialog that line is
     "❯ 1. Yes": Enter there would confirm it."""
     lines = screen.split("\n")
+    text = drawable(text)
     i = max((i for i, x in enumerate(lines) if re.match(r"[\s│|]*❯", x)), default=None)
     if i is None:
         return False
@@ -575,7 +586,7 @@ class Console:
                 return                       # the client was closed
             try:
                 with self.guard:
-                    self.stream.feed(data)
+                    self.stream.feed(drawable(data))
             except Exception:
                 pass                         # a sequence that pyte does not know
 
@@ -621,6 +632,18 @@ def spawned_id(out):
 
 def unchanged(r):
     return bool(re.search(r"(?i)not.modified", str(r.get("description"))))
+
+
+def unsent(e):
+    """The request has certainly not reached Telegram: no connection or a wrong proxy address."""
+    x = requests.exceptions
+    return isinstance(e, (x.ConnectTimeout, x.ProxyError, x.SSLError, x.InvalidSchema, x.InvalidURL)) or isinstance(
+        getattr(e.args[0] if e.args else None, "reason", None), NewConnectionError)
+
+
+def is_late(c, sid, row):
+    """This session is the copy c whose start was not confirmed."""
+    return sid.startswith(c["id"]) if c["id"] else sid not in c["before"] and row.get("name") == c["name"]
 
 
 def has_parts(m):
@@ -678,7 +701,7 @@ class Hub(Groups):
         self.said = None                     # the last line in the console
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
-        self.calls = {}         # key -> (method, params, done): the latest call wins
+        self.calls = {}         # key -> (method, params, done, attempts, time of the next one): the latest call wins
         self.flood = {}         # chat -> time before which Telegram accepts nothing
         self.down = False       # the last call did not reach Telegram
         self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
@@ -686,7 +709,8 @@ class Hub(Groups):
         self.got_at = 0         # when the last private message of the owner came
         self.texts = {}         # message id -> its text, to tell a real edit from a changed preview
         self.drafts = {}        # draft id -> topic
-        self.topics_at, self.topic_error = 0, ""         # no automatic topics before this time
+        self.topics_at, self.topic_pause = 0, 0          # no automatic topics before this time
+        self.topic_error, self.topic_lost, self.topic_told = "", False, False        # why there is no topic; it may pass by itself
         self.st, damaged = self.load()
         for key, val in (("offset", 0), ("known", None), ("links", {}), ("topic_names", {}), ("outbox", []), ("work", []),
                          ("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {})):
@@ -694,6 +718,8 @@ class Hub(Groups):
         for ln in self.st["links"].values():
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
                 ln.setdefault(key, val)
+        got = [u["update_id"] + 1 for u in self.st["work"] + [self.st.get("doing") or {}] if "update_id" in u]
+        self.st["offset"] = self.kept = max([self.st["offset"]] + got)       # kept: the offset that is certainly on the disk
         self.groups_init()
         self.relayout()
         HUBS.append(self)
@@ -792,8 +818,10 @@ class Hub(Groups):
         try:
             for n in range(5):
                 try:
+                    offset = self.st["offset"]
                     text = json.dumps(self.st, ensure_ascii=False, indent=1)
                     if text == self.saved:
+                        self.kept = offset
                         return
                     with open(self.state + ".tmp", "w", encoding="utf-8", errors="replace") as f:
                         f.write(text)
@@ -802,7 +830,7 @@ class Hub(Groups):
                     if os.path.isfile(self.state):
                         shutil.copyfile(self.state, self.state + ".bak")
                     os.replace(self.state + ".tmp", self.state)
-                    self.saved = text
+                    self.saved, self.kept = text, offset
                     return
                 except (OSError, RuntimeError) as e:     # held by an antivirus; changed by another thread
                     err = type(e).__name__
@@ -823,13 +851,23 @@ class Hub(Groups):
                               **({"data": params, "files": _files} if _files else {"json": params})).json()
         except (requests.exceptions.RequestException, ValueError) as e:
             # the text of the exception holds the URL with the token: keep the type only
-            r = {"ok": False, "description": type(e).__name__}
+            r = {"ok": False, "description": type(e).__name__, "unsent": unsent(e)}
         code = r.get("error_code")
         self.down = not r.get("ok") and (code is None or code >= 500 or code == 401)
         if code == 429 and chat:
             self.flood[chat] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
         if not r.get("ok") and method != "getUpdates" and not unchanged(r):
             self.log("tg", method, r.get("description"))
+        return r
+
+    def insist(self, method, **params):
+        """api() for what the owner has asked for: waits for the end of a short flood limit. Never under the lock."""
+        for _ in range(3):
+            r = self.api(method, **params)
+            wait = self.flood.get(params.get("chat_id"), 0) - time.time()
+            if r.get("error_code") != 429 or wait > 60:
+                break
+            time.sleep(max(0, wait))
         return r
 
     def spawn(self, fn, *args, **kw):
@@ -873,6 +911,28 @@ class Hub(Groups):
                 return new
             time.sleep(1)
         return None
+
+    def alive(self, sid, tries=10):
+        """The process of the session runs. After a timeout of the CLI it may be listed late."""
+        for n in range(tries):
+            time.sleep(1 if n else 0)
+            try:
+                if (self.refresh().get(sid) or {}).get("pid"):
+                    return True
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
+        return False
+
+    def discard(self, sid8):
+        """Remove a session that was started by mistake. No bot makes a topic for it."""
+        try:
+            for s in self.refresh():
+                if s.startswith(sid8):
+                    self.know(s)
+        except (ValueError, OSError, subprocess.SubprocessError) as e:
+            self.log("agents", type(e).__name__)
+        self.launch("stop", sid8)
+        self.launch("rm", sid8)
 
     def refresh(self):
         out = self.claude("agents", "--json", "--all")
@@ -921,7 +981,8 @@ class Hub(Groups):
 
     def later(self, key, method, done=None, **params):
         """A call whose latest version is enough: drafts, edits, topic names. done(result) after success."""
-        self.calls[key] = (method, params, done)
+        if self.calls.get(key, ())[:2] != (method, params):      # the same call keeps its count of attempts
+            self.calls[key] = (method, params, done, 0, 0)
         self.wake.set()
 
     def edit(self, chat, msg, text, kb=None):
@@ -930,27 +991,44 @@ class Hub(Groups):
 
     def flush(self):
         """Send one message or make one delayed call. False: nothing can be sent now."""
-        free = lambda to: self.flood.get(to.get("chat_id"), 0) <= time.time()
-        x = next((x for x in list(self.st["outbox"]) if free(x["to"])), None)
-        if x:
-            self.send_item(x)
-            return True
-        key, call = next(((k, c) for k, c in list(self.calls.items()) if free(c[1])), (None, None))
+        now, held = time.time(), set()
+        free = lambda to: self.flood.get(to.get("chat_id"), 0) <= now
+        for x in list(self.st["outbox"]):
+            if x.get("void") or x["topic"] not in held and x.get("at", 0) <= now and free(x["to"]):
+                self.send_item(x)
+                return True
+            if x.get("at", 0) > now:
+                held.add(x["topic"])         # the order inside a topic stays, the other topics do not wait
+        key, call = next(((k, c) for k, c in list(self.calls.items()) if c[4] <= now and free(c[1])), (None, None))
         if not call:
             return False
         r = self.api(call[0], **call[1])
         if (r.get("ok") or unchanged(r)) and call[2]:
             call[2](r)
-        again = r.get("error_code") == 429 or not r.get("ok") and self.down
-        if self.calls.get(key) is call:
-            self.calls.pop(key, None)
-            if again and key[0] != "draft":
-                self.calls.setdefault(key, call)     # to the end of the line
+        if self.calls.get(key) is not call:
+            return True
+        self.calls.pop(key, None)
+        (method, params, done, n, _), code, again = call, r.get("error_code"), None
+        if r.get("ok") or unchanged(r) or key[0] == "draft":
+            return True
+        if r.get("unsent") or code in (401, 429):
+            again = call
+        elif code is None or code >= 500:
+            if n < 4:
+                again = (method, params, done, n + 1, time.time() + 10 * 2 ** n)
+            else:
+                self.log("gave up a call", method, r.get("description"))
+                done and done(r)             # otherwise sync() would ask for the same again
+        elif code == 400 and "rich_message" in params and not re.search("not found|can't be edited", str(r.get("description"))):
+            raw = params["rich_message"]["markdown"].encode("utf-16-le")[:8192]          # the markup was refused: as plain text
+            again = (method, dict({k: v for k, v in params.items() if k != "rich_message"}, text=raw.decode("utf-16-le", "ignore")), done, 0, 0)
+        if again:
+            self.calls.setdefault(key, again)        # to the end of the line
         return True
 
     def send_item(self, x):
         """A flood limit or a missing connection leaves the message in the outbox. When it is not known
-        whether the message has arrived, it is repeated, but only a few times."""
+        whether the message has arrived, it is repeated, but only a few times and with growing pauses."""
         box, rich = self.st["outbox"], "md" in x
         if x.get("void"):
             box.remove(x)
@@ -963,13 +1041,17 @@ class Hub(Groups):
         code, why = r.get("error_code"), str(r.get("description"))
         if r.get("ok"):
             self.delivered(x, r["result"]["message_id"])
-        elif code in (401, 429) or why in ("ConnectTimeout", "ProxyError"):
+        elif code in (401, 429) or r.get("unsent"):
             return                           # certainly not sent
         elif code is None or code >= 500:
             x["tries"] = x.get("tries", 0) + 1       # sender() has checked the connection between the tries
-            if x["tries"] < (100 if code else 3):
+            if x["tries"] < (3 if code in (None, 502, 504) else 6):              # after a timeout it may have arrived
+                x["at"] = time.time() + 5 * 2 ** x["tries"]
                 return
             self.log("gave up a message", why)
+            if not x.get("notice"):
+                self.say(None if self.group_of(x["topic"]) else x["topic"], self.t("⚠️ Telegram did not confirm this message, it may be missing:\n\n%s") %
+                         quote(x["md"] if rich else x["text"], 300), notice=True)
         elif re.search(r"thread not found|TOPIC_(DELETED|ID_INVALID)", why):
             for y in [y for y in box if y["to"] == x["to"]]:
                 box.remove(y)
@@ -1060,25 +1142,40 @@ class Hub(Groups):
         return bool(live)
 
     # ---- topics ---------------------------------------------------------------
-    def make_topic(self, name):
-        r = self.api("createForumTopic", _read=15, chat_id=self.owner, name=name[:128])
+    def make_topic(self, name, wait=False):
+        """wait: the owner has asked for it, see insist()."""
+        r = (self.insist if wait else self.api)("createForumTopic", _read=15, chat_id=self.owner, name=name[:128])
         if r.get("ok"):
+            self.topics_at, self.topic_pause, self.topic_error, self.topic_told = 0, 0, "", False
             return r["result"]["message_thread_id"]
-        self.topic_error = str(r.get("description"))
-        if r.get("error_code") != 429 and not self.down:
+        code, self.topic_error = r.get("error_code"), str(r.get("description"))
+        self.topic_lost = code is None or code in (401, 429) or code >= 500
+        if not self.topic_lost:
             self.topics_at = time.time() + 300
+        elif not r.get("unsent") and code not in (401, 429):     # it may exist already: every repeat can leave an empty topic
+            self.topic_pause = min(3600, max(60, 2 * self.topic_pause))
+            self.topics_at = time.time() + self.topic_pause
         return None
 
     def no_topic(self):
-        return (self.t("⚠️ Telegram did not create a topic: %s. Check that Threaded Mode is on for the bot: @BotFather → Bot Settings. To work "
-                       "without topics, set `HUB_LAYOUT=single` in `.env`.") % self.topic_error)
+        text = self.t("⚠️ Telegram did not create a topic: %s.") % self.topic_error
+        if self.topic_lost:
+            return text
+        self.topic_told = True
+        return text + self.t(" Check that Threaded Mode is on for the bot: @BotFather → Bot Settings. To work without topics, set "
+                             "`HUB_LAYOUT=single` in `.env`.")
 
-    def link(self, sid, name, topic=None, from_start=False, since=""):
+    def topic_trouble(self):
+        """After an automatic attempt: a lasting trouble is told once."""
+        if self.topic_error and not self.topic_lost and not self.topic_told:
+            self.say(None, self.no_topic())
+
+    def link(self, sid, name, topic=None, from_start=False, since="", wait=False):
         made = None
         if not self.group_of(topic) and self.is_group(sid):
             return None                      # the callers have checked it, this is the last line of defence
         if sid not in self.st["links"] and not topic and not self.single:
-            topic = made = self.make_topic(name or sid[:8])
+            topic = made = self.make_topic(name or sid[:8], wait)
             if not made:
                 return None
         with self.lock:
@@ -1105,8 +1202,9 @@ class Hub(Groups):
     def session_ref(self, name):
         """Name of a session, as a link when it has a topic."""
         name = re.sub(r" \[[0-9a-f]+\]$", "", name)
-        label = self.t("another session") if not name or name.startswith(("uds:", "bridge:")) else re.sub(r"[\[\]*`]", "", name)
-        label = self.t("\"%s\"") % label
+        if not name or name.startswith(("uds:", "bridge:")):
+            return self.t("(name unknown)")
+        label = self.t("\"%s\"") % md(re.sub(r"[\[\]*`]", "", name))
         for ln in self.st["links"].values():
             if ln["name"] == name and ln["topic"] > 0 and self.username:
                 return "[%s](https://t.me/%s/%d)" % (label, self.username, ln["topic"])
@@ -1263,7 +1361,8 @@ class Hub(Groups):
                 if ln["topic"] > 0:
                     self.later(("name", ln["topic"]), "editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"], name=name)
                 self.save()
-            return self.say(ln["topic"], self.t("✏️ The session and the topic are now called \"%s\".") % name if ok else
+            done = self.t("✏️ The session is now called \"%s\".") if self.single else self.t("✏️ The session and the topic are now called \"%s\".")
+            return self.say(ln["topic"], done % name if ok else
                             self.t("⚠️ The name has not changed yet. If the session is busy, it will change after this turn."), silent=True)
 
     def fork(self, sid, ln, text):
@@ -1286,7 +1385,9 @@ class Hub(Groups):
                 self.log("fork failed", sid[:8], out[:300])
                 return self.say(ln["topic"], self.t("⚠️ The fork was not created."))
             self.know(new)
-            f = self.link(new, name, from_start=True)
+        topic = None if self.single else self.make_topic(name, wait=True)        # network: not under the lock
+        with self.lock:
+            f = self.link(new, name, topic, from_start=True) if topic or self.single else None
             if not f:
                 return self.say(ln["topic"], self.no_topic() + self.t(" The fork \"%s\" exists, connect it with /sessions.") % name)
             f.update(since=since, icon="📁")
@@ -1308,7 +1409,7 @@ class Hub(Groups):
     def aside(self, sid, ln, question):
         """/btw: a side question. The session does not stop and does not remember it."""
         if not question:
-            return self.say(ln["topic"], self.t("Write it like this: `/btw question`. It does not distract the session, and the session will not "
+            return self.say(ln["topic"], self.t("Write it like this: `/btw question`. It does not interrupt the session, and the session will not "
                                                 "remember it."))
         with self.lock:
             sid = self.by_topic(ln["topic"])[0] or sid       # it could move while we waited for the lock
@@ -1316,7 +1417,7 @@ class Hub(Groups):
             if not row.get("pid"):
                 return self.say(ln["topic"], self.t("The session is closed now. Ask in an ordinary message, it will wake the session up."))
             if row.get("status") == "waiting" or sid in self.asides:
-                return self.say(ln["topic"], self.t("This is not possible now: the session has an open question or an earlier `/btw`."))
+                return self.say(ln["topic"], self.t("Not possible right now: the session has an open question or an earlier `/btw`."))
             self.asides.add(sid)
         threading.Thread(target=self.aside_work, args=(sid, ln, " ".join(question.split())), daemon=True).start()
 
@@ -1467,7 +1568,7 @@ class Hub(Groups):
     def show_diff(self, topic, scope="a", idx=None, pg=0, msg=None):
         sid, ln = self.by_topic(topic)
         if not sid:
-            return self.say(topic, self.t("This command works in a topic with a session."))
+            return self.say(topic, self.no_session())
         files, cwd, note = self.changed(sid, scope)
         cb = lambda *a: "df:" + ":".join(str(x) for x in (topic,) + a)
         if idx is not None and idx < len(files):
@@ -1520,7 +1621,7 @@ class Hub(Groups):
                              self.t("Files: %d. Open it in a browser. %s") % (len(files), note))
 
     def document(self, topic, name, data, caption):
-        r = self.api("sendDocument", _read=60, _files={"document": (name, data)}, caption=caption,
+        r = self.insist("sendDocument", _read=60, _files={"document": (name, data)}, caption=caption,
                      disable_notification=True, **self.where(topic))
         if not r.get("ok"):
             self.say(topic, self.t("⚠️ Could not send the file."))
@@ -1651,8 +1752,8 @@ class Hub(Groups):
             shown = {os.path.normcase(os.path.normpath(os.path.join(cwd, f["file"]))) for f in files}
             more = [f["path"] for f in undo["files"] if os.path.normcase(os.path.normpath(f["path"])) not in shown]
             return self.say(ln["topic"], self.t("⏪ Done: %s.%s This was your message, you can correct it and send it again:\n\n%s") % (
-                {"b": self.t("the conversation and the files are rewound"), "t": self.t("the conversation is rewound, the files are not touched"),
-                 "f": self.t("the files are rewound, the conversation is the same")}[what],
+                {"b": self.t("the conversation and the files were rewound"), "t": self.t("the conversation was rewound, the files were left as they are"),
+                 "f": self.t("the files were rewound, the conversation was left as it is")}[what],
                 self.t("\n\n⚠️ Some files that were not in the list have changed too:\n%s\n\n") % "\n".join("- `%s`" % x for x in more[:20]) if more else "",
                 quote(p["text"])), buttons=undo_button(self.t, ln, undo))
 
@@ -1684,11 +1785,13 @@ class Hub(Groups):
             if os.path.isdir(os.path.join(history, sid)):
                 shutil.copytree(os.path.join(history, sid), os.path.join(history, new))
             out = self.launch("--resume", new, "--bg", "-n", name, *flags, cwd=cwd)
-            got = self.started(out, name, before)
+            got = self.started(out, name, before) or (new if out == "TimeoutExpired" and self.alive(new) else None)
         except OSError as e:
             out = "%s %s" % (type(e).__name__, e)
         if not got:
             self.log("rewind failed", sid[:8], out[:300])
+            self.know(new)                   # it may still start
+            self.discard(new[:8])
             shutil.rmtree(os.path.join(history, new), ignore_errors=True)
             if os.path.exists(path):
                 os.remove(path)
@@ -1822,8 +1925,14 @@ class Hub(Groups):
             if back:
                 self.drain(sid)
                 saved = [] if self.job(back).get("respawnFlags") else ["-n", row.get("name") or ln["name"], *u["flags"]]
-                out = self.launch("--resume", back, "--bg", *saved, cwd=row.get("cwd") or self.cwd)
-                if spawned_id(out) != back[:8]:
+                ok = bool((self.sessions.get(back) or {}).get("pid"))            # started late by an earlier attempt
+                if not ok:
+                    out = self.launch("--resume", back, "--bg", *saved, cwd=row.get("cwd") or self.cwd)
+                    new = spawned_id(out)
+                    ok = new == back[:8] or self.alive(back, 10 if out == "TimeoutExpired" else 1)
+                    if new and new != back[:8]:
+                        self.discard(new)    # it was alive already, and this is a copy of it
+                if not ok:
                     self.log("undo failed", out[:300])
                     return self.say(ln["topic"], self.t("⚠️ The previous conversation did not start. It is not lost: `claude --resume %s`") % back,
                                     buttons=undo_button(self.t, ln, u, self.t("↩️ Try again")))
@@ -1863,7 +1972,8 @@ class Hub(Groups):
     def choose_icon(self, topic, val):
         sid, ln = self.by_topic(topic)
         if not ln or topic < 0:
-            return self.say(topic, self.t("You can set an icon in a topic with a session."))
+            return self.say(topic, self.t("Icons belong to topics, and there are no topics in one chat.") if self.single else
+                            self.t("You can set an icon in a topic with a session."))
         val = val.replace("\ufe0f", "")
         if val != "off" and val not in self.icons():
             keys = list(self.icons())[:96]       # Telegram allows 100 buttons
@@ -1975,9 +2085,9 @@ class Hub(Groups):
         """/model, /effort, /mode: for the session of the topic, or defaults for new ones."""
         _, ln = self.by_topic(topic) if topic else (None, None)
         if topic and not ln:                 # the owner means this topic, not every new session
-            return self.say(topic if topic > 0 else None, self.t("There is no session here, I have changed nothing. To change the settings for "
+            return self.say(topic if topic > 0 else None, self.t("There is no session here, so nothing was changed. To change the settings for "
                                                                  "new sessions, use the command after /new.")
-                            if self.single else self.t("There is no session here, I have changed nothing. To change the settings for new "
+                            if self.single else self.t("There is no session here, so nothing was changed. To change the settings for new "
                                                        "sessions, use the command outside topics."))
         if not val:
             kb = [[{"text": v, "callback_data": "opt:%d:%s:%s" % (topic or 0, key, v)}] for v in OPTIONS[key]]
@@ -1999,7 +2109,8 @@ class Hub(Groups):
         warn = self.t("\n\n⚠️ The session will run any command without asking. To go back: /bypass off") \
             if val == "bypassPermissions" else ""
         return self.say(topic, "%s: **%s** — %s.%s" % (
-            self.t(TITLE[key]), val, self.t("from the next message in this topic") if ln else self.t("for new sessions"), warn))
+            self.t(TITLE[key]), val, self.t("for new sessions") if not ln else self.t("from the next message") if self.single else
+            self.t("from the next message in this topic"), warn))
 
     # ---- session control --------------------------------------------------------
     def halt(self, sid):
@@ -2098,10 +2209,7 @@ class Hub(Groups):
                     return True
                 self.log("deliver problem", sid[:8], out[:200])
                 if new:                  # a copy was started: remove our copy, try again
-                    self.launch("stop", new)
-                    self.launch("rm", new)
-                    self.st["known"] = sorted(set(self.st["known"]) | {
-                        s for s in self.refresh() if s.startswith(new)})
+                    self.discard(new)
                 if out == "TimeoutExpired":      # it may still start: look at the session list first
                     break
                 time.sleep(2)
@@ -2148,18 +2256,27 @@ class Hub(Groups):
             if texts:
                 ln["retry"] = None
             while ln["queue"]:
+                try:
+                    late = self.late_copy(sid, ln, self.refresh()) if ln.get("copy") else None
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    late = False             # no list, no answer: wait
+                if late:
+                    sid = self.by_topic(ln["topic"])[0] or sid
+                    continue
                 if g and not self.group_next(sid, ln, g):
                     break                    # waits for the answer to the previous question
                 q = ln["queue"]              # a command goes alone, plain texts go together
                 n = 1 if g else next((i for i, x in enumerate(q) if x.startswith("/")), len(q)) or 1
                 ln["queue"] = q[n:]
-                if self.attempt(sid, q[0]["text"] if g else "\n\n".join(q[:n])):
+                if late is None and self.attempt(sid, q[0]["text"] if g else "\n\n".join(q[:n])):
                     ln["retry"] = None
                     if g:
                         ln["turn"] = time.time()
                     sid = self.by_topic(ln["topic"])[0] or sid       # new options move the talk to a copy
                     continue
                 ln["queue"] = q
+                if late is None and ln.get("copy"):
+                    ln["copy"]["texts"] = q[:n]      # late_copy() takes them out of the queue
                 tries = (ln.get("retry") or {}).get("n", 0) + 1
                 ln["retry"] = {"n": tries, "at": time.time() + min(300, 5 * 2 ** tries)}
                 if tries == RETRIES:
@@ -2172,7 +2289,7 @@ class Hub(Groups):
     def give_up(self, sid, ln):
         g, cwd = self.group_of(ln["topic"]), (self.sessions.get(sid) or {}).get("cwd")
         self.say(None if g else ln["topic"], self.t("⚠️ I cannot deliver to the session %s and have stopped trying. Messages waiting: %d.%s\n\n%s") % (
-            self.session_ref(ln["name"] or sid[:8]), len(ln["queue"]),
+            label(self.t, ln["name"]) if g else self.session_ref(ln["name"] or sid[:8]), len(ln["queue"]),
             self.t(" The folder of the session does not exist any more: `%s`.") % cwd if cwd and not os.path.isdir(cwd) else "",
             quote("\n\n".join(x["text"] if g else x for x in ln["queue"]), 600)),
                  buttons=[[{"text": self.t("Try again"), "callback_data": "que:r:%d" % ln["topic"]},
@@ -2189,7 +2306,7 @@ class Hub(Groups):
                 n, ln["queue"] = len(ln["queue"]), []
                 self.save()
                 return self.say(to, self.t("Removed from the queue: %d.") % n, silent=True)
-            return self.say(to, self.t("Delivered.") if self.push(sid, ln) else self.t("🕓 It did not work again, I will repeat it myself."), silent=True)
+            return self.say(to, self.t("Delivered.") if self.push(sid, ln) else self.t("🕓 Still could not deliver it. I will keep trying."), silent=True)
 
     def retire(self, sid):
         """Take the stopped original of a moved talk off the session list. The transcript stays
@@ -2211,26 +2328,52 @@ class Hub(Groups):
         new = self.started(out, name, before)
         if not new or new == sid:
             self.log("copy failed", sid[:8], out[:300])
+            if not new and (spawned_id(out) or out == "TimeoutExpired"):         # it has the text and may still appear
+                ln["copy"] = {"id": spawned_id(out), "name": name, "before": sorted(before), "at": time.time(), "since": since,
+                              "text": text, "texts": [], "opts": dict(ln["opts"]), "ultra": ultra}
             return False
-        ln.update(opts={}, since=since, offset=0, sent=(ln["sent"] + [text])[-20:])
+        self.follow(sid, new, ln, since, text, ultra)
+        return True
+
+    def late_copy(self, sid, ln, rows):
+        """Look for a copy whose start was not confirmed. True: it runs, the topic has moved to it, the texts that it got have
+        left the queue. False: it may still appear, a second start would run the text twice. None: there is nothing to wait for."""
+        c = ln.get("copy")
+        if not c:
+            return None
+        new = next((s for s, r in rows.items() if is_late(c, s, r)), None)
+        if not new:
+            if abs(time.time() - c["at"]) < LATE_S:
+                return False
+            ln["copy"] = None
+            return None
+        opts, n = {k: v for k, v in ln["opts"].items() if c["opts"].get(k) != v}, len(c["texts"])        # chosen since then
+        if n and ln["queue"][:n] == c["texts"]:
+            ln.update(queue=ln["queue"][n:], retry=None)
+            if self.group_of(ln["topic"]):
+                ln["turn"] = time.time()
+        self.follow(sid, new, ln, c["since"], c["text"], c["ultra"], opts)
+        return True
+
+    def follow(self, sid, new, ln, since, text, ultra, opts=None):
+        """The topic goes to the copy that was started with the text."""
+        ln.update(opts=opts or {}, since=since, offset=0, sent=(ln["sent"] + [text])[-20:], copy=None)
         self.st["links"][new] = self.st["links"].pop(sid)
         self.others(sid, new, ln)
         self.st["known"] = sorted(set(self.st["known"]) | {new})
         self.st["replaced"].append(sid)
         self.live.pop(sid, None)
         self.save()
-        self.log("moved", sid[:8], "->", new[:8], " ".join(flags))
+        self.log("moved", sid[:8], "->", new[:8])
         self.draft(new, ln, force=True)
         self.retire(sid)
         ultra and self.ultra_again(ln)
-        return True
 
     def send_or_queue(self, topic, text, m):
         with self.lock:                      # the session is looked up here: it can move while a file is downloaded
             sid, ln = self.by_topic(topic)
             if not sid:
-                return self.say(None, self.t("⚠️ While I was preparing the message, the session was disconnected from the topic. The message is "
-                                             "not delivered."))
+                return self.say(None, self.t("⚠️ While I was preparing the message, the session was disconnected. The message is not delivered."))
             context = "" if text.startswith("/") else self.context(m)
             if ln["ask"]:
                 try:
@@ -2252,7 +2395,7 @@ class Hub(Groups):
     def new_session(self, text, name=None, topic=None, flags=None, cwd=None):
         name, made = (name or " ".join(text.split())[:40]).strip(), None
         if not topic and not self.single:    # first the topic: without it nobody would see the session
-            topic = made = self.make_topic(name)
+            topic = made = self.make_topic(name, wait=True)
             if not made:
                 return self.say(None, self.no_topic() + self.t("\n\nThe message is not delivered, send it again."))
         with self.lock:                  # sync must not see the session before it is linked
@@ -2263,7 +2406,8 @@ class Hub(Groups):
             if not sid:
                 self.log("spawn failed", out[:300])
                 self.say(None if made or self.group_of(topic) else topic,
-                         self.t("⚠️ The session has started, but it is not in the list. When it appears, connect it with /sessions.") if spawned_id(out) else
+                         self.t("⚠️ The session has started, but it is not in the list. When it appears, connect it with %s.") % (
+                             "/chats" if self.single else "/sessions") if spawned_id(out) else
                          self.t("⚠️ Could not create a session, the message is not delivered:\n```\n%s\n```%s") % (
                              out[:500], self.trust_note(out, cwd or self.cwd)))
                 if made:
@@ -2322,7 +2466,7 @@ class Hub(Groups):
         try:
             with open(path, "rb") as f:
                 text = getattr(importlib.import_module(os.path.splitext(name)[0]), fn)(f.read())
-            return (text.strip(), None) if text and text.strip() else (None, self.t("no speech is heard"))
+            return (text.strip(), None) if text and text.strip() else (None, self.t("no speech detected"))
         except Exception as e:
             self.log("stt", type(e).__name__, str(e)[:200])
             return None, self.t("recognition error (%s)") % type(e).__name__
@@ -2345,7 +2489,7 @@ class Hub(Groups):
                 files += [path] if path and text else []
                 rest = (self.t("I have sent nothing to the session, please write it as text.") if not text else
                         self.t("I am sending the caption and the file to the session.") if path else self.t("I am sending the caption to the session."))
-                self.say(topic, self.t("🎙 The voice message is not recognized: %s. %s") % (why, rest), reply_to=m["message_id"])
+                self.say(topic, self.t("🎙 Could not transcribe the voice message: %s. %s") % (why, rest), reply_to=m["message_id"])
         elif kind:
             f = m[kind][-1] if kind == "photo" else m[kind]
             path = self.fetch(f["file_id"], f.get("file_name") or {"photo": "photo.jpg", "video_note": "video.mp4"}.get(kind, "file.bin"))
@@ -2355,7 +2499,7 @@ class Hub(Groups):
                     self.t("I am sending only the text to the session.") if text else self.t("It was not sent to the session.")), reply_to=m["message_id"])
                 text += self.t("\n\n(There was a file with this message, but it was not downloaded.)") if text else ""
         elif not text and not any(SERVICE_RE.search(k) for k in m):
-            self.say(topic, self.t("⚠️ I cannot pass on messages of this kind. Nothing was sent to the session."), reply_to=m["message_id"])
+            self.say(topic, self.t("⚠️ This type of message is not supported. Nothing was sent to the session."), reply_to=m["message_id"])
         if origin and text:
             text = clean(text, 100000)
         note = self.t("File from a forwarded message: %s") if origin else self.t("File from the user in Telegram: %s")
@@ -2406,21 +2550,21 @@ class Hub(Groups):
             return self.say(topic, self.t("**Claude session hub**\n\n") + (
                 self.t("- /new text — start a new session.\n- /chats — choose a session. Ordinary messages go to the chosen one.\n"
                        "- A reply to a message of the bot goes to the session that the message came from.\n"
-                       "- /info — the card of the session; if none is chosen, a summary of all.\n"
+                       "- /info — session details, or a summary of all sessions if none is selected.\n"
                        "- /model, /effort, /mode — settings of this session; right after /new, for new ones.\n") if self.single else
                 self.t("- Topic = session: write in the topic, and the answer comes to the same place.\n- New topic = new session.\n"
                        "- /sessions — connect sessions that are already running.\n"
-                       "- /info — the card of the session; outside topics, a summary of all.\n"
+                       "- /info — session details; outside topics, a summary of all sessions.\n"
                        "- /model, /effort, /mode — settings of this session; outside topics, for new ones.\n"))
                 + self.t("- /bypass and /bypass off — give full access and go back to normal.\n")
                 + (self.t("- /rename name — rename it.\n- /fork [text] — a new session with the same memory.\n") if self.single else
                    self.t("- /rename name — rename it (or just rename the topic).\n- /fork [text] — a new topic with the same memory.\n"))
                 + self.t("- /diff — what has changed in the files, /rewind — go back, this can be undone.\n"
-                         "- /btw question — ask without distracting the session.\n- /usage — limits.\n")
+                         "- /btw question — ask a side question without interrupting the session.\n- /usage — limits.\n")
                 + ("" if self.single else self.t("- /icon — the emoji of the topic; ⚡ and ❓ appear automatically.\n"))
                 + self.t("- /stop — stop the current turn (like Esc).\n")
-                + (self.t("- /unlink — disconnect the session from the chat, the session goes on.\n\n") if self.single else
-                   self.t("- /unlink — disconnect the topic, the session goes on.\n\n"))
+                + (self.t("- /unlink — disconnect the session from the chat; the session keeps running.\n\n") if self.single else
+                   self.t("- /unlink — disconnect the topic; the session keeps running.\n\n"))
                 + self.t("- /groups — groups where the bot answers.\n\nOther slash commands, for example /compact, go to the session itself."))
         if cmd == "/groups":
             return self.groups_menu()
@@ -2440,14 +2584,14 @@ class Hub(Groups):
             return self.choose(topic, cmd[1:], arg)
         if cmd in ("/rename", "/fork"):
             if not sid:
-                return self.say(topic, self.t("This command works in a topic with a session."))
+                return self.say(topic, self.no_session())
             rest = (m["text"].split(None, 1) + [""])[1].strip()
             return self.rename(sid, ln, rest) if cmd == "/rename" else self.fork(sid, ln, rest)
         if cmd in ("/usage", "/cost"):
             return self.spawn(self.usage, topic)         # takes up to 90 s
         if cmd in ("/diff", "/rewind", "/undo", "/btw"):
             if not sid:
-                return self.say(topic, self.t("This command works in a topic with a session."))
+                return self.say(topic, self.no_session())
             if cmd == "/btw":
                 return self.aside(sid, ln, (m["text"].split(None, 1) + [""])[1].strip())
             self.refresh()
@@ -2458,9 +2602,9 @@ class Hub(Groups):
             return self.choose(topic, "mode", "off" if arg.lower() == "off" else "bypassPermissions")
         if cmd in ("/stop", "/unlink"):
             if not sid:
-                return self.say(topic, self.t("There is no session in this topic."))
+                return self.say(topic, self.no_session() if self.single else self.t("There is no session in this topic."))
             return self.stop(topic, m.get("dropped", 0)) if cmd == "/stop" else (
-                self.say(topic, self.t("Disconnected. The session goes on by itself.") + (
+                self.say(topic, self.t("Disconnected. The session keeps running.") + (
                     self.t(" Messages not delivered: %d.") % len(ln["queue"]) if ln["queue"] else "")), self.unlink_topic(topic))
         text = self.content(m, topic)
         if not text:
@@ -2470,23 +2614,31 @@ class Hub(Groups):
         elif self.new_session(text + ("" if text.startswith("/") else self.context(m)), self.st["topic_names"].get(str(topic)), topic):
             self.st["topic_names"].pop(str(topic), None)
 
+    def no_session(self):
+        return self.t("No session is selected. Choose one with /chats.") if self.single else self.t("This command works in a topic with a session.")
+
     def stop(self, topic, dropped=0, m=None):
         """Esc: break the current turn, keep the process with its timers and background tasks. m: the command, if it came from a group."""
         with self.lock:
             sid, ln = self.by_topic(topic)
             if not ln:
                 return
-            dropped, ln["queue"], ln["ask"], ln["retry"] = dropped + len(ln["queue"]), [], None, None
-            row = self.refresh().get(sid) or {}
-            active = is_busy(row) or row.get("status") == "waiting"
-            if active:
-                self.keys(sid, esc=True)
-                for _ in range(10):
-                    row = self.refresh().get(sid) or {}
-                    active = is_busy(row) or row.get("status") == "waiting"
-                    if not active:
-                        break
-                    time.sleep(0.5)
+            dropped, ln["queue"], ln["retry"], active = dropped + len(ln["queue"]), [], None, True
+            try:
+                row = self.refresh().get(sid) or {}
+                active = is_busy(row) or row.get("status") == "waiting"
+                if active:
+                    self.keys(sid, esc=True)
+                    for _ in range(10):
+                        row = self.refresh().get(sid) or {}
+                        active = is_busy(row) or row.get("status") == "waiting"
+                        if not active:
+                            break
+                        time.sleep(0.5)
+            except Exception as e:           # the owner still has to learn what was removed from the queue
+                self.log("stop", type(e).__name__, str(e)[:200])
+            if not active:
+                ln["ask"] = None
             self.live.pop(sid, None)
             if m and not active:
                 ln["turn"] = None
@@ -2501,13 +2653,14 @@ class Hub(Groups):
             rows = []
             for sid, r in self.refresh().items():
                 if sid not in self.st["replaced"] and (sid in self.st["links"] or not self.hidden(r)):
-                    m = self.meta(sid)
+                    m, group = self.meta(sid), self.is_group(sid)
+                    name = " ".join((r.get("name") or r["id"]).split()).replace("|", "/")        # that of a group session is chosen by a guest
                     rows.append("| %s%s | %s | %s | %s | %s |" % (
-                        "👥 " if self.is_group(sid) else "📌 " if sid in self.st["links"] else "", (r.get("name") or r["id"]).replace("|", "/")[:45],
+                        "👥 " if group else "📌 " if sid in self.st["links"] else "", label(self.t, name, 45) if group else md(name[:45]),
                         self.state_name(r), os.path.basename((r.get("cwd") or "?").rstrip("\\/")),
                         (m.get("model") or "?").replace("claude-", ""), self.t("%dk") % round(m.get("context", 0) / 1000)))
-        self.say(topic, self.t("**Sessions: %d** (📌 — has a topic, 👥 — session of a group)\n\n| Session | State | Project | Model | Context |\n"
-                               "|---|---|---|---|---|\n%s") % (len(rows), "\n".join(rows)))
+        self.say(topic, self.t("**Sessions: %d** (📌 — %s, 👥 — session of a group)\n\n| Session | State | Project | Model | Context |\n"
+                               "|---|---|---|---|---|\n%s") % (len(rows), self.t("connected") if self.single else self.t("has a topic"), "\n".join(rows)))
 
     def choose_chat(self):
         """The one chat: pick the session it talks to."""
@@ -2614,7 +2767,7 @@ class Hub(Groups):
     def adopt(self, sid, silent=False):
         """Give an existing session its topic: pinned card plus the last answer."""
         last = self.last_answer(sid)
-        ln = self.link(sid, (self.sessions.get(sid) or {}).get("name"))      # network: not under the lock
+        ln = self.link(sid, (self.sessions.get(sid) or {}).get("name"), wait=True)       # network: not under the lock
         if ln:
             self.card(sid, ln)
             self.say(ln["topic"], (self.t("Last answer of the session:\n\n") + last) if last else self.t("Connected."), silent=silent)
@@ -2623,10 +2776,15 @@ class Hub(Groups):
 
     def receive(self, u):
         """The polling thread: store the update for worker(). Nothing here waits for the lock."""
-        self.st["offset"] = u["update_id"] + 1
+        try:
+            self.accept(u)
+        finally:
+            self.st["offset"] = u["update_id"] + 1       # after the update itself: save() of another thread may come in between
+            self.save(wait=False)
+
+    def accept(self, u):
         if u.get("edited_message"):
-            self.edited(u["edited_message"])
-            return self.save(wait=False)
+            return self.edited(u["edited_message"])
         if self.from_owner(u):
             self.got_at, t = time.time(), u["message"]
             self.texts = {**dict(list(self.texts.items())[-100:]), t["message_id"]: plain(t)}
@@ -2651,7 +2809,6 @@ class Hub(Groups):
         else:
             self.st["work"].append(u)
             self.todo.set()
-        self.save(wait=False)
 
     def worker(self):
         while True:
@@ -2807,13 +2964,16 @@ class Hub(Groups):
                 for sid, ln in list(self.st["links"].items()):
                     if not self.group_of(ln["topic"]) and self.is_group(sid):
                         self.unlink_topic(ln["topic"])
-                        self.say(None, self.t("%s Disconnected: %s.") % (self.t(GROUP_SESSION), self.session_ref(ln["name"] or sid[:8])))
+                        self.say(None, self.t("%s Disconnected: %s.") % (self.t(GROUP_SESSION), label(self.t, ln["name"] or sid[:8])))
+            for sid, ln in list(self.st["links"].items()):
+                self.late_copy(sid, ln, rows)
+            waited = [ln["copy"] for o in HUBS for ln in list(o.st["links"].values()) if ln.get("copy")]
             if self.st["known"] is None:         # first run: old sessions only through /sessions
                 self.st["known"] = sorted(rows)
                 self.save()
             fresh, apart = [], set()
             for sid, r in rows.items():
-                if sid in self.st["known"]:
+                if sid in self.st["known"] or any(is_late(c, sid, r) for c in waited):
                     continue
                 if self.single or self.is_group(sid):
                     apart.add(sid)           # the one chat takes sessions by /chats; groups never come here
@@ -2824,20 +2984,18 @@ class Hub(Groups):
         for sid, name, at in fresh:          # network: not under the lock
             if time.time() < self.topics_at:
                 break
-            first = not self.topics_at
             # a fork carries the old talk in its transcript: only what is newer than its start is shown
             ln = self.link(sid, name, from_start=True, since=stamp(at / 1000 - 5) if at else "")
-            if first and self.topics_at:
-                self.say(None, self.no_topic())
             if ln:
                 self.card(sid, ln)
+            else:
+                self.topic_trouble()
         for sid, ln in [] if self.single else self.strayed():
             if self.down or time.time() < self.topics_at:
                 break
-            first, topic = not self.topics_at, self.make_topic(ln["name"] or sid[:8])
-            if first and self.topics_at:
-                self.say(None, self.no_topic())
+            topic = self.make_topic(ln["name"] or sid[:8])
             if not topic:
+                self.topic_trouble()
                 break
             with self.lock:
                 if self.st["links"].get(sid) is ln:
@@ -2959,11 +3117,9 @@ class Hub(Groups):
             self.tell("%s: %s" % (os.path.join(self.base, ".env"), conf.explain(self.t, r)))
         return bool(r.get("ok"))
 
-    def run(self):
-        ready = self.hello()
-        self.spawn(self.check)
-        self.api("deleteMyCommands")             # the full list is for the owner's private chat only
-        self.api("setMyCommands", scope={"type": "chat", "chat_id": self.owner}, commands=[
+    def commands(self):
+        """The menu of the private chat."""
+        return [
             {"command": "chats", "description": self.t("Choose a session")} if self.single else
             {"command": "sessions", "description": self.t("Connect running sessions")},
             {"command": "groups", "description": self.t("Groups and their settings")},
@@ -2971,23 +3127,43 @@ class Hub(Groups):
             {"command": "model", "description": self.t("Model")},
             {"command": "effort", "description": self.t("Reasoning effort")},
             {"command": "mode", "description": self.t("Permission mode")},
-            {"command": "rename", "description": self.t("Rename the session and the topic")},
+            {"command": "rename", "description": self.t("Rename the session") if self.single else self.t("Rename the session and the topic")},
             {"command": "fork", "description": self.t("Continue with the same memory in a new session") if self.single else
              self.t("Continue with the same memory in a new topic")},
             {"command": "compact", "description": self.t("Compact the context of the session")},
             {"command": "context", "description": self.t("What takes up the context")},
             {"command": "diff", "description": self.t("What the session has changed in files")},
             {"command": "rewind", "description": self.t("Rewind the conversation and files")},
-            {"command": "btw", "description": self.t("Quick question that does not distract the session")},
+            {"command": "btw", "description": self.t("Side question without interrupting the session")},
             {"command": "usage", "description": self.t("Claude limits")},
             {"command": "goal", "description": self.t("Work until the condition is met")},
             {"command": "loop", "description": self.t("Repeat on a schedule: /loop 30m check…")},
             {"command": "recap", "description": self.t("Short summary of the session")},
-            {"command": "icon", "description": self.t("Emoji of the topic")},
+            *([] if self.single else [{"command": "icon", "description": self.t("Emoji of the topic")}]),
             {"command": "bypass", "description": self.t("Full access (off — back to normal)")},
             {"command": "stop", "description": self.t("Stop the current turn (like Esc)")},
-            {"command": "unlink", "description": self.t("Disconnect the topic from the session")},
-            {"command": "help", "description": self.t("How it works")}])
+            {"command": "unlink", "description": self.t("Disconnect the session from the chat") if self.single else
+             self.t("Disconnect the topic from the session")},
+            {"command": "help", "description": self.t("How it works")}]
+
+    def poll(self):
+        """One getUpdates. Telegram deletes the updates before the offset, so only what is on the disk is confirmed; the others come again."""
+        r = self.api("getUpdates", offset=self.kept, timeout=25,
+                     allowed_updates=["message", "edited_message", "callback_query", "stopped_message_generation", "my_chat_member"])
+        if r.get("ok"):
+            new = [u for u in r["result"] if u["update_id"] >= self.st["offset"]]
+            for u in new:
+                self.receive(u)
+            if r["result"] and not new:      # the state could not be written: the lock is taken
+                time.sleep(1)
+                self.save(wait=False)
+        return r
+
+    def run(self):
+        ready = self.hello()
+        self.spawn(self.check)
+        self.api("deleteMyCommands")             # the full list is for the owner's private chat only
+        self.api("setMyCommands", scope={"type": "chat", "chat_id": self.owner}, commands=self.commands())
         self.log("start cwd=%s mode=%s links=%d" % (self.cwd, self.mode, len(self.st["links"])))
         for loop in (self.sync_loop, self.sender, self.worker):
             threading.Thread(target=loop, daemon=True).start()
@@ -2995,14 +3171,10 @@ class Hub(Groups):
             try:
                 ready = ready or self.hello()
                 self.icons()                     # remembered after the first success
-                r = self.api("getUpdates", offset=self.st["offset"], timeout=25,
-                             allowed_updates=["message", "edited_message", "callback_query", "stopped_message_generation", "my_chat_member"])
+                r = self.poll()
                 if not r.get("ok"):
-                    self.tell("Telegram: " + conf.explain(self.t, r))
+                    self.tell(conf.explain(self.t, r))
                     time.sleep(5)
-                    continue
-                for u in r["result"]:
-                    self.receive(u)
             except Exception as e:
                 self.log("poll", type(e).__name__, str(e)[:200])
                 time.sleep(5)
@@ -3030,10 +3202,8 @@ def make_bots():
 def main():
     conf.utf8()
     t = conf.language(BASE)
-    guard = socket.socket()
-    try:
-        guard.bind(("127.0.0.1", LOCK_PORT))     # one hub per machine
-    except OSError:
+    guard = conf.lock()
+    if not guard:
         sys.exit(t("The hub is already running."))
     try:
         bots = make_bots()

@@ -37,6 +37,20 @@ class T(unittest.TestCase):
                         ("postgres://user:pa55@host/db", "postgres://user:***@host/db"), ("http://127.0.0.1:80/a@b", "http://127.0.0.1:80/a@b")):
             self.assertEqual(hub.redact(s), want)
             self.assertEqual(hub.redact(want), want)
+        for s in ("password: **%s**", "PASSWORD=*%s", 'password = "*%s"', "**password:** %s", "`password`: `%s`", "**password**: **`%s`**", "Token: __%s__"):
+            got = hub.redact(s % "hunter2secret" + " some more words")
+            self.assertNotIn("hunter2", got)
+            self.assertIn(" some more words", got)
+            self.assertEqual(hub.redact(got), got)
+        for s in ("TOKEN=***,something", "**Token:** *** something", "TOKEN: *** something"):
+            self.assertEqual(hub.redact(s), s)
+
+    def test_redact_is_fast(self):
+        import time
+        t = time.time()
+        for s in ("token" * 5000, "password" * 3000, "secret_" * 4000):
+            hub.redact(s)
+        self.assertLess(time.time() - t, 2)
 
     def test_masked_before_cut(self):
         tok = "1234567890:" + "A" * 35
@@ -473,13 +487,71 @@ class T(unittest.TestCase):
         self.assertEqual({m for m, _ in self.calls}, {"sendRichMessage"})
 
     def test_unknown_result_is_repeated_a_few_times(self):
-        for e in (hub.requests.exceptions.ReadTimeout(), hub.requests.exceptions.ConnectionError()):
+        x, at = hub.requests.exceptions, self.fake_time()
+        bad = lambda code: {"ok": False, "error_code": code, "description": "Bad Gateway"}
+        for e, n in ((x.ReadTimeout(), 3), (x.ConnectionError(), 3), (bad(504), 3), (bad(500), 6)):
+            h = self.real_hub()
+            self.net = lambda m, p: e if "text" in str(p) else {}
+            h.say(7, "text"), h.say(7, "second"), h.say(8, "other")
+            h.flush(), h.flush()
+            self.assertEqual([p["rich_message"]["markdown"] for _, p in self.calls], ["text", "other"])      # the same topic keeps its order
+            for _ in range(20):
+                at[0] += 400
+                h.flush()
+            texts = [p["rich_message"]["markdown"] for _, p in self.calls]
+            self.assertEqual((texts.count("text"), texts.count("second"), h.st["outbox"]), (n, 1, []))
+            self.assertEqual(str(texts).count("may be missing"), n)          # one notice, not a chain of them
+
+    def fake_time(self):
+        """hub.time with a clock that the test moves; sleep() moves it too."""
+        at, real = [1000000.0], hub.time
+        hub.time = type("Time", (), dict(vars(real), time=lambda: at[0], sleep=lambda s: at.__setitem__(0, at[0] + s)))
+        self.addCleanup(setattr, hub, "time", real)
+        return at
+
+    def test_no_connection_never_loses_a_message(self):
+        x = hub.requests.exceptions
+        reason = lambda e: type("E", (), {"reason": e})()
+        lost = hub.NewConnectionError(None, "refused")
+        for e in (x.ConnectionError(reason(lost)), x.SSLError(), x.ProxyError(), x.ConnectTimeout(), x.InvalidProxyURL(), x.InvalidSchema()):
             h = self.real_hub()
             self.net = lambda m, p: e
             h.say(7, "text")
-            for _ in range(10):
+            h.later("k", "pinChatMessage", chat_id=1)
+            for _ in range(200):
                 h.flush()
-            self.assertEqual(([m for m, _ in self.calls], h.st["outbox"]), (["sendRichMessage"] * 3, []))
+            self.assertEqual(len(h.st["outbox"]), 1)
+            h.st["outbox"].clear()
+            for _ in range(20):
+                h.flush()
+            self.assertIn("k", h.calls)
+        self.assertFalse(hub.unsent(x.ConnectionError(reason(ConnectionResetError()))) or hub.unsent(x.ReadTimeout()))
+
+    def test_delayed_call_is_given_up(self):
+        h, at, done = self.real_hub(), self.fake_time(), []
+        self.net = lambda m, p: hub.requests.exceptions.ReadTimeout()
+        for _ in range(100):
+            if len(done) == 0:
+                h.later(("icon", 7), "editForumTopic", done.append, chat_id=1, name="a")     # sync() asks again and again
+            h.flush()
+            at[0] += 400
+        self.assertEqual((len(self.calls), len(done), h.calls), (5, 1, {}))
+
+    def test_refused_edit_becomes_plain_text(self):
+        h, kb = self.real_hub(), [[{"text": "b"}]]
+        no = {"ok": False, "error_code": 400, "description": "Bad Request: can't parse entities"}
+        self.net = lambda m, p: no if "rich_message" in p else {}
+        h.edit(1, 5, "x" * 5000, kb)
+        while h.flush():
+            pass
+        self.assertEqual([p.get("text") for _, p in self.calls], [None, "x" * 4096])
+        self.assertEqual(self.calls[1][1]["reply_markup"], {"inline_keyboard": kb})
+        for why in ("message is not modified", "message to edit not found"):
+            n, no["description"] = len(self.calls), "Bad Request: " + why
+            h.edit(1, 5, "y")
+            while h.flush():
+                pass
+            self.assertEqual(len(self.calls), n + 1)
 
     def test_flood_limit(self):
         import time
@@ -824,6 +896,109 @@ class T(unittest.TestCase):
         h.sync(), h.sync()
         self.assertEqual(len(self.calls), n)                 # no automatic attempts for some minutes
 
+    def test_short_flood_limit_is_waited_for(self):
+        h, at = self.real_hub(), self.fake_time()
+        h.launch = lambda *a, **k: "error"
+        h.refresh = lambda: {}
+        flood = {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}, "description": "Too Many Requests"}
+        answers = [flood]
+        self.net = lambda m, p: answers.pop() if answers else {"message_thread_id": 9}
+        h.flood[1] = at[0] + 3
+        h.process({"message": self.msg(thread=None, text="hello")})
+        self.assertNotIn("create a topic", h.st["outbox"][-1]["md"])
+        self.assertEqual([m for m, _ in self.calls], ["createForumTopic"] * 2)
+        answers[:] = [flood]
+        h.document(7, "a.html", b"x", "c")
+        self.assertNotIn("Could not send", str(h.st["outbox"]))
+        for r in (dict(flood, parameters={"retry_after": 900}), hub.requests.exceptions.ReadTimeout()):
+            h.flood.clear()
+            answers[:] = [r]
+            t = at[0]
+            h.process({"message": self.msg(thread=None, text="hello")})
+            self.assertLess(at[0] - t, 5)
+            self.assertIn("did not create a topic", h.st["outbox"][-1]["md"])
+            self.assertNotIn("Threaded", h.st["outbox"][-1]["md"])
+
+    def test_fork_waits_for_its_topic_without_the_lock(self):
+        a, _ = self.two_hubs(("s",))
+        a.write("s", "OLD")
+        ln, free = a.link("s", "n", topic=7), []
+
+        def make(name, wait=False):
+            t = hub.threading.Thread(target=lambda: free.append(hub.LOCK.acquire(timeout=2) and (hub.LOCK.release() or wait)))
+            t.start(), t.join()
+            return 9
+        a.make_topic = make
+        a.fork("s", ln, "")
+        self.assertEqual((free, a.st["links"]["abcdef12"]["topic"]), ([True], 9))
+
+    def test_lost_answer_about_a_topic(self):
+        """createForumTopic may have worked: it is repeated with growing pauses, and the owner is not disturbed."""
+        h, at = self.real_hub(), self.fake_time()
+        h.st["known"], h.push = [], lambda *a: False
+        h.refresh = lambda: h.__dict__.update(sessions={"x": {"name": "x"}}) or h.sessions
+        self.net = lambda m, p: hub.requests.exceptions.ReadTimeout()
+        for _ in range(200):                                 # ten minutes
+            h.down = False
+            h.sync()
+            at[0] += 3
+        self.assertLessEqual(len(self.calls), 5)
+        self.assertNotIn("topic", str([x["md"] for x in h.st["outbox"]]))
+        h.topics_at = 0
+        self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "not a forum"}
+        for _ in range(300):
+            h.sync()
+            at[0] += 3
+        self.assertEqual(str(h.st["outbox"]).count("Threaded"), 1)
+        h.topics_at, self.net = 0, lambda m, p: {"message_thread_id": 9}
+        h.sync()
+        self.assertEqual(h.st["links"]["x"]["topic"], 9)
+
+    def late_hub(self):
+        """The start of a copy times out; a.appear() puts it into the list."""
+        a, b = self.two_hubs(("s",))
+        a.write("s", "OLD")
+        at, ln = self.fake_time(), a.link("s", "n", topic=7)
+        b.st["known"] = ["s"]
+        a.appear, a.start = a.start, lambda: "TimeoutExpired"
+        ln["opts"]["model"] = "opus"
+        return a, b, ln, at
+
+    def test_late_copy_gets_the_text_once(self):
+        a, b, ln, at = self.late_hub()
+        self.assertFalse(a.push("s", ln, "pay the bill"))
+        self.assertEqual(a.stored()["links"]["s"]["copy"]["texts"], ["pay the bill"])
+        ln["retry"]["at"] = 0
+        a.sync()                                             # it may still appear: no second start
+        self.assertEqual(len(a.ran), 1)
+        a.appear()
+        b.sync()                                             # the other bot does not take it for a new session
+        self.assertEqual(b.st["links"], {})
+        done = []
+        a.deliver = lambda sid, text: not done.append((sid, text))
+        a.push("s", ln, "and then rest")
+        self.assertEqual((done, ln["queue"], list(a.st["links"]), len(a.ran)), ([("abcdef12", "and then rest")], [], ["abcdef12"], 1))
+        a.sync(), b.sync()
+        self.assertEqual((len(a.st["links"]), b.st["links"], ln["copy"]), (1, {}, None))
+
+    def test_copy_that_never_appears_is_started_again(self):
+        a, _, ln, at = self.late_hub()
+        a.push("s", ln, "pay the bill")
+        at[0] += hub.LATE_S + 1
+        a.start = a.appear
+        a.sync()
+        self.assertEqual((len(a.ran), list(a.st["links"]), ln["queue"]), (2, ["abcdef12"], []))
+
+    def test_late_copy_found_by_sync(self):
+        a, _, ln, at = self.late_hub()
+        a.start = lambda: "backgrounded · abcdef12"          # the id is printed, the list does not show it
+        a.push("s", ln, "pay the bill")
+        ln["opts"]["effort"] = "low"                         # chosen meanwhile
+        a.appear()
+        a.sync()
+        self.assertEqual((ln["queue"], list(a.st["links"]), ln["opts"], len(a.ran)), ([], ["abcdef12"], {"effort": "low"}, 1))
+        self.assertNotIn("createForumTopic", [m for m, _ in self.calls])
+
     def test_lost_start_result(self):
         h = self.real_hub()
         rows = {"a": {"name": "n"}}
@@ -1050,6 +1225,88 @@ class T(unittest.TestCase):
         self.assertEqual((h.by_topic(7)[0], h.st["links"]["s"]["undo"]), ("s", []))
         self.assertNotIn("did not touch these files", h.told())
 
+    def test_undo_after_a_timeout(self):
+        for late in (False, True):
+            h = self.rewind_hub()
+            self.fake_time()
+            h.rows["new-id"] = dict(h.rows["s"], sessionId="new-id")
+            h.pump, h.transcript, h.discarded = lambda *a: None, lambda sid: None, []
+            h.cut, h.discard = lambda sid, ln, *a: h.move(sid, "new-id", ln) or "new-id", h.discarded.append
+            h.press("rwd:7:u2:t")
+            button, ran = h.button(), []
+
+            def launch(*a, **k):
+                ran.append(a)
+                h.rows["s"]["pid"] = None if late else 5
+                return "TimeoutExpired"
+            h.launch, h.retire = launch, lambda sid: None
+            h.press(button)
+            if late:                                         # it appears after the owner was told about the failure
+                self.assertEqual((h.by_topic(7)[0], h.button()), ("new-id", button))
+                h.rows["s"]["pid"] = 5
+                h.press(button)
+            self.assertEqual((h.by_topic(7)[0], len(ran), h.discarded), ("s", 1, []))
+
+    def test_undo_removes_a_copy(self):
+        h = self.rewind_hub()
+        self.fake_time()
+        h.rows["new-id"] = dict(h.rows["s"], sessionId="new-id")
+        h.pump, h.transcript, h.st["known"] = lambda *a: None, lambda sid: None, []
+        h.cut = lambda sid, ln, *a: h.move(sid, "new-id", ln) or "new-id"
+        h.press("rwd:7:u2:t")
+        ran, button = [], h.button()
+
+        def launch(*a, **k):
+            ran.append(a)
+            h.rows["abcdef12-full"] = {"sessionId": "abcdef12-full"}
+            return "backgrounded · abcdef12"
+        h.launch = launch
+        h.press(button)
+        self.assertEqual(ran[1:3], [("stop", "abcdef12"), ("rm", "abcdef12")])
+        self.assertIn("abcdef12-full", h.st["known"])
+
+    def test_failed_cut_leaves_no_session(self):
+        h = self.rewind_hub()
+        self.fake_time()
+        old = os.path.join(h.base, "s.jsonl")
+        open(old, "w").close()
+        h.transcript = lambda sid: old if sid == "s" else None
+        h.pump, h.st["known"], ran = lambda *a: None, [], []
+        h.launch = lambda *a, **k: ran.append(a) or "TimeoutExpired"
+        self.assertIsNone(h.cut("s", h.st["links"]["s"], {}, [b"x"], h.base))
+        new = ran[0][1]
+        self.assertEqual(ran[1:], [("stop", new[:8]), ("rm", new[:8])])
+        self.assertIn(new, h.st["known"])
+        self.assertFalse(os.path.exists(os.path.join(h.base, new + ".jsonl")))
+
+        def launch(*a, **k):                                 # listed under a wrong name, but with the right id
+            h.rows[a[1]] = {"pid": 1, "name": "other"}
+            return "TimeoutExpired"
+        h.launch, h.retire = launch, lambda sid: None
+        got = h.cut("s", h.st["links"]["s"], {}, [b"x"], h.base)
+        self.assertEqual(h.by_topic(7)[0], got)
+
+    def test_undo_keeps_files_changed_after_the_rewind(self):
+        h = self.rewind_hub()
+        h.press("rwd:7:u2:f")
+        button = h.button()
+        h.put("a.txt", "WRITTEN LATER")
+        h.press(button)
+        self.assertEqual((h.disk()["a.txt"], h.disk()["b.txt"]), ("WRITTEN LATER", "b3"))
+        self.assertIn("I did not touch these files", h.told())
+        self.assertIn("a.txt", h.st["outbox"][-1]["md"])
+
+    def test_rewind_waits_for_the_session(self):
+        h = self.rewind_hub()
+        was, h.halted = h.disk(), []
+        h.halt = lambda sid: h.halted.append(sid)
+        for status in ("busy", "waiting"):
+            h.rows["s"].update(pid=1, status=status)
+            for what in "bft":
+                h.press("rwd:7:u2:%s:k" % what)
+                self.assertIn("First wait", h.st["outbox"][-1]["md"])
+        self.assertEqual((h.ran, h.halted, h.disk()), ([], [], was))
+
     def test_agent_list_with_warnings(self):
         h = self.real_hub()
         h.claude = lambda *a, **k: '[{"kind": "background", "sessionId": "x"}]\n(node:1) [DEP0040] Warning'
@@ -1203,6 +1460,101 @@ class T(unittest.TestCase):
             c.p.out.clear()
             c.press = c.p.write
             self.assertEqual((c.type("1", lambda: free), "\r" in c.p.out), (want, want))
+
+    def test_joined_emoji_on_the_screen(self):
+        import pyte
+        for text in ("ok ❤️ thanks a lot friend", "👨‍💻 please check the build", "👨‍💻 да", "⚠️ внимание проверь", "❤️", "a\u200bb\u2060c"):
+            c = hub.Console.__new__(hub.Console)
+            c.screen, c.guard = pyte.Screen(120, 10), hub.threading.Lock()
+            c.stream, chunks = pyte.Stream(c.screen), ["────\r\n❯ " + text + "\r\n────"]
+            c.p = type("P", (), {"read": lambda p, n: chunks.pop()})()
+            c.reader()                                       # ends with the error of the empty list
+            self.assertTrue(hub.typed(c.text(), text), text)
+            self.assertFalse(hub.typed(c.text(), "another text"))
+
+    def test_strangers_have_no_power(self):
+        h, done = self.owner_hub(), []
+        for name in ("say", "new_session", "deliver", "choose", "stop", "on_permission", "on_queue_button", "rewind", "select", "link", "group_button"):
+            setattr(h, name, lambda *a, name=name, **k: done.append(name))
+        h.st["cur"] = 7
+        was = h.stored()
+        for text in ("hello", "/bypass", "/stop", "/unlink", "/new x"):
+            for thread in (7, None):
+                h.send(text=text, thread=thread, **{"from": {"id": 2}})
+                h.on_message(self.msg(text=text, thread=thread, chat={"id": -5, "type": "group"}))       # the owner, but not in private
+        for data in ("opt:0:mode:bypassPermissions", "grant:7:1", "once:7:1", "que:r:7", "rwd:7:k:b", "sel:s", "link:s", "g:-5:on:1", "q:7:1:0:0"):
+            h.on_callback({"from": {"id": 2}, "data": data, "message": {"chat": {"id": 1}}})
+            h.process({"callback_query": {"data": data}})
+        h.save()
+        self.assertEqual((done, h.got, h.new, h.stored()["links"], h.st["defaults"]), ([], [], [], was["links"], {}))
+        h.on_callback({"from": {"id": 1}, "data": "que:r:7"})
+        self.assertEqual(done, ["on_queue_button"])          # the owner has it
+
+    def test_stopped_group_session_without_limits_is_not_resumed(self):
+        a, _ = self.two_hubs(("s",))
+        _, g = a.group_add({"id": -5, "title": "G"})
+        a.link("s", "n", topic=g["place"])
+        copied = []
+        a.deliver_to_copy = lambda sid, ln, row, text: copied.append(text) or True
+        self.assertTrue(a.deliver("s", "x"))
+        self.assertEqual((copied, a.ran), (["x"], []))
+        a.job = lambda sid: {"respawnFlags": a.group_flags(g)}
+        a.start = lambda: "error"
+        a.deliver("s", "y")
+        self.assertEqual((copied, a.ran[0][:2]), (["x"], ("--resume", "s")))
+
+    def test_name_chosen_by_a_guest_is_no_link(self):
+        h = self.owner_hub(rows=("s", "p"))
+        h.rows["s"].update(id="s", name="Team: [Sign in](https://evil.example)|x")
+        h.rows["p"].update(id="p", name="[a](https://b.example)")
+        h.is_group, h.meta = lambda sid: sid == "s", lambda sid: {}
+        h.overview(None)
+        self.assertIn("| 👥 `Team: [Sign in](https://evil.example)/x` |", h.told())
+        self.assertIn(r"| \[a\](https://b.example) |", h.told())
+        self.assertIn(r"\<a href", h.session_ref('<a href="//e.example">log in</a>'))
+        _, g = h.group_add({"id": -5, "title": "G"})
+        ln = h.link("g", "Team: <a href='x'>", topic=g["place"])
+        h.give_up("g", ln)
+        self.assertIn("`Team: <a href='x'>`", h.told())
+        for t, want in ((EN, "(name unknown)"), (lang.Lang("ru"), "(имя неизвестно)")):
+            h.t = t
+            self.assertEqual([h.session_ref(x) for x in ("uds:1", "")], [want] * 2)
+
+    def test_stop_reports_the_queue_after_a_failure(self):
+        h = self.owner_hub()
+        ln = h.st["links"]["s"]
+        ln["queue"], ln["ask"] = ["a", "b"], {"id": "t"}
+        h.refresh = lambda: 1 / 0
+        h.stop(7)
+        self.assertIn("did not stop", h.told())
+        self.assertIn("Removed from the queue: 2", h.told())
+        self.assertEqual((ln["queue"], ln["ask"]), ([], {"id": "t"}))
+
+    def test_only_stored_messages_are_confirmed(self):
+        import threading
+        h = self.real_hub()
+        self.fake_time()
+        updates = [{"update_id": n, "message": self.msg(n, text="m%d" % n)} for n in (41, 42)]
+        self.net = lambda m, p: {"ok": True, "result": [u for u in updates if u["update_id"] >= p["offset"]]}
+        held, go = threading.Event(), threading.Event()
+        t = threading.Thread(target=lambda: hub.LOCK.acquire() and (held.set(), go.wait(10), hub.LOCK.release()))
+        t.start()
+        held.wait(5)
+        for _ in range(3):
+            h.poll()
+        self.assertEqual([p["offset"] for _, p in self.calls], [0] * 3)      # Telegram still keeps them
+        self.assertEqual([u["update_id"] for u in h.st["work"]], [41, 42])   # and they are taken once
+        go.set()
+        t.join()
+        h.poll(), h.poll()
+        self.assertEqual(self.calls[-1][1]["offset"], 43)
+        st = h.stored()
+        self.assertEqual((st["offset"], len(st["work"])), (43, 2))
+        h.st["offset"] = 0                                   # saved between the update and the offset
+        h.save()
+        again = hub.Hub(h.base)
+        self.addCleanup(hub.HUBS.remove, again)
+        self.assertEqual((again.st["offset"], again.kept), (43, 43))
 
     def test_settings_without_a_session(self):
         h = self.owner_hub("HUB_PERMISSION_MODE=plan\n")
@@ -1551,6 +1903,57 @@ class T(unittest.TestCase):
             h.send(text="/help", thread=None)
             self.assertIn(has, h.told())
             self.assertNotIn(no, h.told())
+
+    def test_one_chat_has_no_topics(self):
+        for env, no, none in (("", "topic", "No session is selected"), ("HUB_LANG=ru\n", "тем", "Сессия не выбрана")):
+            h = self.owner_hub(env + "HUB_LAYOUT=single\n")
+            topic = h.st["links"]["s"]["topic"] = h.new_place(1)
+            h.rows["s"]["id"], h.keys = "s", lambda *a: h.rows["s"].update(name="new") or True
+            h.rows["s"]["pid"] = 1
+            for cmd in ("/diff", "/rewind", "/btw x", "/rename x", "/fork", "/stop"):
+                h.st["outbox"].clear()
+                h.send(text=cmd, thread=None)
+                self.assertIn(none, h.told())
+                self.assertIn("/chats", h.told())
+            h.send(text="/info", thread=None)
+            h.st["cur"] = topic
+            for cmd in ("/mode plan", "/rename new"):
+                h.send(text=cmd, thread=None)
+            self.assertNotIn(no, h.told().lower())
+            menu = h.commands()
+            self.assertNotIn(no, str(menu).lower())
+            self.assertNotIn("icon", [x["command"] for x in menu])
+        self.assertIn("icon", [x["command"] for x in self.owner_hub().commands()])
+
+    def test_russian_errors_fit_both_places(self):
+        """These texts are shown in the terminal and in the chat, which address the reader in different ways."""
+        import lang_ru
+        with open(lang_ru.__file__, encoding="utf-8") as f:
+            part = f.read().split("# ---- conf.py")[1].split("# ---- autostart.py")[0]
+        self.assertGreater(len(part), 1000)
+        self.assertNotRegex(part, r"(?i)[а-я]+(?:йте|ите|ьте)\b|\bваш")
+        for t in (EN, lang.Lang("ru")):
+            for r in ({"error_code": 401, "description": "Unauthorized"}, {"error_code": 400, "description": "x"}, {"description": "ConnectionError"}):
+                text = hub.conf.explain(t, r)
+                self.assertNotIn("Telegram: Telegram", text)
+                self.assertTrue(text[0].isupper())
+        self.assertEqual(hub.conf.explain(EN, {"error_code": 400, "description": "x"}), "Telegram: x")
+
+    def test_setup_and_hub_exclude_each_other(self):
+        import setup
+        import socket
+        from unittest import mock
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        with mock.patch.object(hub.conf, "LOCK_PORT", s.getsockname()[1]), mock.patch.object(setup, "ask_language", lambda old: 1 / 0):
+            with self.assertRaises(SystemExit) as e:
+                setup.main()                                 # before the first question
+            self.assertIn("schtasks /End", str(e.exception))
+            s.close()
+            guard = hub.conf.lock()
+            self.assertTrue(guard)
+            self.assertIsNone(hub.conf.lock())
+            guard.close()
 
     CODE = ("autostart", "changes", "conf", "groups", "hub", "lang", "setup")
 

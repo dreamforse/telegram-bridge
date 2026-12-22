@@ -152,7 +152,7 @@ stop the task and run `python hub/hub.py` in a terminal: it prints start-up and 
 | Symptom | What to do |
 |---|---|
 | "The hub is already running." | Another copy runs, probably the autostart task. Stop it first |
-| "another program is already polling this bot" (409) | Stop the other program, or create a separate bot |
+| "Another program is already polling this bot" (409) | Stop the other program, or create a separate bot |
 | "Telegram did not accept the bot token" | Copy the token again from @BotFather and run `python hub/setup.py` |
 | "cannot connect to Telegram" | Check the network. If Telegram is blocked, set `TELEGRAM_PROXY` |
 | "Claude Code is not found" | Install it, open a new terminal, check `claude --version`, then restart the hub |

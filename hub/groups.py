@@ -355,8 +355,8 @@ class Groups:
             return                           # only the rights have changed: a group that was switched off stays off
         if who.get("id") in self.admins:
             cid, g = self.group_add(chat)
-            self.group_panel(cid, note=self.t("The bot is added and answers now. Members can only write messages, the settings are available only "
-                                              "to you."))
+            self.group_panel(cid, note=self.t("The bot has been added and is now active. Members can only write messages, the settings are available "
+                                              "only to you."))
         elif cid not in self.st.get("offers", {}) and self.allowed("offers", None, OFFERS):          # a stranger must not flood the owner
             self.st["offers"] = dict(list(self.st.get("offers", {}).items())[-50:], **{cid: {"id": chat["id"], "title": chat.get("title")}})
             self.save()

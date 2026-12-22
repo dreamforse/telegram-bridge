@@ -10,27 +10,27 @@ def plural(n):
 TEXTS = {
     # ---- conf.py ----------------------------------------
     "Claude Code is not found: there is no claude command in PATH. Install it, open a new terminal and check: claude --version":
-        "Claude Code не найден: команды claude нет в PATH. Установите его, откройте новый терминал и проверьте: claude --version",
+        "Claude Code не найден: команды claude нет в PATH. Нужно установить его, открыть новый терминал и проверить: claude --version",
     "The hub works only on Windows.": "Хаб работает только в Windows.",
     "Python 3.10 or newer is needed, this is %d.%d.": "Нужен Python 3.10 или новее, сейчас %d.%d.",
-    "Some libraries are missing: %s. Run:\n  %s": "Не хватает библиотек: %s. Выполните:\n  %s",
-    "%s: save this file in UTF-8.": "%s: сохраните файл в кодировке UTF-8.",
+    "Some libraries are missing: %s. Run:\n  %s": "Не хватает библиотек: %s. Нужно выполнить:\n  %s",
+    "%s: save this file in UTF-8.": "%s: файл нужно сохранить в кодировке UTF-8.",
     "There is no settings file %s. %s": "Нет файла настроек %s. %s",
-    "There is a .env.txt next to it: remove \".txt\" from its name.": "Рядом лежит .env.txt: уберите из имени «.txt».",
-    "Create it: python \"%s\"": "Создайте его: python \"%s\"",
+    "There is a .env.txt next to it: remove \".txt\" from its name.": "Рядом лежит .env.txt: из имени нужно убрать «.txt».",
+    "Create it: python \"%s\"": "Создать его: python \"%s\"",
     "%s: TELEGRAM_BOT_TOKEN is empty.": "%s: не заполнен TELEGRAM_BOT_TOKEN.",
-    "%s: OWNER_ID must be your numeric Telegram id, but it %s.": "%s: OWNER_ID — ваш числовой id в Telegram, сейчас %s.",
+    "%s: OWNER_ID must be your numeric Telegram id, but it %s.": "%s: в OWNER_ID нужен числовой id владельца в Telegram, сейчас %s.",
     "is not a number": "там не число",
     "is missing": "его нет",
     "Telegram did not accept the bot token (%s). Copy it again from @BotFather.":
-        "Telegram не принял токен бота (%s). Скопируйте его заново в @BotFather.",
-    "the bot has a webhook, remove it with the deleteWebhook method": "у бота включён webhook, снимите его методом deleteWebhook",
-    "another program is already polling this bot. Stop that program or use another bot":
-        "этого бота уже опрашивает другая программа. Остановите её или возьмите другого бота",
-    "the proxy address does not work (%s). It must look like http://host:port or socks5h://host:port; for SOCKS run:\n  %s":
-        "адрес прокси не подходит (%s). Нужен http://узел:порт или socks5h://узел:порт; для SOCKS выполните:\n  %s",
-    "cannot connect to Telegram (%s). If Telegram is blocked in your network, set a proxy (TELEGRAM_PROXY).":
-        "нет связи с Telegram (%s). Если он недоступен напрямую, нужен прокси (TELEGRAM_PROXY).",
+        "Telegram не принял токен бота (%s). Его нужно заново скопировать в @BotFather.",
+    "The bot has a webhook, remove it with the deleteWebhook method": "У бота включён webhook, его нужно снять методом deleteWebhook",
+    "Another program is already polling this bot. Stop that program or use another bot":
+        "Этого бота уже опрашивает другая программа. Нужно остановить её или взять другого бота",
+    "The proxy address does not work (%s). It must look like http://host:port or socks5h://host:port; for SOCKS run:\n  %s":
+        "Адрес прокси не подходит (%s). Нужен http://узел:порт или socks5h://узел:порт; для SOCKS нужно выполнить:\n  %s",
+    "Cannot connect to Telegram (%s). If Telegram is blocked in your network, set a proxy (TELEGRAM_PROXY).":
+        "Нет связи с Telegram (%s). Если он недоступен напрямую, нужен прокси (TELEGRAM_PROXY).",
     # ---- autostart.py ----------------------------------------
     "There is no file %s: install Python from python.org.": "Нет файла %s: поставьте Python с python.org.",
     "SESSION_HUB_DIR must be a permanent Windows variable (use setx), or the task will not see it.":
@@ -49,8 +49,12 @@ TEXTS = {
     "Language": "Язык",
     " [y/n] ": " [д/н] ",
     "Send this code to the bot in a private chat: %s\nWaiting...": "Отправьте боту в личку этот код: %s\nЖду...",
-    "Telegram: %s\nTrying again, press Ctrl+C to stop.": "Telegram: %s\nПовторяю, Ctrl+C — прервать.",
+    "%s\nTrying again, press Ctrl+C to stop.": "%s\nПовторяю, Ctrl+C — прервать.",
     "Got a message without the code, still waiting for the code %s": "Пришло сообщение без кода, жду код %s",
+    "The hub is running, and only one program can read the messages of the bot. Stop the hub and start this setup again: close its window or run\n"
+    "  schtasks /End /TN \"%s\"":
+        "Хаб работает, а читать сообщения бота может только одна программа. Остановите хаб и запустите настройку снова: закройте его окно или "
+        "выполните\n  schtasks /End /TN \"%s\"",
     "Claude Code does not list background sessions. Update it: claude update":
         "Claude Code не показывает фоновые сессии. Обновите его: claude update",
     "Claude Code is not signed in. Run claude, sign in and start this setup again.":
@@ -90,9 +94,9 @@ TEXTS = {
         "threads».",
     "Enter — check again, 2 — one chat: ": "Enter — проверить ещё раз, 2 — один чат: ",
     "\nDone: %s\nStart in this window:     python \"%s\"\nStart with Windows:       python \"%s\" install\n"
-    "If the hub is already running, restart it.":
+    "If autostart is on, the hub starts by itself within 5 minutes.":
         "\nГотово: %s\nЗапуск в этом окне:       python \"%s\"\nЗапуск вместе с Windows:  python \"%s\" install\n"
-        "Если хаб уже работает, перезапустите его.",
+        "Если автозапуск включён, хаб запустится сам в течение 5 минут.",
     "\nIf you add the bot to a group, confirm once that you trust this folder too:\n  cd \"%s\"\n  claude":
         "\nЕсли добавите бота в группу, один раз подтвердите доверие и этой папке:\n  cd \"%s\"\n  claude",
     "\nStopped, the settings are not changed.": "\nПрервано, настройки не изменены.",
@@ -163,7 +167,7 @@ TEXTS = {
     "Access changed, a new chat will start.": "Доступ изменён, начнётся новый чат.",
     "Opened the chat %s.%s": "Открыт чат %s.%s",
     "The next message will start a new chat.": "Следующее сообщение начнёт новый чат.",
-    "The bot is added and answers now. Members can only write messages, the settings are available only to you.":
+    "The bot has been added and is now active. Members can only write messages, the settings are available only to you.":
         "Бот добавлен и отвечает. Участники могут только писать, настройки доступны тебе.",
     "👥 %s added the bot to the group %s. It stays silent there until you allow it.":
         "👥 %s добавил бота в группу %s. Там он молчит, пока не разрешишь.",
@@ -233,11 +237,12 @@ TEXTS = {
     "done": "готово",
     "failed": "ошибка",
     "stopped": "остановлен",
-    "⚠️ Telegram did not create a topic: %s. Check that Threaded Mode is on for the bot: @BotFather → Bot Settings. To work without topics, set "
-    "`HUB_LAYOUT=single` in `.env`.":
-        "⚠️ Telegram не создал тему: %s. Проверь, что у бота включён Threaded Mode: @BotFather → Bot Settings. Без тем бот работает с "
-        "`HUB_LAYOUT=single` в `.env`.",
-    "another session": "другая сессия",
+    "⚠️ Telegram did not create a topic: %s.": "⚠️ Telegram не создал тему: %s.",
+    " Check that Threaded Mode is on for the bot: @BotFather → Bot Settings. To work without topics, set `HUB_LAYOUT=single` in `.env`.":
+        " Проверь, что у бота включён Threaded Mode: @BotFather → Bot Settings. Без тем бот работает с `HUB_LAYOUT=single` в `.env`.",
+    "⚠️ Telegram did not confirm this message, it may be missing:\n\n%s":
+        "⚠️ Telegram не подтвердил это сообщение, оно могло не дойти:\n\n%s",
+    "(name unknown)": "(имя неизвестно)",
     "🟢 working": "🟢 работает",
     "❓ waiting for a decision": "❓ ждёт решения",
     "🟡 waiting for you": "🟡 ждёт тебя",
@@ -250,6 +255,7 @@ TEXTS = {
     "%dk tokens": "%d тыс. токенов",
     "Write it like this: `/rename new name`": "Напиши так: `/rename новое имя`",
     "First answer the question of the session, then I will rename it.": "Сначала ответь на вопрос сессии, потом переименую.",
+    "✏️ The session is now called \"%s\".": "✏️ Сессия теперь «%s».",
     "✏️ The session and the topic are now called \"%s\".": "✏️ Сессия и тема теперь «%s».",
     "⚠️ The name has not changed yet. If the session is busy, it will change after this turn.":
         "⚠️ Имя пока не сменилось. Если сессия занята, сменится после хода.",
@@ -260,11 +266,11 @@ TEXTS = {
         "🍴 Форк сессии %s: та же память, дальше они живут отдельно.%s",
     " Write what to do.": " Пиши, что делаем.",
     "🍴 Created %s.": "🍴 Создал %s.",
-    "Write it like this: `/btw question`. It does not distract the session, and the session will not remember it.":
+    "Write it like this: `/btw question`. It does not interrupt the session, and the session will not remember it.":
         "Напиши так: `/btw вопрос`. Сессия не отвлечётся и не запомнит его.",
     "The session is closed now. Ask in an ordinary message, it will wake the session up.":
         "Сессия сейчас закрыта. Спроси обычным сообщением, оно её поднимет.",
-    "This is not possible now: the session has an open question or an earlier `/btw`.":
+    "Not possible right now: the session has an open question or an earlier `/btw`.":
         "Сейчас не выйдет: в сессии открыт вопрос или прошлый `/btw`.",
     "💭 Side question\n\n%s\n\n%s": "💭 Вопрос в сторону\n\n%s\n\n%s",
     "⚠️ Could not read the answer to `/btw`.": "⚠️ Ответ на `/btw` прочитать не удалось.",
@@ -295,6 +301,7 @@ TEXTS = {
     "The folder of the session is not a Git repository.": "Папка сессии — не репозиторий Git.",
     "⚠️ Git reported an error:\n\n": "⚠️ Git ответил ошибкой:\n\n",
     "This command works in a topic with a session.": "Эта команда работает в теме с сессией.",
+    "No session is selected. Choose one with /chats.": "Сессия не выбрана. Выбери её через /chats.",
     " · page %d of %d": " · стр. %d из %d",
     "⬆ Previous file": "⬆ Пред. файл",
     "⬇ Next file": "⬇ След. файл",
@@ -347,9 +354,9 @@ TEXTS = {
     "No file has changed.": "Ни один файл не изменился.",
     "⏪ Done: %s.%s This was your message, you can correct it and send it again:\n\n%s":
         "⏪ Готово: %s.%s Твоё сообщение было таким, можно поправить и отправить снова:\n\n%s",
-    "the conversation and the files are rewound": "разговор и файлы вернулись",
-    "the conversation is rewound, the files are not touched": "разговор вернулся, файлы не тронуты",
-    "the files are rewound, the conversation is the same": "файлы вернулись, разговор прежний",
+    "the conversation and the files were rewound": "разговор и файлы вернулись",
+    "the conversation was rewound, the files were left as they are": "разговор вернулся, файлы не тронуты",
+    "the files were rewound, the conversation was left as it is": "файлы вернулись, разговор прежний",
     "\n\n⚠️ Some files that were not in the list have changed too:\n%s\n\n": "\n\n⚠️ Изменились и файлы, которых не было в списке:\n%s\n\n",
     "\n\nCould not restore these files:\n%s": "\n\nЭти файлы вернуть не удалось:\n%s",
     "\n\nThe files are as they were before.": "\n\nФайлы вернул как были.",
@@ -368,6 +375,7 @@ TEXTS = {
     "\n\nTheir copies: `%s`": "\n\nИх копии: `%s`",
     "\n\nWhat you wrote after the rewind is still in `claude --resume %s`": "\n\nНаписанное после отката осталось в `claude --resume %s`",
     "↩️ Undo the previous rewind too": "↩️ Отменить и предыдущий откат",
+    "Icons belong to topics, and there are no topics in one chat.": "Иконки бывают у тем, а в одном чате тем нет.",
     "You can set an icon in a topic with a session.": "Иконку можно задать в теме с сессией.",
     "Telegram has no such icon. ": "Такой иконки у Telegram нет. ",
     "Choose an icon for the topic:": "Выбери иконку темы:",
@@ -384,9 +392,9 @@ TEXTS = {
         "⚡ **Ultracode включён** в этой сессии, без перезапуска. Расход токенов заметно вырастет.",
     "⚡ I have sent the ultracode command, it will turn on after the current turn.":
         "⚡ Команду ultracode передал, включится после текущего хода.",
-    "There is no session here, I have changed nothing. To change the settings for new sessions, use the command after /new.":
+    "There is no session here, so nothing was changed. To change the settings for new sessions, use the command after /new.":
         "Здесь нет сессии, ничего не изменил. Настройки для новых сессий меняй командой после /new.",
-    "There is no session here, I have changed nothing. To change the settings for new sessions, use the command outside topics.":
+    "There is no session here, so nothing was changed. To change the settings for new sessions, use the command outside topics.":
         "Здесь нет сессии, ничего не изменил. Настройки для новых сессий меняй вне тем.",
     "%s for this session:": "%s этой сессии:",
     "%s for new sessions:": "%s для новых сессий:",
@@ -394,6 +402,7 @@ TEXTS = {
     "I do not know \"%s\". Possible values: %s.": "Не знаю «%s». Можно: %s.",
     "\n\n⚠️ The session will run any command without asking. To go back: /bypass off":
         "\n\n⚠️ Сессия будет выполнять любые команды без спроса. Вернуть: /bypass off",
+    "from the next message": "со следующего сообщения",
     "from the next message in this topic": "со следующего сообщения в этой теме",
     "for new sessions": "для новых сессий",
     "The command `%s` opens a window that works only on the computer. I have closed the window.":
@@ -412,17 +421,17 @@ TEXTS = {
     "The queue is already empty.": "Очередь уже пуста.",
     "Removed from the queue: %d.": "Снял с очереди: %d.",
     "Delivered.": "Передал.",
-    "🕓 It did not work again, I will repeat it myself.": "🕓 Снова не вышло, повторю сам.",
-    "⚠️ While I was preparing the message, the session was disconnected from the topic. The message is not delivered.":
-        "⚠️ Пока я готовил сообщение, сессию отвязали от темы. Сообщение не передано.",
+    "🕓 Still could not deliver it. I will keep trying.": "🕓 Снова не вышло передать. Буду пробовать дальше.",
+    "⚠️ While I was preparing the message, the session was disconnected. The message is not delivered.":
+        "⚠️ Пока я готовил сообщение, сессию отвязали. Сообщение не передано.",
     "❓ The session has an open question. Answer it first, then repeat the command: I have not sent it now.":
         "❓ В сессии открыт вопрос. Сначала ответь на него, потом повтори команду: сейчас я её не передал.",
     "I am sending the message now. The new settings will apply later: they need a restart of the session, and it is busy.":
         "Сообщение передаю сейчас. Новые настройки применю позже: для них сессию надо перезапустить, а в ней идёт работа.",
     "🕓 Could not deliver it now, I will try again myself.": "🕓 Сейчас передать не вышло, повторю сам.",
     "\n\nThe message is not delivered, send it again.": "\n\nСообщение не передано, отправь его ещё раз.",
-    "⚠️ The session has started, but it is not in the list. When it appears, connect it with /sessions.":
-        "⚠️ Сессия запущена, но в списке её нет. Когда появится, подключи её через /sessions.",
+    "⚠️ The session has started, but it is not in the list. When it appears, connect it with %s.":
+        "⚠️ Сессия запущена, но в списке её нет. Когда появится, подключи её через %s.",
     "⚠️ Could not create a session, the message is not delivered:\n```\n%s\n```%s":
         "⚠️ Не удалось создать сессию, сообщение не передано:\n```\n%s\n```%s",
     "\n\nBackground sessions do not start in the home folder. Set a project folder in `HUB_CWD` (`.env`) and restart the hub.":
@@ -431,10 +440,10 @@ TEXTS = {
     "claude\n```":
         "\n\nОдин раз открой в этой папке Claude Code на компьютере и подтверди доверие, потом повтори сообщение:\n```\ncd \"%s\"\nclaude\n```",
     "speech recognition is not set up (`HUB_STT`, see README)": "распознавание не настроено (`HUB_STT`, см. README)",
-    "no speech is heard": "речи не слышно",
+    "no speech detected": "речи не слышно",
     "recognition error (%s)": "ошибка распознавания (%s)",
     "the file was not downloaded": "файл не скачался",
-    "🎙 The voice message is not recognized: %s. %s": "🎙 Голосовое не распознано: %s. %s",
+    "🎙 Could not transcribe the voice message: %s. %s": "🎙 Голосовое не распознано: %s. %s",
     "I am sending the caption and the file to the session.": "Передаю в сессию подпись и сам файл.",
     "I am sending the caption to the session.": "Передаю в сессию подпись.",
     "I have sent nothing to the session, please write it as text.": "В сессию ничего не передал, напиши текстом.",
@@ -442,7 +451,7 @@ TEXTS = {
     "I am sending only the text to the session.": "Передаю в сессию только текст.",
     "It was not sent to the session.": "Он в сессию не передан.",
     "\n\n(There was a file with this message, but it was not downloaded.)": "\n\n(К сообщению был файл, но он не скачался.)",
-    "⚠️ I cannot pass on messages of this kind. Nothing was sent to the session.":
+    "⚠️ This type of message is not supported. Nothing was sent to the session.":
         "⚠️ Такие сообщения я передавать не умею. В сессию ничего не ушло.",
     "File from a forwarded message: %s": "Файл из пересланного сообщения: %s",
     "File from the user in Telegram: %s": "Файл от пользователя из Telegram: %s",
@@ -454,13 +463,13 @@ TEXTS = {
     "**Claude session hub**\n\n": "**Хаб сессий Claude**\n\n",
     "- /new text — start a new session.\n- /chats — choose a session. Ordinary messages go to the chosen one.\n"
     "- A reply to a message of the bot goes to the session that the message came from.\n"
-    "- /info — the card of the session; if none is chosen, a summary of all.\n"
+    "- /info — session details, or a summary of all sessions if none is selected.\n"
     "- /model, /effort, /mode — settings of this session; right after /new, for new ones.\n":
         "- /new текст — начать новую сессию.\n- /chats — выбрать сессию. Обычные сообщения идут в выбранную.\n"
         "- Ответ на сообщение бота уходит в ту сессию, от которой оно пришло.\n- /info — карточка сессии; если она не выбрана — сводка по всем.\n"
         "- /model, /effort, /mode — настройки этой сессии; сразу после /new — для новых.\n",
     "- Topic = session: write in the topic, and the answer comes to the same place.\n- New topic = new session.\n"
-    "- /sessions — connect sessions that are already running.\n- /info — the card of the session; outside topics, a summary of all.\n"
+    "- /sessions — connect sessions that are already running.\n- /info — session details; outside topics, a summary of all sessions.\n"
     "- /model, /effort, /mode — settings of this session; outside topics, for new ones.\n":
         "- Тема = сессия: пиши в тему, ответ придёт сюда же.\n- Новая тема = новая сессия.\n- /sessions — подключить уже идущие сессии.\n"
         "- /info — карточка сессии; вне темы — сводка по всем.\n- /model, /effort, /mode — настройки этой сессии; вне темы — для новых.\n",
@@ -470,27 +479,29 @@ TEXTS = {
         "- /rename имя — переименовать.\n- /fork [текст] — новая сессия с той же памятью.\n",
     "- /rename name — rename it (or just rename the topic).\n- /fork [text] — a new topic with the same memory.\n":
         "- /rename имя — переименовать (или просто переименуй тему).\n- /fork [текст] — новая тема с той же памятью.\n",
-    "- /diff — what has changed in the files, /rewind — go back, this can be undone.\n- /btw question — ask without distracting the session.\n"
+    "- /diff — what has changed in the files, /rewind — go back, this can be undone.\n- /btw question — ask a side question without interrupting the session.\n"
     "- /usage — limits.\n":
         "- /diff — что изменено в файлах, /rewind — откат, его можно отменить.\n- /btw вопрос — спросить, не отвлекая сессию.\n"
         "- /usage — лимиты.\n",
     "- /icon — the emoji of the topic; ⚡ and ❓ appear automatically.\n": "- /icon — смайлик темы; ⚡ и ❓ ставятся сами.\n",
     "- /stop — stop the current turn (like Esc).\n": "- /stop — прервать текущий ход (как Esc).\n",
-    "- /unlink — disconnect the session from the chat, the session goes on.\n\n":
+    "- /unlink — disconnect the session from the chat; the session keeps running.\n\n":
         "- /unlink — отвязать сессию от чата, сессию не трогать.\n\n",
-    "- /unlink — disconnect the topic, the session goes on.\n\n": "- /unlink — отвязать тему, сессию не трогать.\n\n",
+    "- /unlink — disconnect the topic; the session keeps running.\n\n": "- /unlink — отвязать тему, сессию не трогать.\n\n",
     "- /groups — groups where the bot answers.\n\nOther slash commands, for example /compact, go to the session itself.":
         "- /groups — группы, где бот отвечает.\n\nДругие команды с косой чертой, например /compact, уходят в саму сессию.",
     "The next message will start a new session.": "Следующее сообщение начнёт новую сессию.",
     "There is no session in this topic.": "В этой теме нет сессии.",
-    "Disconnected. The session goes on by itself.": "Отвязал. Сессия продолжает жить сама.",
+    "Disconnected. The session keeps running.": "Отвязал. Сессия продолжает жить сама.",
     " Messages not delivered: %d.": " Не передано сообщений: %d.",
     "⚠️ The turn did not stop, try again.": "⚠️ Ход не прервался, попробуй ещё раз.",
     "⏹ Stopped. Timers and background tasks are not touched, you can go on.": "⏹ Прервал. Таймеры и фоновые задачи не тронуты, пиши дальше.",
     " Removed from the queue: %d.": " Снято с очереди: %d.",
     "%dk": "%dк",
-    "**Sessions: %d** (📌 — has a topic, 👥 — session of a group)\n\n| Session | State | Project | Model | Context |\n|---|---|---|---|---|\n%s":
-        "**Сессии: %d** (📌 — есть тема, 👥 — сессия группы)\n\n| Сессия | Состояние | Проект | Модель | Контекст |\n|---|---|---|---|---|\n%s",
+    "**Sessions: %d** (📌 — %s, 👥 — session of a group)\n\n| Session | State | Project | Model | Context |\n|---|---|---|---|---|\n%s":
+        "**Сессии: %d** (📌 — %s, 👥 — сессия группы)\n\n| Сессия | Состояние | Проект | Модель | Контекст |\n|---|---|---|---|---|\n%s",
+    "has a topic": "есть тема",
+    "connected": "подключена",
     "Which session do you want to talk to (🟢 working, 🟡 waiting for you, ⚪ idle)?\n\n"
     "*A reply to a message of the bot goes to the session that the message came from.*":
         "С какой сессией говорить (🟢 работает, 🟡 ждёт тебя, ⚪ свободна)?\n\n*Ответ на сообщение бота уходит в ту сессию, от которой оно пришло.*",
@@ -529,6 +540,7 @@ TEXTS = {
     "Card of the session or a summary of all": "Карточка сессии или сводка по всем",
     "Reasoning effort": "Усилие рассуждений",
     "Permission mode": "Режим прав",
+    "Rename the session": "Переименовать сессию",
     "Rename the session and the topic": "Переименовать сессию и тему",
     "Continue with the same memory in a new session": "Продолжить с той же памятью в новой сессии",
     "Continue with the same memory in a new topic": "Продолжить с той же памятью в новой теме",
@@ -536,7 +548,7 @@ TEXTS = {
     "What takes up the context": "Чем занят контекст",
     "What the session has changed in files": "Что сессия изменила в файлах",
     "Rewind the conversation and files": "Откатить разговор и файлы",
-    "Quick question that does not distract the session": "Быстрый вопрос, не отвлекая сессию",
+    "Side question without interrupting the session": "Быстрый вопрос, не отвлекая сессию",
     "Claude limits": "Лимиты Claude",
     "Work until the condition is met": "Работать, пока условие не выполнено",
     "Repeat on a schedule: /loop 30m check…": "Повторять по расписанию: /loop 30m проверь…",
@@ -544,6 +556,7 @@ TEXTS = {
     "Emoji of the topic": "Смайлик темы",
     "Full access (off — back to normal)": "Полный доступ (off — вернуть обычный)",
     "Stop the current turn (like Esc)": "Прервать текущий ход (как Esc)",
+    "Disconnect the session from the chat": "Отвязать сессию от чата",
     "Disconnect the topic from the session": "Отвязать тему от сессии",
     "How it works": "Как это работает",
     "%s: this token is already used by another bot of the hub.": "%s: этот токен уже занят другим ботом хаба.",

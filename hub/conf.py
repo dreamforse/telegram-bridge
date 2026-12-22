@@ -3,6 +3,7 @@ import importlib.util
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -12,6 +13,7 @@ HOME = os.path.expanduser("~")
 BASE = os.environ.get("SESSION_HUB_DIR") or os.path.join(HOME, ".claude", "channels", "session-hub")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALL = 'python -m pip install -r "%s"' % os.path.join(HERE, "requirements.txt")
+LOCK_PORT = 47619
 NO_CLAUDE = N("Claude Code is not found: there is no claude command in PATH. Install it, open a new terminal and check: claude --version")
 # Variables of the user: sign-in, provider, folders. Everything else named CLAUDE* belongs to the session that started us.
 KEEP_RE = re.compile(r"CLAUDE_CONFIG_DIR|CLAUDE_CODE_(?:OAUTH_TOKEN$|USE_|SKIP_\w*AUTH|CLIENT_|CERT_STORE|API_KEY_HELPER|GIT_BASH_PATH"
@@ -27,6 +29,17 @@ def utf8():
     for f in (sys.stdout, sys.stderr, sys.stdin):
         if f and not f.isatty():
             f.reconfigure(encoding="utf-8", errors="replace")
+
+
+def lock():
+    """One hub per machine, and no setup next to it. -> a socket to keep until the end, or None"""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", LOCK_PORT))
+        return s
+    except OSError:
+        s.close()
+        return None
 
 
 def missing(t):
@@ -94,13 +107,13 @@ def explain(t, r):
     if code in (401, 404):
         return t("Telegram did not accept the bot token (%s). Copy it again from @BotFather.") % why
     if code == 409:
-        return (t("the bot has a webhook, remove it with the deleteWebhook method") if "webhook" in why else
-                t("another program is already polling this bot. Stop that program or use another bot")) + " (%s)." % why
+        return (t("The bot has a webhook, remove it with the deleteWebhook method") if "webhook" in why else
+                t("Another program is already polling this bot. Stop that program or use another bot")) + " (%s)." % why
     if why in ("InvalidSchema", "InvalidProxyURL", "InvalidURL", "LocationParseError"):
-        return t("the proxy address does not work (%s). It must look like http://host:port or socks5h://host:port; for SOCKS run:\n  %s") % (why, INSTALL)
+        return t("The proxy address does not work (%s). It must look like http://host:port or socks5h://host:port; for SOCKS run:\n  %s") % (why, INSTALL)
     if code is None:
-        return t("cannot connect to Telegram (%s). If Telegram is blocked in your network, set a proxy (TELEGRAM_PROXY).") % why
-    return why
+        return t("Cannot connect to Telegram (%s). If Telegram is blocked in your network, set a proxy (TELEGRAM_PROXY).") % why
+    return "Telegram: " + why
 
 
 # ---- Claude Code ----------------------------------------------------------------

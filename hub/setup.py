@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+import autostart
 import conf
 import lang
 from groups import trusted
@@ -55,10 +56,10 @@ def find_owner(token, proxy):
         r = api(token, proxy, "getUpdates", timeout=50, allowed_updates=["message"], **({"offset": offset} if offset else {}))
         if not r.get("ok"):
             if (r.get("error_code") or 500) < 500 and r["error_code"] != 429:
-                sys.exit("Telegram: " + conf.explain(t, r))
+                sys.exit(conf.explain(t, r))
             if told != r.get("description"):
                 told = r.get("description")
-                print(t("Telegram: %s\nTrying again, press Ctrl+C to stop.") % conf.explain(t, r))
+                print(t("%s\nTrying again, press Ctrl+C to stop.") % conf.explain(t, r))
             time.sleep((r.get("parameters") or {}).get("retry_after") or 3)
             continue
         for u in r["result"]:
@@ -155,6 +156,10 @@ def write_env(path, lines):
 
 def main():
     global t
+    guard = conf.lock()                      # autostart must not start the hub in the middle: both would read the same bot
+    if not guard:
+        sys.exit(t("The hub is running, and only one program can read the messages of the bot. Stop the hub and start this setup again: "
+                   "close its window or run\n  schtasks /End /TN \"%s\"") % autostart.TASK)
     path = os.path.join(BASE, ".env")
     lines = conf.read(path) if os.path.exists(path) else []
     old = conf.parse(lines)
@@ -193,7 +198,7 @@ def main():
         "HUB_LANG": t.code, "TELEGRAM_BOT_TOKEN": token, "OWNER_ID": owner, "HUB_LAYOUT": "single" if single else "topics", "HUB_CWD": cwd,
         "HUB_PERMISSION_MODE": old.get("HUB_PERMISSION_MODE") or "auto", "TELEGRAM_PROXY": proxy or None}))
     print(t("\nDone: %s\nStart in this window:     python \"%s\"\nStart with Windows:       python \"%s\" install\n"
-            "If the hub is already running, restart it.") % (
+            "If autostart is on, the hub starts by itself within 5 minutes.") % (
         path, os.path.join(conf.HERE, "hub.py"), os.path.join(conf.HERE, "autostart.py")))
     groups = os.path.join(BASE, "groups")
     if not trusts(groups):

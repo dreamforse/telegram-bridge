@@ -55,7 +55,8 @@ from. Sessions that are not selected send only their final answers, with the nam
 ## Settings
 
 `python hub/setup.py` writes the main settings to `~/.claude/channels/session-hub/.env`. When run again, it keeps what it does
-not ask about. You can also edit the file by hand and restart the hub.
+not ask about. Stop the hub first: close its window or run `schtasks /End /TN "Claude session hub"`. Two programs cannot read the
+messages of one bot. You can also edit the file by hand and restart the hub.
 
 ```
 TELEGRAM_BOT_TOKEN=<token of the bot>
@@ -147,7 +148,8 @@ What limits a group session:
   conversation in a copy, moves the topic to it and removes the old session from the list. Its transcript stays on disk.
   `/effort ultracode` is switched on in the live session, without a copy.
 - Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
-  repeats it at most twice.
+  repeats it at most twice. After other server errors it makes up to 6 attempts in about 5 minutes. Then the bot tells you that
+  the message may be missing.
 - If a session does not accept a message, the message waits in a queue. After 8 attempts in about 15 minutes the bot asks
   whether to try again or remove it. A message that was being handled when the hub restarted is not repeated: the owner gets a
   warning.
