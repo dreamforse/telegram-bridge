@@ -698,6 +698,286 @@ class T(unittest.TestCase):
         th = lambda x: hub.parse_entry({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": x}]}})
         self.assertEqual((th("plan"), th("")), ([("think", "plan")], []))
 
+    def prompt_hub(self):
+        """A session that waits for a permission; h.job_ is its job file, h.lines_ its transcript, h.pressed the keys."""
+        h = self.owner_hub()
+        h.rows["s"].update(pid=1, status="waiting", waitingFor="permission prompt")
+        h.job_, h.lines_, h.pressed = {"needs": "Bash: git status"}, [], []
+        h.job, h.tail = lambda sid: h.job_, lambda sid, size=0: h.lines_
+        screen = type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None,
+                                "wait": lambda c, test, sec: bool(test("❯ 1. Yes\n  2. No")), "press": lambda c, k: h.pressed.append(k)})
+        h.console = lambda *a: screen()
+        h.buttons = lambda: [b[0]["callback_data"] for b in next(x["kb"] for x in reversed(h.st["outbox"]) if x.get("perm"))]
+        h.tap = lambda data: h.on_callback({"from": {"id": 1}, "data": data})
+        self.clock = [1000]
+        real = hub.time
+        hub.time = type("Time", (), dict(vars(real), time=lambda: self.clock[0], sleep=lambda s: None))
+        self.addCleanup(setattr, hub, "time", real)
+        return h
+
+    def test_permission_buttons_act_on_their_request_only(self):
+        import json
+        h = self.prompt_hub()
+        ln = h.st["links"]["s"]
+        h.sync()
+        first = h.buttons()
+        while h.flush():
+            pass
+        msg = ln["perm"]["msg"]
+        self.clock[0] += 5
+        h.job_ = {"needs": "Bash: rm -rf build"}
+        for data in first + ["once:s", "grant:s"]:           # before sync() has seen it; buttons of an earlier version
+            h.tap(data)
+        h.sync()
+        self.assertNotIn("reply_markup", h.calls[("msg", 1, msg)][1])        # the old message loses its buttons
+        for data in first:
+            h.tap(data)
+        self.assertEqual((h.pressed, h.got, ln["opts"]), ([], [], {}))
+        second = h.buttons()
+        self.clock[0] += 5
+        h.lines_ = [json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2"}]}}).encode()]
+        h.tap(second[0])                                     # the same text, another call
+        self.assertEqual(h.pressed, [])
+        h.sync()
+        h.tap(h.buttons()[0])
+        self.assertEqual((h.pressed, ln["perm"]), (["\r"], None))
+        n = len(h.st["outbox"])
+        h.sync()
+        self.assertEqual(len(h.st["outbox"]), n)             # not asked again
+        h.job_ = {}                                          # the job file is optional
+        h.sync()
+        h.tap(h.buttons()[1])
+        self.assertIn("Не разрешаю", h.got[-1])
+
+    def test_request_that_changes_while_the_screen_opens(self):
+        h = self.prompt_hub()
+        h.sync()
+        console = h.console
+        h.console = lambda *a: h.__dict__.update(job_={"needs": "Bash: rm"}) or console()
+        h.tap(h.buttons()[0])
+        self.assertEqual(h.pressed, [])
+
+    def test_failed_permission_decision(self):
+        h = self.prompt_hub()
+        ln = h.st["links"]["s"]
+        h.sync()
+        h.ok, ln["opts"] = False, {"mode": "plan"}
+        h.tap(h.buttons()[2])
+        self.assertEqual((ln["opts"], ln["queue"]), ({"mode": "plan"}, []))
+        self.assertIn("не вышло", h.told())
+        n = h.told().count("просит разрешение")
+        self.clock[0] += 5
+        h.sync()
+        self.assertEqual(h.told().count("просит разрешение"), n + 1)
+
+    def test_plain_text_is_not_markup(self):
+        self.assertEqual(hub.md("rm *a* <b> src/__init__.py"), r"rm \*a\* \<b\> src/\_\_init\_\_.py")
+        self.assertEqual(hub.md("- a\n1. b"), "\\- a\n1\\. b")
+        self.assertIn(r"\*\*\*", hub.md("PASSWORD=qwerty123"))
+        text = hub.fence("rm *a* ```\n# \u202eb")
+        self.assertEqual(text, "````\nrm *a* ```\n# \ufffdb\n````")
+        self.assertIn("не всё", hub.fence("x" * 4000))
+
+    def test_text_is_typed_only_into_the_input_box(self):
+        dialog = "❯ да\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, tell Claude what to do\n Esc to cancel"
+        for text in ("1", "да", "Yes", "ok", "No, tell Claude what to do", "/rename 1. Yes"):
+            self.assertFalse(hub.typed(dialog, text), text)
+            self.assertTrue(hub.typed("❯ old\n● 1. Yes\n────\n❯ %s\n────\n  ? for shortcuts" % text, text), text)
+        box = lambda s: "● hi\n────\n❯ " + s + "\n────\n ? for shortcuts"
+        self.assertTrue(hub.typed(box("[Pasted text #1 +20 lines]"), "x\n" * 20))
+        self.assertTrue(hub.typed(box("1. first\n  2. second"), "1. first\n2. second"))
+        self.assertTrue(hub.typed(box("👍"), "👍"))
+        self.assertFalse(hub.typed(box(""), "for"))
+        self.assertFalse(hub.typed("no box: hello", "hello"))
+
+        def console(shown):
+            c = hub.Console.__new__(hub.Console)
+            c.p = type("P", (), {"out": [], "write": lambda p, s: p.out.append(s)})()
+            c.text, c.wait = lambda: shown, lambda test, sec: test(shown)
+            return c
+        for shown, free, want in ((box("1"), True, True), (box("1"), False, False), (dialog, True, False)):
+            c = console(shown)
+            c.p.out.clear()
+            c.press = c.p.write
+            self.assertEqual((c.type("1", lambda: free), "\r" in c.p.out), (want, want))
+
+    def test_settings_without_a_session(self):
+        h = self.owner_hub("HUB_PERMISSION_MODE=plan\n")
+        h.on_callback({"from": {"id": 1}, "data": "opt:8:mode:bypassPermissions"})
+        h.send(text="/bypass", thread=8)
+        self.assertEqual(h.st["defaults"], {})
+        h.send(text="/bypass", thread=None)
+        self.assertEqual(h.st["defaults"], {"mode": "bypassPermissions"})
+        h.send(text="/bypass off", thread=None)
+        self.assertEqual(h.st["defaults"], {})
+        h.send(text="/bypass off")
+        self.assertEqual(h.st["links"]["s"]["opts"], {"mode": "plan"})
+
+    def two_hubs(self, sessions):
+        """Two bots with common sessions; transcripts are h.path(sid), h.write() adds an answer."""
+        import json
+        a, b = self.owner_hub(rows=sessions), self.owner_hub(rows=sessions)
+        self.net = lambda m, p: {"message_thread_id": 20 + len(self.calls)} if m == "createForumTopic" else {}
+        for h in (a, b):
+            h.rows, h.ran = a.rows, a.__dict__.setdefault("ran", [])
+            h.st["known"], h.retire, h.job, h.meta = [], lambda sid: None, lambda sid: {}, lambda sid: {}
+            h.path = lambda sid: os.path.join(a.base, sid + ".jsonl")
+            h.transcript = lambda sid: h.path(sid) if os.path.isfile(h.path(sid)) else None
+            h.st["links"].clear()
+            h.deliver = lambda sid, text, h=h: hub.Hub.deliver(h, sid, text)
+            h.launch = lambda *x, **k: a.ran.append(x) or a.start()
+
+        def write(sid, text, at="2026-01-01T00:00:00.000Z"):
+            with open(a.path(sid), "a") as f:
+                f.write(json.dumps({"type": "assistant", "timestamp": at, "message": {
+                    "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}) + "\n")
+
+        def start():                                         # a copy with the whole history
+            with open(a.path("s"), "rb") as f, open(a.path("abcdef12"), "wb") as g:
+                g.write(f.read())
+            a.rows["abcdef12"] = {"sessionId": "abcdef12", "name": "n", "status": "idle", "id": "abcdef12", "startedAt": 1.7e12 + 1e11}
+            return "backgrounded · abcdef12"
+        a.write, a.start = write, start
+        return a, b
+
+    def test_copy_loses_nothing_and_repeats_nothing(self):
+        a, b = self.two_hubs(("s",))
+        ln, other = a.link("s", "n", topic=7), b.link("s", "n", topic=8)
+        a.write("s", "FINAL")
+        ln["opts"]["model"] = "opus"
+        self.assertTrue(a.push("s", ln, "next"))
+        self.assertEqual((list(a.st["links"]), list(b.st["links"])), (["abcdef12"], ["abcdef12"]))
+        a.write("abcdef12", "NEW", "2999-01-01T00:00:00.000Z")
+        for _ in range(2):
+            a.sync(), b.sync()
+        for h in (a, b):
+            texts = [x["md"] for x in h.st["outbox"]]
+            self.assertEqual([texts.count(x) for x in ("FINAL", "NEW")], [1, 1])
+        self.assertEqual(other["topic"], 8)
+
+    def test_other_bot_makes_no_topic_for_a_copy_or_a_fork(self):
+        for act in ("move", "fork"):
+            a, b = self.two_hubs(("s",))
+            a.write("s", "OLD")
+            b.st["known"] = ["s"]                            # known, but not linked
+            ln = a.link("s", "n", topic=7)
+            if act == "move":
+                ln["opts"]["model"] = "opus"
+                a.push("s", ln, "next")
+            else:
+                a.fork("s", ln, "")
+            b.sync()
+            self.assertEqual((b.st["links"], "abcdef12" in b.st["known"]), ({}, True))
+
+    def test_fork_made_at_the_computer(self):
+        a, b = self.two_hubs(("s",))
+        a.write("s", "OLD")
+        a.st["known"] = ["s"]
+        a.start()
+        a.write("abcdef12", "NEW", "2999-01-01T00:00:00.000Z")
+        a.sync()
+        texts = [x["md"] for x in a.st["outbox"]]
+        self.assertEqual([texts.count(x) for x in ("OLD", "NEW")], [0, 1])
+
+    def test_group_session_is_never_private(self):
+        a, b = self.two_hubs(("s", "t"))
+        for r in a.rows:
+            a.rows[r]["id"] = r
+        cid, g = a.group_add({"id": -5, "title": "G"})
+        a.link("s", "n", topic=g["place"])
+        g["chats"] = [{"sid": "s", "name": "n", "access": "chat", "project": None}]
+        for step in (0, 1):
+            b.st["known"], b.st["links"] = ["t"], {}
+            b.sync()
+            self.assertIn("s", b.st["known"])
+            b.on_callback({"from": {"id": 1}, "data": "link:s"})
+            b.on_callback({"from": {"id": 1}, "data": "linkall:"})
+            b.select("s")
+            self.assertNotIn("s", b.st["links"])
+            for show in (lambda: b.list_sessions(None), b.choose_chat):
+                show()
+                self.assertNotRegex(str(b.st["outbox"][-1].get("kb")), "(link|sel):s'")
+            a.group_new_chat(g)                              # detached, but still a talk of the guests
+        g["chats"] = []
+        self.assertFalse(b.is_group("s"))
+        b.job = lambda sid: {"respawnFlags": b.group_flags(g)}
+        self.assertTrue(b.is_group("s"))
+        b.st["links"]["s"] = dict(b.st["links"]["t"], topic=9)
+        b.tidy = False
+        b.sync()                                             # linked by an earlier version
+        self.assertNotIn(9, [x["topic"] for x in b.st["links"].values()])
+
+    def test_one_chat_remembers_sessions(self):
+        h = self.owner_hub("HUB_LAYOUT=single\n", rows=("s", "new"))
+        h.sync()
+        h.rows["later"] = {}
+        h.sync()
+        self.assertEqual(h.st["known"], ["later", "new", "s"])
+
+    def test_hidden_sessions_stay_known(self):
+        h = self.owner_hub("HUB_HIDE_PREFIX=tmp\n")
+        h.claude = lambda *a, **k: '[{"kind": "background", "sessionId": "x", "name": "tmp a", "id": "x"}]'
+        h.refresh = lambda: hub.Hub.refresh(h)
+        h.st["known"] = []
+        h.sync()
+        self.assertEqual((list(h.sessions), list(h.st["links"]), h.offered()), (["x"], ["s"], []))
+
+    def test_copy_keeps_current_settings(self):
+        import json
+        h = self.owner_hub()
+        ln, path, job = h.st["links"]["s"], os.path.join(h.base, "t.jsonl"), {}
+        h.transcript, h.job = lambda sid: path, lambda sid: job
+        h.tail = lambda sid, size=0: hub.Hub.tail(h, sid)
+
+        def flags(saved, answered, since="", ultra=False, **opts):
+            h.metas.clear()
+            job["respawnFlags"], ln["since"], ln["opts"] = saved, since, opts
+            rows = [{"type": "user", "permissionMode": "plan"}, {"type": "assistant", "effort": "high", "message": {"model": answered}}]
+            rows += [{"type": "attachment", "attachment": {"type": "ultra_effort_enter"}}] * ultra
+            with open(path, "w") as f:
+                f.write("".join(json.dumps(dict(r, timestamp="2026-02-01T00:00:00.000Z")) + "\n" for r in rows))
+            f = h.flags_of("s", ln)
+            return dict(zip(f[::2], f[1::2])), h.keeps_ultra("s", ln, f)
+        want = {"--model": "claude-opus-5-5", "--effort": "high", "--permission-mode": "plan"}
+        self.assertEqual(flags(["--model", "fable"], "claude-opus-5-5"), (want, False))     # changed at the computer
+        self.assertEqual(flags([], "claude-opus-5-5"), (want, False))
+        self.assertEqual(flags(["--model", "opus[1m]"], "claude-opus-5-5")[0]["--model"], "opus[1m]")
+        self.assertEqual(flags(["--model", "fable"], "claude-opus-5-5", model="haiku")[0]["--model"], "haiku")
+        new = "2026-03-01T00:00:00.000Z"                     # a copy that has not answered yet: its own start flags
+        self.assertEqual(flags(["--model", "fable", "--effort", "low"], "claude-opus-5-5", new)[0],
+                         {"--model": "fable", "--effort": "low", "--permission-mode": "plan"})
+        got, ultra = flags(["--model", "opus"], "claude-opus-5-5", ultra=True)
+        self.assertEqual((got["--effort"], ultra), ("high", True))
+        got, ultra = flags(["--effort", "ultracode"], "claude-opus-5-5", ultra=True)
+        self.assertEqual((got["--effort"], ultra), ("ultracode", False))
+        self.assertFalse(flags([], "claude-opus-5-5", ultra=True, effort="low")[1])
+
+    def test_ultracode_after_a_copy(self):
+        a, b = self.two_hubs(("s",))
+        a.write("s", "x")
+        ln, on = a.link("s", "n", topic=7), []
+        ln["opts"]["model"], a.keeps_ultra = "opus", lambda *x: True
+        a.ultracode_live = lambda topic: on.append(topic) or 1 / 0
+        self.assertTrue(a.push("s", ln, "next"))             # a failure does not repeat the message
+        self.assertEqual((on, len(a.ran), ln["queue"]), ([7], 1, []))
+        self.assertIn("не включился", a.told())
+
+    def test_error_ends_the_turn(self):
+        e = lambda **k: hub.parse_entry(dict({"type": "assistant", "message": {
+            "stop_reason": k.pop("why"), "content": [{"type": "text", "text": "t"}]}}, **k))[0][2]
+        self.assertEqual([e(why=w) for w in (None, "tool_use", "pause_turn", "end_turn", "stop_sequence", "max_tokens")],
+                         [False] * 3 + [True] * 3)
+        self.assertTrue(e(why="tool_use", isApiErrorMessage=True))
+
+    def test_message_with_image_starts_a_turn(self):
+        lv = hub.new_live()
+        lv["steps"] = [{"id": "a", "end": None}]
+        entry = lambda c: {"type": "user", "timestamp": "2026-12-22T07:00:00.000Z", "message": {"content": c}}
+        hub.track(lv, entry([{"type": "tool_result", "tool_use_id": "a"}]))
+        self.assertEqual(len(lv["steps"]), 1)
+        hub.track(lv, entry([{"type": "image"}, {"type": "text", "text": "look"}]))
+        self.assertEqual((lv["steps"], lv["start"]), ([], hub.when(entry(""))))
+
     def test_copy_detection(self):
         self.assertEqual(hub.spawned_id("note: started a copy as 355449e7\nbackgrounded · 355449e7\n"), "355449e7")
         self.assertIsNone(hub.spawned_id("error"))

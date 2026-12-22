@@ -43,6 +43,7 @@ DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself l
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
 KEEP_DAYS = 30            # downloaded files and copies made before a rewind
 LOG_BYTES = 2_000_000
+GROUP_SESSION = "⚠️ Это сессия группы: её ответы видят участники. В личный чат я её не подключаю."
 RETRIES = 8               # attempts to deliver a queued text, about 15 minutes in all
 JOIN_S = 1.5              # parts of an album or of a long text arrive one after another
 LONG_PROMPT = 15000
@@ -151,10 +152,24 @@ def parse_output(c):
     return [("out", out)] if out else []
 
 
-def quote(text, limit=1500):
+def md(text):
+    """Plain text inside a Markdown message: nothing in it becomes markup. Masked first, an escaped secret is not recognised."""
+    text = re.sub(r"([\\`*_~=|$<>\[\]#&^])", r"\\\1", redact(text))
+    return re.sub(r"(?m)^(\s*\d*)([-+.)])", r"\1\\\2", text)
+
+
+def fence(text, limit=3000):
+    """Text exactly as it is, in a code block that the text itself cannot close."""
+    text = "".join(c if c in "\n\t" or c.isprintable() else "\ufffd" for c in redact(text))
+    mark = "`" * max([3] + [len(x) + 1 for x in re.findall("`+", text)])
+    return "%s\n%s\n%s%s" % (mark, text[:limit], mark, "\n\n⚠️ Показано не всё, целиком — на компьютере." if len(text) > limit else "")
+
+
+def quote(text, limit=1500, rich=False):
+    """rich: the text was written as Markdown."""
     text = redact(text)
     text = text if len(text) <= limit else text[:limit] + "…"
-    return "> " + text.replace("\n", "\n> ")
+    return "> " + (text if rich else md(text)).replace("\n", "\n> ")
 
 
 def parse_entry(d):
@@ -199,7 +214,8 @@ def parse_entry(d):
         if b.get("type") == "thinking" and (b.get("thinking") or "").strip():
             out.append(("think", b["thinking"].strip()))
         elif b.get("type") == "text" and (b.get("text") or "").strip():
-            out.append(("text", b["text"].strip(), m.get("stop_reason") == "end_turn"))
+            # API errors and limit notices end the turn too, with other reasons
+            out.append(("text", b["text"].strip(), bool(d.get("isApiErrorMessage")) or m.get("stop_reason") not in (None, "tool_use", "pause_turn")))
         elif b.get("type") == "tool_use":
             i = b.get("input") or {}
             if b.get("name") == "SendMessage" and i.get("message"):
@@ -241,7 +257,8 @@ def track(lv, d):
         return
     m = d.get("message") or {}
     c = m.get("content")
-    if d.get("type") == "user" and isinstance(c, str) and not d.get("isMeta"):
+    result = isinstance(c, list) and any(isinstance(b, dict) and b.get("tool_use_id") for b in c)
+    if d.get("type") == "user" and isinstance(c, (str, list)) and not result and not d.get("isMeta"):
         lv.update(steps=[], tokens={}, start=when(d))
     elif d.get("type") == "user" and isinstance(c, list):
         for b in c:
@@ -417,12 +434,36 @@ def open_questions(lines):
     return (tid, qs) if tid and qs else (None, None)
 
 
+def open_tools(lines):
+    """Ids of the tool calls that have no result yet."""
+    ids = {}
+    for raw in lines:
+        if b'"tool_use' not in raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        c = (d.get("message") or {}).get("content")
+        for b in c if isinstance(c, list) and not d.get("isSidechain") else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                ids[b.get("id")] = 1
+            elif isinstance(b, dict):
+                ids.pop(b.get("tool_use_id"), None)
+    return list(ids)
+
+
 def clock(ts):
     try:
         t = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
     except ValueError:
         return ""
     return t.strftime("%H:%M" if t.date() == datetime.now().date() else "%d.%m %H:%M")
+
+
+def stamp(t=None):
+    """Unix time -> timestamp as in the transcript."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
 
 
 def digest(path):
@@ -459,6 +500,23 @@ def side_answer(screen):
     return "\n".join(re.sub(r"^ {1,4}", "", x.rstrip()) for x in lines[start:end]).strip() or None
 
 
+def typed(screen, text):
+    """The text stands in the input box, which is the last line with "❯". In an open dialog that line is
+    "❯ 1. Yes": Enter there would confirm it."""
+    lines = screen.split("\n")
+    i = max((i for i, x in enumerate(lines) if re.match(r"[\s│|]*❯", x)), default=None)
+    if i is None:
+        return False
+    # letters and digits are enough, a terminal may draw emoji and long dashes in its own way
+    norm = (lambda s: re.sub(r"\W+", "", s)) if re.search(r"\w", text) else lambda s: re.sub(r"\s+", "", s)
+    line, box, want = norm(lines[i].split("❯", 1)[1]), norm("\n".join(lines[i:])), norm(text)
+    if re.match(r"[\s│|]*❯\s*\d+\.", lines[i]) and line not in want:
+        return False
+    if "Pastedtext" in box or len(want) >= 12:
+        return "Pastedtext" in box or want[-12:] in box
+    return bool(want) and (want in line or bool(line) and line in want and want in box)
+
+
 class Console:
     """`claude attach` on a virtual screen: read what is shown, press keys."""
 
@@ -472,19 +530,25 @@ class Console:
         threading.Thread(target=self.reader, daemon=True).start()
 
     def reader(self):
-        try:
-            while True:
+        while True:
+            try:
                 data = self.p.read(65536)
+            except Exception:
+                return                       # the client was closed
+            try:
                 with self.guard:
                     self.stream.feed(data)
-        except Exception:
-            pass                             # the client was closed
+            except Exception:
+                pass                         # a sequence that pyte does not know
 
     def __enter__(self):
         return self
 
     def __exit__(self, *a):
-        self.p.terminate(force=True)
+        try:
+            self.p.terminate(force=True)
+        except Exception:
+            pass                             # the text may be typed already: this is not a failure
 
     def text(self):
         with self.guard:
@@ -503,11 +567,10 @@ class Console:
         self.p.write(key)
         time.sleep(1)
 
-    def type(self, text):
-        """Paste and press Enter, but only after the text is visible in the input box."""
+    def type(self, text, free):
+        """Paste and press Enter, but only if the text is visible in the input box and free() finds no open dialog."""
         self.p.write("\x1b[200~" + text.replace("\x1b", "") + "\x1b[201~")
-        want = re.sub(r"\s+", "", text)[-12:]
-        if not self.wait(lambda t: want in re.sub(r"\s+", "", t), 5):
+        if not self.wait(lambda t: typed(t, text), 5) or not free() or not typed(self.text(), text):
             return False
         self.press("\r")
         return True
@@ -755,9 +818,24 @@ class Hub(Groups):
             raise ValueError("no session list: " + out[:150])
         rows = json.JSONDecoder().raw_decode(out, out.index("["))[0]     # warnings may follow the list
         self.sessions = {r["sessionId"]: r for r in rows
-                         if r.get("kind") == "background" and r.get("sessionId")
-                         and not (self.hide and str(r.get("name")).startswith(self.hide))}
+                         if r.get("kind") == "background" and r.get("sessionId")}
         return self.sessions
+
+    def hidden(self, row):
+        return bool(self.hide and str(row.get("name")).startswith(self.hide))
+
+    def is_group(self, sid):
+        """The session answers or has answered in a group of any bot: it never becomes a private one."""
+        for o in HUBS:
+            if sid in o.st["links"] and o.group_of(o.st["links"][sid]["topic"]) or any(
+                    c["sid"] == sid for g in o.st["groups"].values() for c in g["chats"]):
+                return True
+        return {"--restricted", "--safe-mode"} <= set(self.job(sid).get("respawnFlags") or [])
+
+    def offered(self):
+        """Sessions that the owner may open in the private chat."""
+        return [(s, r) for s, r in self.refresh().items() if s not in self.st["replaced"]
+                and (s in self.st["links"] or not self.hidden(r)) and not self.is_group(s)]
 
     # ---- sending --------------------------------------------------------------
     def say(self, thread, text, silent=False, buttons=None, reply_to=None, **mark):
@@ -860,6 +938,11 @@ class Hub(Groups):
                 self.later(("pin", topic), "pinChatMessage", chat_id=self.owner, message_id=msg, disable_notification=True)
         if ln and ln["ask"] and x.get("ask") == [ln["ask"]["n"], ln["ask"]["i"]]:
             ln["ask"]["msg"] = msg
+        if x.get("perm"):
+            if ln and (ln.get("perm") or {}).get("n") == x["perm"]:
+                ln["perm"]["msg"] = msg
+            else:                            # closed while it was being sent
+                self.edit(x["to"]["chat_id"], msg, x.get("md") or md(x["text"]))
 
     def sender(self):
         while True:
@@ -926,8 +1009,10 @@ class Hub(Groups):
         return ("⚠️ Telegram не создал тему: %s. Проверь, что у бота включён Threaded Mode: @BotFather → Bot Settings. "
                 "Без тем бот работает с `HUB_LAYOUT=single` в `.env`." % self.topic_error)
 
-    def link(self, sid, name, topic=None, from_start=False):
+    def link(self, sid, name, topic=None, from_start=False, since=""):
         made = None
+        if not self.group_of(topic) and self.is_group(sid):
+            return None                      # the callers have checked it, this is the last line of defence
         if sid not in self.st["links"] and not topic and not self.single:
             topic = made = self.make_topic(name or sid[:8])
             if not made:
@@ -940,11 +1025,18 @@ class Hub(Groups):
             topic = topic or self.new_place(self.owner)
             path = self.transcript(sid)
             ln = {"topic": topic, "name": name, "queue": [], "sent": [], "asked": None, "opts": {},
-                  "ask": None, "since": "", "card": None, "offset": 0 if from_start or not path else os.path.getsize(path)}
+                  "ask": None, "since": since, "card": None, "offset": 0 if from_start or not path else os.path.getsize(path)}
             self.st["links"][sid] = ln
             self.st["known"] = sorted(set(self.st["known"] or []) | {sid})
             self.save()
             return ln
+
+    @staticmethod
+    def know(sid):
+        """No bot makes a topic for this session by itself. Before its first run a bot knows nothing: None stays."""
+        for o in HUBS:
+            if o.st["known"] is not None:
+                o.st["known"] = sorted(set(o.st["known"]) | {sid})
 
     def session_ref(self, name):
         """Name of a session, as a link when it has a topic."""
@@ -1007,7 +1099,7 @@ class Hub(Groups):
         size = os.path.getsize(path) if path else 0
         if self.metas.get(sid, (None,))[0] == size:
             return self.metas[sid][1]
-        out = {}
+        out = {"at": {}}                     # at: when each value was seen last
         for raw in self.tail(sid):
             if not any(k in raw for k in (b'"assistant"', b'"permissionMode"', b'"ultra_effort_',
                                              b"<local-command-stdout>Ultracode on")):
@@ -1018,20 +1110,26 @@ class Hub(Groups):
                 continue
             if d.get("isSidechain"):
                 continue
+            ts, seen = str(d.get("timestamp") or ""), []
             text = (d.get("message") or {}).get("content")
             if isinstance(text, str) and text.startswith("<local-command-stdout>Ultracode on"):
                 out["ultra"] = True
+                seen.append("ultra")
             kind = str((d.get("attachment") or {}).get("type"))
             if kind.startswith("ultra_effort_"):
                 out["ultra"] = kind == "ultra_effort_enter"
+                seen.append("ultra")
             if d.get("permissionMode"):
                 out["mode"] = d["permissionMode"]
+                seen.append("mode")
             m = d.get("message") or {}
             if d.get("type") == "assistant" and str(m.get("model", "")).startswith("claude"):
                 u = m.get("usage") or {}
                 out.update(model=m["model"], effort=d.get("effort"), branch=d.get("gitBranch"),
                            context=sum(u.get(k) or 0 for k in (
                                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")))
+                seen += ["model", "effort"]
+            out["at"].update(dict.fromkeys(seen, ts))
         self.metas[sid] = (size, out)
         return out
 
@@ -1114,7 +1212,7 @@ class Hub(Groups):
             names = {r.get("name") for r in self.sessions.values()}
             base = re.sub(r" · форк( \d+)?$", "", row.get("name") or ln["name"] or sid[:8])
             name = next(n for n in (base + " · форк" + (" %d" % i if i > 1 else "") for i in range(1, 99)) if n not in names)
-            since = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+            since = stamp()
             before = set(self.sessions)
             out = self.launch("--resume", sid, "--bg", "--fork-session", "-n", name, *flags,
                               *(["--", text] if text else []), cwd=row.get("cwd"))
@@ -1122,6 +1220,7 @@ class Hub(Groups):
             if not new or new == sid:
                 self.log("fork failed", sid[:8], out[:300])
                 return self.say(ln["topic"], "⚠️ Форк не создался.")
+            self.know(new)
             f = self.link(new, name, from_start=True)
             if not f:
                 return self.say(ln["topic"], self.no_topic() + " Форк «%s» создан, подключи его через /sessions." % name)
@@ -1134,6 +1233,7 @@ class Hub(Groups):
                 self.session_ref(ln["name"]), "" if text else " Пиши, что делаем."), silent=True)
             self.say(ln["topic"], "🍴 Создал %s." % self.session_ref(name), silent=True)
             self.save()
+            self.keeps_ultra(sid, ln, flags) and self.ultra_again(f)
             return new
 
     # ---- screen of a live session ----------------------------------------------
@@ -1158,7 +1258,7 @@ class Hub(Groups):
         answer = None
         try:
             with self.console(sid) as c:
-                if c.wait(lambda t: "❯" in t, 12) and c.type("/btw " + question):
+                if c.wait(lambda t: "❯" in t, 12) and c.type("/btw " + question, lambda: self.no_dialog(sid)):
                     if c.wait(lambda t: "esc to close" in t.split("▔▔▔")[-1] and "to copy" in t, 120):
                         answer = side_answer(c.text())
                     c.press("\x1b")
@@ -1170,19 +1270,69 @@ class Hub(Groups):
                  "⚠️ Ответ на `/btw` прочитать не удалось.")
 
     # ---- permission prompt -------------------------------------------------------
-    def allow_once(self, sid, ln):
-        """Press "1. Yes" in the open prompt, if it is still the one the owner saw."""
+    def need(self, sid, row):
+        """-> (what an open dialog asks for, key of exactly this request), (None, None) without a dialog."""
+        what = row.get("waitingFor") if row.get("status") == "waiting" else None
+        if what in (None, "dialog open"):
+            return None, None
+        text = str(self.job(sid).get("needs") or what)
+        ids = "\n".join([what, text] + [str(x) for x in open_tools(self.tail(sid))])       # the same text can be asked twice
+        return text, hashlib.sha256(ids.encode("utf-8", "replace")).hexdigest()[:16]
+
+    def ask_permission(self, ln, need, key):
+        p = ln["perm"] = {"n": int(time.time()), "key": key, "msg": None, "text": "🔐 Сессия просит разрешение:\n\n" + fence(need)}
+        cb = lambda act: "%s:%d:%d" % (act, ln["topic"], p["n"])
+        self.say(ln["topic"], p["text"], perm=p["n"], buttons=[                     # delivered() sets "msg"
+            [{"text": "Разрешить один раз", "style": "success", "callback_data": cb("once")}],
+            [{"text": "Отклонить", "callback_data": cb("deny")}],
+            [{"text": "Полный доступ до отмены", "style": "danger", "callback_data": cb("grant")}]])
+
+    def close_permission(self, ln, note="Запрос закрыт."):
+        """Take the buttons away: they belong to this request only."""
+        p, ln["perm"] = ln.get("perm"), None
+        if not p:
+            return
+        for x in list(self.st["outbox"]):
+            if x["topic"] == ln["topic"] and x.get("perm") == p["n"]:
+                x["void"] = True             # closed before it was sent
+        if p["msg"]:
+            self.edit(self.where(ln["topic"])["chat_id"], p["msg"], p["text"] + "\n\n" + note)
+
+    def on_permission(self, act, topic, n):
+        """A button under a request works only while exactly this request is open."""
         with self.lock:
-            sid = self.by_topic(ln["topic"])[0] or sid       # it could move while we waited for the lock
-            row = self.refresh().get(sid) or {}
-            if row.get("waitingFor") != "permission prompt" or self.job(sid).get("needs") != ln["asked"]:
-                return self.say(ln["topic"], "Запрос уже неактуален.", silent=True)
-            with self.console(sid, 60) as c:
-                ok = c.wait(lambda t: re.search(r"❯ 1\. Yes\s*$", t, re.M), 10)
-                if ok:
-                    c.press("\r")
-            return self.say(ln["topic"], "✅ Разрешил один раз." if ok else
-                            "⚠️ Не нашёл кнопку на экране. Разреши на компьютере: `claude attach %s`" % sid[:8], silent=True)
+            sid, ln = self.by_topic(topic)
+            p = ln and ln.get("perm")
+            if not p or str(p["n"]) != n or self.need(sid, self.refresh().get(sid) or {})[1] != p["key"]:
+                return self.say(topic if ln else None, "Запрос уже неактуален.", silent=True)
+            if act == "once":
+                return self.allow_once(sid, ln)
+            if act == "grant" and self.background_tasks(sid):
+                return self.say(topic, "⚠️ В сессии идут фоновые задачи, а полный доступ требует "
+                                "перезапуска. Разреши на компьютере: `claude attach %s`" % sid[:8])
+            before = dict(ln["opts"])
+            if act == "grant":
+                ln["opts"]["mode"] = "bypassPermissions"
+            if self.attempt(sid, "Разрешаю. Повтори действие и продолжай." if act == "grant"
+                            else "Не разрешаю это действие. Не повторяй его, предложи другой путь."):
+                self.close_permission(ln, "✅ Дан полный доступ." if act == "grant" else "✖️ Отклонено.")
+            else:
+                ln["opts"], ln["asked"] = before, None       # sync() shows the request again if it is still open
+                self.close_permission(ln, "⚠️ Решение не передано.")
+                self.say(topic, "⚠️ Передать решение не вышло, настройки прежние. Если запрос ещё открыт, покажу его снова.")
+            self.save()
+
+    def allow_once(self, sid, ln):
+        """Press "1. Yes" in the open prompt."""
+        key = ln["perm"]["key"]
+        with self.console(sid, 60) as c:
+            ok = c.wait(lambda t: re.search(r"❯ 1\. Yes\s*$", t, re.M), 10) and self.need(sid, self.refresh().get(sid) or {})[1] == key
+            if ok:
+                c.press("\r")
+        if not ok:
+            return self.say(ln["topic"], "⚠️ Не нашёл кнопку на экране. Разреши на компьютере: `claude attach %s`" % sid[:8], silent=True)
+        self.close_permission(ln, "✅ Разрешено один раз.")
+        self.save()
 
     # ---- limits ------------------------------------------------------------------
     def usage(self, topic=None, alert=False):
@@ -1237,7 +1387,7 @@ class Hub(Groups):
             pp = changes.pages(f["lines"])
             pg = min(pg, len(pp) - 1)
             text = "**📄 %s**\n%s +%d −%d%s\n\n```diff\n%s\n```" % (
-                changes.short(f["file"], cwd), changes.bar(f["add"], f["rem"]), f["add"], f["rem"],
+                md(changes.short(f["file"], cwd)), changes.bar(f["add"], f["rem"]), f["add"], f["rem"],
                 " · стр. %d из %d" % (pg + 1, len(pp)) if len(pp) > 1 else "",
                 "\n".join(pp[pg]).replace("```", "ʼʼʼ"))
             nav = [{"text": t, "callback_data": cb(scope, idx, n)} for t, n in (("◀", pg - 1), ("▶", pg + 1))
@@ -1347,6 +1497,7 @@ class Hub(Groups):
                 return None
             cwd = row.get("cwd") or self.cwd
             undo = {"sid": None, "files": [], "flags": self.flags_of(sid, ln)}
+            undo["ultra"] = self.keeps_ultra(sid, ln, undo["flags"])
             if row.get("pid") and not self.halt(sid):        # neither rewind works on a live process
                 return self.say(ln["topic"], "⚠️ Сессия не остановилась, попробуй ещё раз.")
             row = dict(row, pid=None)
@@ -1379,8 +1530,10 @@ class Hub(Groups):
         """Continue from a shorter copy of the transcript. The original stays on disk for the undo."""
         new, old = str(uuid.uuid4()), self.transcript(sid)
         flags = self.flags_of(sid, ln)
+        ultra = self.keeps_ultra(sid, ln, flags)
         if row.get("pid") and not self.halt(sid):
             return None
+        self.drain(sid)
         path = os.path.join(os.path.dirname(old), new + ".jsonl")
         with open(path, "wb") as f:
             f.write(b"".join(lines).replace(sid.encode(), new.encode()))
@@ -1396,22 +1549,46 @@ class Hub(Groups):
             return None
         self.move(sid, got, ln)
         self.retire(sid)
+        ultra and self.ultra_again(ln)
         return got
 
     def flags_of(self, sid, ln):
         g = self.group_of(ln["topic"])
         if g:
             return self.group_flags(g)
+        m, saved = self.meta(sid), self.job(sid).get("respawnFlags") or []
+        start, at, now, old = dict(zip(saved, saved[1:])), m.get("at") or {}, {}, {}
+        for k in FLAG:                       # a copy also holds the history of the session before it
+            if m.get(k):
+                (now if at.get(k, "") >= ln["since"] else old)[k] = m[k]
+        name = re.sub(r"\[.*", "", start.get("--model") or "")
+        if name and name in now.get("model", ""):
+            now.pop("model")                 # an alias or a full name of the same model stays
+        if start.get("--effort") == "ultracode" and not (m.get("ultra") is False and at.get("ultra", "") >= ln["since"]):
+            now.pop("effort", None)
+        flags = merge_flags(saved, {**now, **ln["opts"]})
+        return merge_flags(flags, {k: v for k, v in old.items() if FLAG[k] not in flags})
+
+    def keeps_ultra(self, sid, ln, flags):
+        """Ultracode was switched on over the usual effort: the copy starts with that effort and gets ultracode after the start."""
         m = self.meta(sid)
-        opts = {k: v for k, v in (("effort", "ultracode" if m.get("ultra") else m.get("effort")), ("mode", m.get("mode"))) if v}
-        flags = merge_flags(self.job(sid).get("respawnFlags"), dict(opts, **ln["opts"]))
-        return flags if "--model" in flags or not m.get("model") else flags + ["--model", m["model"]]
+        return bool(m.get("ultra") and (m.get("at") or {}).get("ultra", "") >= ln["since"] and "ultracode" not in flags
+                    and not ln["opts"].get("effort") and not self.group_of(ln["topic"]))
+
+    def ultra_again(self, ln):
+        try:
+            ok = self.ultracode_live(ln["topic"])
+        except Exception as e:               # the copy works already, a failure here must not repeat the message
+            self.log("ultracode", type(e).__name__, str(e)[:200])
+            ok = False
+        if not ok:
+            self.say(ln["topic"], "⚠️ Ultracode после перезапуска не включился. Включить: `/effort ultracode`", silent=True)
 
     def move(self, sid, new, ln):
         """The topic follows the talk to another session."""
         path = self.transcript(new)
         ln.update(opts={}, ask=None, asked=None,
-                  since=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                  since=stamp(),
                   offset=os.path.getsize(path) if path else 0)
         self.st["links"][new] = self.st["links"].pop(sid)
         self.others(sid, new, ln)
@@ -1421,17 +1598,23 @@ class Hub(Groups):
         self.save()
         self.log("moved", sid[:8], "->", new[:8])
 
+    def drain(self, sid):
+        """Send the last answers of a stopped session before the topics go to its copy."""
+        for o in HUBS:
+            if sid in o.st["links"]:
+                o.pump(sid, o.st["links"][sid])
+
     def others(self, sid, new, ln):
+        self.know(new)
         for o in HUBS:
             if o is self:
                 continue
-            o.st["known"] = sorted(set(o.st["known"] or []) | {new}) if sid in o.st["links"] else o.st["known"]
+            o.st["replaced"] = [s for s in o.st["replaced"] if s not in (sid, new)] + [sid]
             if sid in o.st["links"]:
                 x = o.st["links"][new] = o.st["links"].pop(sid)
                 x.update(opts={}, ask=None, asked=None, since=ln["since"], offset=ln["offset"])
                 o.live.pop(sid, None)
-                o.st["replaced"] = [s for s in o.st["replaced"] if s != new] + [sid]
-                o.save()
+            o.save()
         for g in self.st["groups"].values():
             for c in g["chats"]:
                 c["sid"] = new if c["sid"] == sid else c["sid"]
@@ -1477,6 +1660,7 @@ class Hub(Groups):
                 cwd = row.get("cwd") or self.cwd
                 if row.get("pid") and not self.halt(sid):
                     return self.say(ln["topic"], "⚠️ Сессия не остановилась, попробуй ещё раз.")
+                self.drain(sid)
                 saved = [] if self.job(u["sid"]).get("respawnFlags") else ["-n", row.get("name") or ln["name"], *u["flags"]]
                 out = self.claude("--resume", u["sid"], "--bg", *saved, cwd=cwd)
                 if spawned_id(out) != u["sid"][:8]:
@@ -1485,6 +1669,7 @@ class Hub(Groups):
                 self.move(sid, u["sid"], ln)
                 self.refresh()
                 self.retire(sid)
+                u.get("ultra") and self.ultra_again(ln)
             ln["undo"] = None
             self.save()
             return self.say(ln["topic"], "↩️ Вернул как было до отката." + (
@@ -1533,15 +1718,15 @@ class Hub(Groups):
         q, total = a["qs"][a["i"]], len(a["qs"])
         opts = q.get("options") or []
         text = "❓ %s**%s**\n\n%s\n\nНажми кнопку или напиши свой вариант." % (
-            "(%d из %d) " % (a["i"] + 1, total) if total > 1 else "", q.get("question"),
-            "\n".join("%d. **%s**%s" % (i + 1, o.get("label"), " — " + o["description"] if o.get("description") else "")
+            "(%d из %d) " % (a["i"] + 1, total) if total > 1 else "", md(q.get("question")),
+            "\n".join("%d. **%s**%s" % (i + 1, md(str(o.get("label"))), " — " + md(o["description"]) if o.get("description") else "")
                       for i, o in enumerate(opts)))
         kb = [[{"text": ("✅ " if i in a["picked"] else "") + "%d. %s" % (i + 1, str(o.get("label"))[:50]),
                 "callback_data": "q:%d:%d:%d:%d" % (ln["topic"], a["n"], a["i"], i)}] for i, o in enumerate(opts)]
         if q.get("multiSelect"):
             kb.append([{"text": "Готово", "style": "success",
                         "callback_data": "q:%d:%d:%d:done" % (ln["topic"], a["n"], a["i"])}])
-        return redact(text), kb
+        return text, kb
 
     def show_question(self, ln):
         text, kb = self.question_view(ln)
@@ -1555,7 +1740,7 @@ class Hub(Groups):
                 x["void"] = True             # closed before it was sent
         if a and a["msg"]:
             q = a["qs"][min(a["i"], len(a["qs"]) - 1)].get("question")
-            self.edit(self.owner, a["msg"], "❓ **%s**\n\n%s" % (q, note))
+            self.edit(self.owner, a["msg"], "❓ **%s**\n\n%s" % (md(q), md(note)))
 
     def answer(self, sid, ln, text):
         """Answer to the current question; the last one sends all answers to the session."""
@@ -1619,9 +1804,18 @@ class Hub(Groups):
     def choose(self, topic, key, val):
         """/model, /effort, /mode: for the session of the topic, or defaults for new ones."""
         _, ln = self.by_topic(topic) if topic else (None, None)
+        if topic and not ln:                 # the owner means this topic, not every new session
+            return self.say(topic if topic > 0 else None, "Здесь нет сессии, ничего не изменил. Настройки для новых сессий "
+                            + ("меняй командой после /new." if self.single else "меняй вне тем."))
         if not val:
             kb = [[{"text": v, "callback_data": "opt:%d:%s:%s" % (topic or 0, key, v)}] for v in OPTIONS[key]]
             return self.say(topic, "%s %s:" % (TITLE[key], "этой сессии" if ln else "для новых сессий"), buttons=kb)
+        if (key, val) == ("mode", "off"):    # /bypass off: back to the configured mode
+            val = self.mode if self.mode != "bypassPermissions" else "auto"
+            if not ln and val == self.mode:
+                self.st["defaults"].pop("mode", None)
+                self.save()
+                return self.say(topic, "Права: **%s** — для новых сессий." % val)
         val = {"bypass": "bypassPermissions", "default": "manual"}.get(val, val)
         if val not in OPTIONS[key] and not (key == "model" and re.fullmatch(r"claude-[\w.-]+", val)):
             return self.say(topic, "Не знаю «%s». Можно: %s." % (val, ", ".join(OPTIONS[key])))
@@ -1654,53 +1848,19 @@ class Hub(Groups):
         """Type into a live session like a person at the keyboard. The process is not restarted."""
         if sid in self.asides:
             return False
-        from winpty import PtyProcess
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
-        p, buf = PtyProcess.spawn(["claude", "attach", sid[:8]], cwd=HOME, env=env, dimensions=(40, 160)), []
-
-        def reader():
-            try:
-                while True:
-                    buf.append(p.read(65536))
-            except Exception:
-                pass                         # the client was closed
-        threading.Thread(target=reader, daemon=True).start()
-
-        def plain(start=0):
-            t = re.sub(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?<>=]*[ -/]*[@-~]", "", "".join(buf[start:]))
-            return re.sub(r"\s+", "", t)
-        try:
-            end, last = time.time() + 12, -1
-            while time.time() < end:         # wait for the first full screen
-                if len(plain()) > 100 and (len(buf) == last or "❯" in plain()):
-                    break
-                last = len(buf)
-                time.sleep(0.4)
-            time.sleep(0.5)
+        with self.console(sid, 60) as c:
+            c.wait(lambda t: "❯" in t, 12)
             if esc:
-                p.write("\x1b")
-                time.sleep(1)
+                c.press("\x1b")
             if text is None:
                 return True
-            mark = len(buf)
-            p.write("\x1b[200~" + text.replace("\x1b", "") + "\x1b[201~")
-            want = re.sub(r"\s+", "", text)[-12:]
-            for _ in range(20):
-                time.sleep(0.25)
-                seen = plain(mark)
-                # Enter only after the text is visible in the input box: in an open
-                # dialog it would press the selected button instead
-                if want in seen or "Pastedtext" in seen:
-                    p.write("\r")
-                    time.sleep(1)
-                    return True
+            ok = c.type(text, lambda: self.no_dialog(sid))
+        if not ok:
             self.log("typed text is not visible", sid[:8])
-            return False
-        finally:
-            try:
-                p.terminate(force=True)
-            except Exception as e:           # the text may be typed already: this is not a failure
-                self.log("attach", type(e).__name__)
+        return ok
+
+    def no_dialog(self, sid):
+        return (self.refresh().get(sid) or {}).get("status") != "waiting"
 
     def landed(self, sid, text, offset):
         """The session has written the message (or queued it) to its transcript."""
@@ -1865,8 +2025,10 @@ class Hub(Groups):
 
     def deliver_to_copy(self, sid, ln, row, text):
         """Continue the talk in a copy started with the new options; the topic follows it."""
+        self.drain(sid)
         flags = self.flags_of(sid, ln)
-        since = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        ultra = self.keeps_ultra(sid, ln, flags)
+        since = stamp()
         name = row.get("name") or ln["name"] or sid[:8]
         before = set(self.sessions)
         out = self.launch("--resume", sid, "--bg", "-n", name, *flags, "--", text, cwd=row.get("cwd"))
@@ -1884,6 +2046,7 @@ class Hub(Groups):
         self.log("moved", sid[:8], "->", new[:8], " ".join(flags))
         self.draft(new, ln, force=True)
         self.retire(sid)
+        ultra and self.ultra_again(ln)
         return True
 
     def send_or_queue(self, topic, text, m):
@@ -2092,7 +2255,7 @@ class Hub(Groups):
         if cmd == "/icon":
             return self.choose_icon(topic, arg)
         if cmd == "/bypass":
-            return self.choose(topic, "mode", "auto" if arg.lower() == "off" else "bypassPermissions")
+            return self.choose(topic, "mode", "off" if arg.lower() == "off" else "bypassPermissions")
         if cmd in ("/stop", "/unlink"):
             if not sid:
                 return self.say(topic, "В этой теме нет сессии.")
@@ -2134,20 +2297,19 @@ class Hub(Groups):
         with self.lock:
             rows = []
             for sid, r in self.refresh().items():
-                if sid not in self.st["replaced"]:
+                if sid not in self.st["replaced"] and (sid in self.st["links"] or not self.hidden(r)):
                     m = self.meta(sid)
                     rows.append("| %s%s | %s | %s | %s | %s |" % (
-                        "📌 " if sid in self.st["links"] else "", (r.get("name") or r["id"]).replace("|", "/")[:45],
+                        "👥 " if self.is_group(sid) else "📌 " if sid in self.st["links"] else "", (r.get("name") or r["id"]).replace("|", "/")[:45],
                         self.state_name(r), os.path.basename((r.get("cwd") or "?").rstrip("\\/")),
                         (m.get("model") or "?").replace("claude-", ""), "%dк" % round(m.get("context", 0) / 1000)))
-        self.say(topic, "**Сессии: %d** (📌 — есть тема)\n\n| Сессия | Состояние | Проект | Модель | Контекст |\n"
+        self.say(topic, "**Сессии: %d** (📌 — есть тема, 👥 — сессия группы)\n\n| Сессия | Состояние | Проект | Модель | Контекст |\n"
                  "|---|---|---|---|---|\n%s" % (len(rows), "\n".join(rows)))
 
     def choose_chat(self):
         """The one chat: pick the session it talks to."""
         with self.lock:
-            rows = [(s, r) for s, r in self.refresh().items() if s not in self.st["replaced"]
-                    and not any(s in o.st["links"] and o.group_of(o.st["links"][s]["topic"]) for o in HUBS)]
+            rows = self.offered()
             cur, _ = self.by_topic(self.st["cur"])
         icon = lambda r: "🟢" if is_busy(r) else "🟡" if r.get("state") == "blocked" else "⚪"
         rows.sort(key=lambda x: (not x[1].get("pid"), -(x[1].get("startedAt") or 0)))
@@ -2163,6 +2325,8 @@ class Hub(Groups):
                 self.st["cur"] = None
                 self.save()
                 return self.say(None, "Следующее сообщение начнёт новую сессию." if key == "new" else "Этой сессии уже нет.")
+            if self.is_group(sid):
+                return self.say(None, GROUP_SESSION)
             ln = self.st["links"].get(sid) or self.link(sid, self.sessions[sid].get("name"))
             self.st["cur"] = ln["topic"]
             self.save()
@@ -2172,8 +2336,7 @@ class Hub(Groups):
 
     def list_sessions(self, topic):
         with self.lock:
-            rows = [r for s, r in self.refresh().items()
-                    if s not in self.st["links"] and s not in self.st["replaced"]]
+            rows = [r for s, r in self.offered() if s not in self.st["links"]]
         icon = lambda r: "🟢" if is_busy(r) else "🟡" if r.get("state") == "blocked" else "⚪"
         rows.sort(key=lambda r: -(r.get("startedAt") or 0))
         kb = [[{"text": "%s %s" % (icon(r), (r.get("name") or r["id"])[:55]),
@@ -2223,34 +2386,26 @@ class Hub(Groups):
             topic, val = rest.split(":", 1)
             return self.choose_icon(int(topic), val)
         if act == "linkall":
-            for sid in list(self.refresh()):
-                if sid not in self.st["links"] and sid not in self.st["replaced"] and not self.adopt(sid, silent=True):
+            for sid, _ in self.offered():
+                if sid not in self.st["links"] and not self.adopt(sid, silent=True):
                     wait = self.flood.get(self.owner, 0) - time.time()
                     if wait <= 0:
                         return self.say(None, self.no_topic())
                     time.sleep(wait)         # many new topics at once: Telegram asks to slow down
                     self.adopt(sid, silent=True)
             return
-        sid = next((s for s in list(self.st["links"]) + list(self.sessions) if s.startswith(rest)), None)
-        if act == "link" and sid and sid not in self.st["links"]:
-            if not self.adopt(sid):
-                self.say(None, self.no_topic())
-        elif act == "once" and sid in self.st["links"]:
-            self.allow_once(sid, self.st["links"][sid])
-        elif act in ("grant", "deny") and sid in self.st["links"]:
-            ln = self.st["links"][sid]
-            with self.lock:
-                sid = self.by_topic(ln["topic"])[0] or sid
-                if self.refresh().get(sid, {}).get("waitingFor") != "permission prompt":
-                    return self.say(ln["topic"], "Запрос уже неактуален.", silent=True)
-                if act == "grant":
-                    if self.background_tasks(sid):
-                        return self.say(ln["topic"], "⚠️ В сессии идут фоновые задачи, а полный доступ требует "
-                                        "перезапуска. Разреши на компьютере: `claude attach %s`" % sid[:8])
-                    ln["opts"]["mode"] = "bypassPermissions"
-                if not self.attempt(sid, "Разрешаю. Повтори действие и продолжай." if act == "grant"
-                                    else "Не разрешаю это действие. Не повторяй его, предложи другой путь."):
-                    self.say(ln["topic"], "⚠️ Передать решение не вышло, нажми ещё раз.")
+        if act in ("once", "grant", "deny"):
+            topic, _, n = rest.rpartition(":")
+            if topic:
+                return self.on_permission(act, int(topic), n)
+            return self.say(None, "Запрос уже неактуален.", silent=True)         # a button of an earlier version
+        if act == "link":
+            sid = next((s for s in list(self.sessions or self.refresh()) if s.startswith(rest)), None)
+            if sid and sid not in self.st["links"]:
+                if self.is_group(sid):
+                    return self.say(None, GROUP_SESSION)
+                if not self.adopt(sid):
+                    self.say(None, self.no_topic())
 
     def adopt(self, sid, silent=False):
         """Give an existing session its topic: pinned card plus the last answer."""
@@ -2411,7 +2566,7 @@ class Hub(Groups):
                         head = "📨 Из сессии " + self.session_ref(e[1])
                     else:
                         head = "📤 В сессию " + self.session_ref(self.st["peers"].get(e[1], e[1]))
-                    self.say(ln["topic"], head + "\n\n" + quote(e[-1]), silent=True)
+                    self.say(ln["topic"], head + "\n\n" + quote(e[-1], rich=True), silent=True)
                     lv["draft"] = 0
                     continue
                 if e[0] == "out":
@@ -2429,7 +2584,7 @@ class Hub(Groups):
                     if e[1] in ln["sent"]:
                         ln["sent"].remove(e[1])
                     else:
-                        self.say(ln["topic"], "> 💻 " + redact(e[1])[:600].replace("\n", "\n> "), silent=True)
+                        self.say(ln["topic"], quote("💻 " + e[1], 600), silent=True)
                 else:
                     self.say(ln["topic"], e[1], silent=not e[2])
                     lv["draft"] = 0          # the message replaced the draft on the screen
@@ -2443,20 +2598,29 @@ class Hub(Groups):
                 for sid in self.st["replaced"]:
                     if sid in rows:
                         self.retire(sid)
+                for sid, ln in list(self.st["links"].items()):
+                    if not self.group_of(ln["topic"]) and self.is_group(sid):
+                        self.unlink_topic(ln["topic"])
+                        self.say(None, "%s Отвязал: %s." % (GROUP_SESSION, self.session_ref(ln["name"] or sid[:8])))
             if self.st["known"] is None:         # first run: old sessions only through /sessions
                 self.st["known"] = sorted(rows)
                 self.save()
-            fresh = []
+            fresh, apart = [], set()
             for sid, r in rows.items():
-                if self.single or self.down or any(sid in o.st["links"] and o.group_of(o.st["links"][sid]["topic"]) for o in HUBS):
-                    continue                 # the one chat takes sessions by /chats; groups are apart
-                if sid not in self.st["known"]:
-                    fresh.append((sid, r.get("name")))
-        for sid, name in fresh:              # network: not under the lock
+                if sid in self.st["known"]:
+                    continue
+                if self.single or self.is_group(sid):
+                    apart.add(sid)           # the one chat takes sessions by /chats; groups never come here
+                elif not self.down and not self.hidden(r):
+                    fresh.append((sid, r.get("name"), r.get("startedAt")))
+            if apart:
+                self.st["known"] = sorted(apart.union(self.st["known"]))
+        for sid, name, at in fresh:          # network: not under the lock
             if time.time() < self.topics_at:
                 break
             first = not self.topics_at
-            ln = self.link(sid, name, from_start=True)
+            # a fork carries the old talk in its transcript: only what is newer than its start is shown
+            ln = self.link(sid, name, from_start=True, since=stamp(at / 1000 - 5) if at else "")
             if first and self.topics_at:
                 self.say(None, self.no_topic())
             if ln:
@@ -2481,6 +2645,7 @@ class Hub(Groups):
                     self.draft(sid, ln)      # the session waits, its workflow works
                 if is_busy(r):
                     ln["asked"] = None
+                    self.close_permission(ln)
                     self.draft(sid, ln)
                     continue
                 waiting = r.get("status") == "waiting"
@@ -2495,16 +2660,15 @@ class Hub(Groups):
                     ln["ask"] = None
                 if tid and not ln["ask"] and not late:
                     self.ask(sid, ln, tid, qs)
-                what = r.get("waitingFor") if waiting and not tid else None
-                need = None if what in (None, "dialog open") else self.job(sid).get("needs") or what
-                if need and need != ln["asked"] and what == "permission prompt":
-                    self.say(ln["topic"], "🔐 Сессия просит разрешение:\n\n%s" % quote(str(need), 800),
-                             buttons=[[{"text": "Разрешить один раз", "style": "success", "callback_data": "once:" + sid[:8]}],
-                                      [{"text": "Отклонить", "callback_data": "deny:" + sid[:8]}],
-                                      [{"text": "Полный доступ до отмены", "style": "danger", "callback_data": "grant:" + sid[:8]}]])
-                elif need and need != ln["asked"]:
-                    self.say(ln["topic"], "❓ Сессия ждёт ответа:\n\n%s\n\nОтветь сообщением." % quote(str(need), 800))
-                ln["asked"] = need
+                need, key = (None, None) if tid else self.need(sid, r)
+                if (ln.get("perm") or {}).get("key") != key:
+                    self.close_permission(ln)
+                if need and key != ln["asked"]:
+                    if r.get("waitingFor") == "permission prompt":
+                        self.ask_permission(ln, need, key)
+                    else:
+                        self.say(ln["topic"], "❓ Сессия ждёт ответа:\n\n%s\n\nОтветь сообщением." % fence(need))
+                ln["asked"] = key
                 if waiting and not late:
                     continue                 # queued text must not close an open dialog
                 t = ln.get("retry") or {"n": 0, "at": 0}
@@ -2564,7 +2728,7 @@ class Hub(Groups):
             {"command": "loop", "description": "Повторять по расписанию: /loop 30m проверь…"},
             {"command": "recap", "description": "Короткая сводка сессии"},
             {"command": "icon", "description": "Смайлик темы"},
-            {"command": "bypass", "description": "Полный доступ (off — вернуть auto)"},
+            {"command": "bypass", "description": "Полный доступ (off — вернуть обычный)"},
             {"command": "stop", "description": "Прервать текущий ход (как Esc)"},
             {"command": "unlink", "description": "Отвязать тему от сессии"},
             {"command": "help", "description": "Как это работает"}])
