@@ -75,7 +75,7 @@ are kept.
 3. Run:
 
 ```
-git clone <URL of this repository> telegram-bridge
+git clone https://github.com/dreamforse/telegram-bridge
 cd telegram-bridge
 python -m pip install -r hub/requirements.txt
 python hub/setup.py
@@ -175,3 +175,7 @@ python hub/test_hub.py
 
 - [hub/](hub/README.md): the service, with a full description of commands, settings and internals.
 - [legacy/](legacy/README.md): an older channel plugin, unsupported and kept for reference.
+
+## License
+
+[MIT](LICENSE)

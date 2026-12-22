@@ -75,7 +75,7 @@ flowchart LR
 3. Выполните:
 
 ```
-git clone <адрес этого репозитория> telegram-bridge
+git clone https://github.com/dreamforse/telegram-bridge
 cd telegram-bridge
 python -m pip install -r hub/requirements.txt
 python hub/setup.py
@@ -175,3 +175,7 @@ python hub/test_hub.py
 
 - [hub/](hub/README.ru.md) — сама служба: все команды, настройки и устройство.
 - [legacy/](legacy/README.ru.md) — прежний плагин канала, не поддерживается, оставлен для справки.
+
+## Лицензия
+
+[MIT](LICENSE)
