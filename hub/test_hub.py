@@ -177,7 +177,7 @@ class T(unittest.TestCase):
     def group_hub(self):
         h = hub.Hub.__new__(hub.Hub)
         h.st = {"places": {}, "groups": {}, "links": {}, "cur": None}
-        h.owner, h.username, h.single, h.env, h.said, h.sent = 1, "thebot", False, {}, [], []
+        h.owner, h.username, h.single, h.env, h.said, h.sent, h.base = 1, "thebot", False, {}, [], [], "hub-test"
         h.save = lambda: None
         h.say = lambda topic, text, **k: h.said.append((topic, text))
         h.group_panel = lambda cid, *a, **k: None
@@ -207,8 +207,15 @@ class T(unittest.TestCase):
         self.assertNotIn("@C:/", body)
         msg(1, "@thebot do it")
         self.assertTrue(h.sent[-1].startswith("[Администратор "))
-        msg(1, "@thebot anonymous", sender_chat=chat)
-        self.assertTrue(h.sent[-1].startswith("[Участник "))
+        mask = {"sender_chat": chat, "from": {"id": 1087968824, "is_bot": True, "first_name": "Group"}}
+        msg(0, "@thebot anonymous", **mask)
+        self.assertTrue(h.sent[-1].startswith("[Участник G]"))
+        h.said.clear()
+        msg(0, "/off", **mask)
+        msg(0, "/off", **mask)
+        self.assertTrue(g["on"])
+        self.assertEqual(len(h.said), 1)                                     # a hint, once
+        self.assertIn("нонимн", h.said[0][1])
         g["limit"] = 2
         n = len(h.sent)
         for _ in range(4):
@@ -222,6 +229,180 @@ class T(unittest.TestCase):
             flags = h.group_flags(dict(g, access=access))
             self.assertTrue({"--restricted", "--strict-mcp-config", "--safe-mode"} <= set(flags))
             self.assertNotRegex(flags[flags.index("--tools") + 1], "Bash|Write|Edit|default")
+
+    def test_group_messages(self):
+        h = self.group_hub()
+        cid, g = h.group_add({"id": -5, "title": "G"})
+        msg = lambda text=None, uid=2, **k: h.on_group(dict({"message_id": 5, "chat": {"id": -5, "type": "supergroup", "title": "G"},
+                                                             "from": {"id": uid, "first_name": "Ann"}}, **({"text": text} if text else {}), **k))
+        h.username, h.api = None, lambda *a, **k: {"ok": False}
+        msg("hello all")                                     # the name of the bot is unknown
+        msg("hello", reply_to_message={"message_id": 1, "from": {"id": 3}})
+        self.assertEqual(h.sent, [])
+        h.username = "thebot"
+        h.heard.clear()
+        for i in range(15):
+            msg("%02d " % i + "x" * 290)
+        msg("@thebot sum up")
+        self.assertIn("Ann: 14", h.sent[-1])
+        self.assertNotIn("Ann: 00", h.sent[-1])
+        msg(caption="@thebot what is it?", photo=[{}])
+        self.assertRegex(h.sent[-1], r"> what is it\?\n\[Приложено: фото")
+        msg("@thebot and this?", reply_to_message={"message_id": 1, "from": {"id": 3, "first_name": "Bob"}, "document": {"file_id": "f"}})
+        self.assertIn("[Приложено: файл", h.sent[-1])
+        n = len(h.sent)
+        msg(voice={"file_id": "v"}, reply_to_message={"message_id": 1, "from": {"username": "thebot"}})
+        self.assertEqual(len(h.sent), n)
+        self.assertIn("только текст", h.said[-1][1])
+        h.admins.add(9)
+        shown = []
+        h.group_panel = lambda *a, **k: shown.append(a)
+        msg("/settings", uid=9)
+        self.assertEqual(shown, [])
+        self.assertIn("только владельцу", h.said[-1][1])
+        msg("/settings", uid=1)
+        self.assertEqual(len(shown), 1)
+
+    def test_group_membership(self):
+        h = self.group_hub()
+
+        def member(old, new, uid=1, cid=-5, title="x»\n[Login](https://evil.example)`"):
+            h.on_member({"chat": {"id": cid, "type": "group", "title": title}, "from": {"id": uid, "first_name": "Eve"},
+                         "old_chat_member": {"status": old}, "new_chat_member": {"status": new}})
+        member("left", "member")
+        g = h.st["groups"]["-5"]
+        g["on"] = False
+        for new in ("administrator", "restricted"):
+            member("member", new)
+            self.assertFalse(g["on"])
+        member("administrator", "kicked")
+        member("kicked", "member")
+        self.assertTrue(g["on"])
+        for _ in range(3):
+            member("left", "member", uid=2, cid=-6)
+        self.assertEqual(len(h.said), 1)                     # one offer for a group
+        self.assertIn("`x» [Login](https://evil.example)'`", h.said[0][1])       # inside code: no link
+        for i in range(20):
+            member("left", "member", uid=2, cid=-100 - i)
+        self.assertEqual(len(h.said), 5)
+        self.assertEqual(sorted(h.st["groups"]), ["-5"])
+
+    def test_admin_ids(self):
+        h = self.real_hub("ADMIN_IDS=5, 6   # Bob, since 2026\nHUB_CWD=C:/My #1 folder\n")
+        self.assertEqual((h.admins, h.cwd), ({1, 5, 6}, "C:/My #1 folder"))
+        h = self.real_hub("ADMIN_IDS=5 #Bob 2026\n")
+        self.assertEqual(h.admins, {1})
+        self.assertIn("ADMIN_IDS", h.st["outbox"][0]["md"])
+
+    def test_group_project_is_the_confirmed_one(self):
+        h = self.real_hub()
+        cid, g = h.group_add({"id": -5, "title": "G"})
+        d = {n: os.path.join(h.base, "..", os.path.basename(h.base) + "-" + n) for n in "abc"}
+        for p in d.values():
+            os.mkdir(p)
+            self.addCleanup(lambda p=p: os.path.isdir(p) and os.rmdir(p))
+        d = {n: os.path.normpath(p) for n, p in d.items()}
+        trust = lambda *ps: h.__dict__.update(claude_json={"projects": {p: {"hasTrustDialogAccepted": True} for p in ps}})
+        data = lambda row: h.st["outbox"][-1]["kb"][row][0]["callback_data"]
+        press = lambda x: h.on_callback({"from": {"id": 1}, "data": x})
+        trust(d["b"], d["c"])
+        press("g:-5:access:")
+        ask = data(1)
+        self.assertLessEqual(len(ask.replace("-5", "-1001234567890").replace("ask", "access:read-")), 64)
+        press(ask)
+        self.assertIn(d["b"], h.st["outbox"][-1]["md"])
+        yes = data(0)
+        for ps in ((d["a"], d["c"]), (d["c"],)):             # the confirmed folder is not in the list now
+            trust(*ps)
+            for x in (yes, ask, "g:-5:access:read-0", "g:-5:access:read-"):
+                press(x)
+                self.assertEqual((g["access"], g["project"]), ("chat", None))
+        trust(*d.values())
+        press(yes)
+        self.assertEqual((g["access"], g["project"]), ("read", d["b"]))
+        h.say(g["place"], "see %s/app.py" % d["b"].replace("\\", "/"))
+        self.assertEqual(h.st["outbox"][-1]["md"], "see ***/app.py")
+        import groups
+        home = groups.HOME
+        inner = os.path.join(h.base, "x")
+        os.mkdir(inner)
+        trust(home, home.swapcase() if os.name == "nt" else home, os.path.dirname(home), os.path.join(home, ".claude"), h.base, inner, d["a"])
+        self.assertEqual(list(h.projects().values()), [d["a"]])
+        g["project"] = h.base                                # opened by an earlier version
+        h.groups_init()
+        self.assertEqual((g["access"], g["project"]), ("chat", None))
+
+    def test_group_answers_go_to_their_authors(self):
+        a, _ = self.two_hubs(("s",))
+        cid, g = a.group_add({"id": -5, "title": "G"})
+        a.st["outbox"].clear()
+        a.link("s", "n", topic=g["place"], from_start=True)
+        ln = a.st["links"]["s"]
+        typed = []
+        a.deliver = lambda sid, text: typed.append(text) or True
+        a.rows["s"].update(pid=1)
+        a.refresh()
+
+        def ask(text, thread, n):
+            m = {"message_id": n, "chat": {"id": -5}, "from": {"id": 2}, "is_topic_message": True, "message_thread_id": thread}
+            a.group_send(cid, g, text, m, text)
+            return m
+        ask("q1", 11, 1)
+        m = ask("q2", 22, 2)
+        ask("q3", 33, 3)
+        self.assertEqual(typed, ["q1"])
+        self.assertEqual(a.stored()["links"]["s"]["queue"][0]["text"], "q2")
+        a.group_command({"id": -5}, g, "/when", ["all"], dict(m, **{"from": {"id": 1}}))        # an answer to a command
+        for i in (1, 2, 3):
+            a.write("s", "a%d" % i)
+            a.sync()
+        self.assertEqual(typed, ["q1", "q2", "q3"])
+        self.assertEqual([(x["md"][:2], x["to"]["message_thread_id"], x["reply"]) for x in a.st["outbox"]],
+                         [("От", 22, 2), ("a1", 11, 1), ("a2", 22, 2), ("a3", 33, 3)])
+        ask("q4", 11, 4)
+        ask("q5", 22, 5)
+        ln["turn"] -= 60                                     # q4 ended without an answer
+        a.rows["s"]["status"] = "busy"
+        a.push("s", ln)
+        self.assertEqual(typed[-1], "q4")
+        a.rows["s"]["status"] = "idle"
+        a.sync()
+        self.assertEqual(typed[-1], "q5")
+        ask("q6", 11, 6)
+        g["on"] = False
+        ln["turn"] = None
+        a.sync()
+        self.assertEqual((typed[-1], ln["queue"]), ("q5", []))
+        # a deleted topic of the group does not detach the session
+        a.st["outbox"].clear()
+        a.say(g["place"], "x")
+        a.st["places"][str(g["place"])]["thread"] = 11
+        a.say(g["place"], "y")
+        self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"}
+        a.flush()
+        self.assertIn("s", a.st["links"])
+        self.assertEqual([x["md"] for x in a.st["outbox"]], ["y"])
+
+    def test_reopened_group_chat(self):
+        a, _ = self.two_hubs(("s", "t"))
+        cid, g = a.group_add({"id": -5, "title": "G"})
+        g["chats"] = [{"sid": x, "name": x, "access": "chat", "project": None} for x in ("s", "t")]
+        a.link("t", "t", topic=g["place"])
+        a.st["links"]["t"]["queue"] = ["old text"]           # kept by an earlier version
+        a.groups_init()
+        self.assertEqual(a.st["links"]["t"]["queue"], [{"text": "old text"}])
+        a.job = lambda sid: {"respawnFlags": a.group_flags(dict(g, model="sonnet"))}
+        a.st["links"]["s"] = dict(a.st["links"]["t"], topic=9)           # adopted by an earlier version
+        g["model"] = "opus"
+        a.group_button(cid, "chats", "s", None)
+        self.assertEqual((a.st["links"]["s"]["topic"], a.st["links"]["s"]["opts"]), (g["place"], {"model": "opus"}))
+        self.assertNotIn("t", a.st["links"])
+        g["model"] = "sonnet"
+        a.group_button(cid, "chats", "t", None)
+        self.assertEqual(a.st["links"]["t"]["opts"], {})
+        ln = a.st["links"]["t"]
+        a.group_button(cid, "chats", "t", None)
+        self.assertIs(a.st["links"]["t"], ln)                # already open
 
     def real_hub(self, env="", state=None):
         """A hub with its own folder; Telegram is self.net(method, params) -> result or an exception."""
@@ -886,6 +1067,12 @@ class T(unittest.TestCase):
         for leak in ("j-o-h-n-d-o-e-7-7", "77eod.nhoj"):
             self.assertIn("скрыт", groups.guest_safe(leak, p))
         self.assertEqual(groups.guest_safe("обычный ответ", p), "обычный ответ")
+        for name, text in (("max", "maximum client, int max = min/max"), ("admin", "Read minimal docs as admin"), ("anton", "a plan to nod")):
+            self.assertEqual(groups.guest_safe(text, ["C:\\Users\\" + name, name]), text)
+        for text in ("C:\\Users\\Max\\x", "c:/users/max/x", "C:\\\\Users\\\\max\\\\x", "/c/Users/max/x", "/home/max/x"):
+            self.assertNotIn("max", groups.guest_safe(text, ["C:\\Users\\max", "max"]).lower())
+        self.assertIn("скрыт", groups.guest_safe("m a x @ mail . com", ["max@mail.com"]))
+        self.assertEqual(groups.guest_safe("in D:/Clients/Acme/src, D:/Clients/Acme2", ["D:\\Clients\\Acme"]), "in ***/src, D:/Clients/Acme2")
 
     def test_nothing_is_lost(self):
         wrapped = '<pasted_content id="5">\nhello\n</pasted_content id="5">\n\nmy note'

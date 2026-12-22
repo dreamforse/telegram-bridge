@@ -638,7 +638,7 @@ class Hub(Groups):
         for line in lines:
             if "=" in line and not line.startswith("#"):
                 k, v = line.strip().split("=", 1)
-                self.env[k] = v
+                self.env[k] = re.sub(r"\s+#\s.*", "", v)         # a comment after the value
         self.owner = int(self.env["OWNER_ID"])
         self.cwd = self.env.get("HUB_CWD") or HOME
         self.mode = self.env.get("HUB_PERMISSION_MODE") or "auto"
@@ -848,16 +848,17 @@ class Hub(Groups):
                 and (s in self.st["links"] or not self.hidden(r)) and not self.is_group(s)]
 
     # ---- sending --------------------------------------------------------------
-    def say(self, thread, text, silent=False, buttons=None, reply_to=None, **mark):
-        """Put a message into the outbox. It is stored with the state and leaves it after delivery."""
-        if self.group_of(thread):
-            text = guest_safe(text, self.private)
+    def say(self, thread, text, silent=False, buttons=None, reply_to=None, to=None, **mark):
+        """Put a message into the outbox. It is stored with the state and leaves it after delivery. to: another place than that of the topic."""
+        g = self.group_of(thread)
+        if g:
+            text = guest_safe(text, self.private + ([g["project"]] if g["project"] else []))
             reply_to = reply_to or self.st["places"][str(thread)].pop("reply", None)
         elif self.single and thread and thread != self.st["cur"]:
             text = "▫️ **%s**\n\n%s" % ((self.by_topic(thread)[1] or {}).get("name"), text)
         parts = split_md(redact(text).encode("utf-8", "replace").decode("utf-8"))
         for i, part in enumerate(parts):
-            x = {"topic": thread, "to": self.where(thread), "md": part, "silent": silent}
+            x = {"topic": thread, "to": to or self.where(thread), "md": part, "silent": silent}
             if reply_to and i == 0:
                 x["reply"] = reply_to
             if i == len(parts) - 1:
@@ -918,9 +919,10 @@ class Hub(Groups):
                 return
             self.log("gave up a message", why)
         elif re.search(r"thread not found|TOPIC_(DELETED|ID_INVALID)", why):
-            for y in [y for y in box if y["topic"] == x["topic"]]:
+            for y in [y for y in box if y["to"] == x["to"]]:
                 box.remove(y)
-            self.unlink_topic(x["topic"])
+            if not self.group_of(x["topic"]):        # one session serves all topics of a group
+                self.unlink_topic(x["topic"])
             return
         elif rich:                           # Telegram did not accept the markup: send as plain text
             raw = x["md"].encode("utf-16-le")
@@ -2080,17 +2082,20 @@ class Hub(Groups):
         """Deliver the queue of a session and the new texts after it. False: the rest waits in the queue, sync()
         repeats it with growing pauses and gives up after RETRIES attempts."""
         with self.lock:
+            g = self.group_of(ln["topic"])           # its queue holds {text, thread, reply}
             ln["queue"] += texts
             if texts:
                 ln["retry"] = None
             while ln["queue"]:
+                if g and not self.group_next(sid, ln, g):
+                    break                    # waits for the answer to the previous question
                 q = ln["queue"]              # a command goes alone, plain texts go together
-                n = next((i for i, x in enumerate(q) if x.startswith("/")), len(q)) or 1
-                if self.group_of(ln["topic"]):
-                    n = 1                    # never so long that fit() needs a file: a group may not read it
+                n = 1 if g else next((i for i, x in enumerate(q) if x.startswith("/")), len(q)) or 1
                 ln["queue"] = q[n:]
-                if self.attempt(sid, "\n\n".join(q[:n])):
+                if self.attempt(sid, q[0]["text"] if g else "\n\n".join(q[:n])):
                     ln["retry"] = None
+                    if g:
+                        ln["turn"] = time.time()
                     sid = self.by_topic(ln["topic"])[0] or sid       # new options move the talk to a copy
                     continue
                 ln["queue"] = q
@@ -2107,7 +2112,7 @@ class Hub(Groups):
         g, cwd = self.group_of(ln["topic"]), (self.sessions.get(sid) or {}).get("cwd")
         self.say(None if g else ln["topic"], "⚠️ Не могу передать в сессию %s, больше не пробую. Ждёт сообщений: %d.%s\n\n%s" % (
             self.session_ref(ln["name"] or sid[:8]), len(ln["queue"]),
-            " Папки сессии больше нет: `%s`." % cwd if cwd and not os.path.isdir(cwd) else "", quote("\n\n".join(ln["queue"]), 600)),
+            " Папки сессии больше нет: `%s`." % cwd if cwd and not os.path.isdir(cwd) else "", quote("\n\n".join(x["text"] if g else x for x in ln["queue"]), 600)),
                  buttons=[[{"text": "Повторить", "callback_data": "que:r:%d" % ln["topic"]},
                            {"text": "Снять с очереди", "callback_data": "que:d:%d" % ln["topic"]}]])
 
@@ -2379,8 +2384,8 @@ class Hub(Groups):
         elif self.new_session(text + ("" if text.startswith("/") else self.context(m)), self.st["topic_names"].get(str(topic)), topic):
             self.st["topic_names"].pop(str(topic), None)
 
-    def stop(self, topic, dropped=0):
-        """Esc: break the current turn, keep the process with its timers and background tasks."""
+    def stop(self, topic, dropped=0, m=None):
+        """Esc: break the current turn, keep the process with its timers and background tasks. m: the command, if it came from a group."""
         with self.lock:
             sid, ln = self.by_topic(topic)
             if not ln:
@@ -2397,10 +2402,13 @@ class Hub(Groups):
                         break
                     time.sleep(0.5)
             self.live.pop(sid, None)
+            if m and not active:
+                ln["turn"] = None
             self.save()
             self.say(ln["topic"], ("⚠️ Ход не прервался, попробуй ещё раз." if active else
                                    "⏹ Прервал. Таймеры и фоновые задачи не тронуты, пиши дальше.")
-                     + (" Снято с очереди: %d." % dropped if dropped else ""))
+                     + (" Снято с очереди: %d." % dropped if dropped else ""),
+                     **({"to": self.spot(m), "reply_to": m["message_id"]} if m else {}))
 
     def overview(self, topic):
         with self.lock:
@@ -2476,7 +2484,7 @@ class Hub(Groups):
             return self.group_button(cid, key, val, (q.get("message") or {}).get("message_id"))
         if act == "gadd":
             chat = self.st.get("offers", {}).pop(rest, None)
-            return self.group_panel(self.group_add(chat)[0]) if chat else None
+            return self.group_panel(self.group_add(chat)[0]) if chat else self.say(None, "Запрос уже неактуален.", silent=True)
         if act == "df":
             a, msg = rest.split(":"), (q.get("message") or {}).get("message_id")
             self.refresh()
@@ -2696,6 +2704,8 @@ class Hub(Groups):
                         self.say(ln["topic"], quote("💻 " + e[1], 600), silent=True)
                 else:
                     self.say(ln["topic"], e[1], silent=not e[2])
+                    if ln.get("turn"):
+                        ln["turn"] = None    # a group: the next question may go
                     lv["draft"] = 0          # the message replaced the draft on the screen
         self.save()                          # the new offset and the messages of the outbox go together
 

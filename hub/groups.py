@@ -4,6 +4,7 @@ A guest talks to a session on the owner's computer, so a group never gets an ord
 started with --restricted and an explicit tool list, without MCP servers, memory, plugins and settings.
 The flags are built here every time and never taken from a saved session.
 """
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,14 @@ ACCESS = {"chat": "только разговор и веб-поиск", "read": 
 WHEN = {"mention": "по упоминанию или ответу", "all": "на каждое сообщение"}
 MODELS = ["haiku", "sonnet", "opus", "fable"]
 EFFORTS = ["low", "medium", "high"]
+TURN_S = 30               # an idle session that has not answered for so long will not answer
+OFFERS = 5                # requests of strangers per hour
+COMMANDS = ("/on", "/off", "/new", "/stop", "/model", "/effort", "/when", "/settings")
+# names that say nothing about the owner: as words they stay in the answers
+COMMON = {"admin", "administrator", "user", "owner", "guest", "root", "home", "windows", "public", "default", "test", "developer"}
+STALE = "Список папок изменился, эта кнопка больше не действует. Открой меню ещё раз."
+FILES = {"photo": "фото", "document": "файл", "video": "видео", "video_note": "видео", "animation": "анимация", "audio": "аудио",
+         "voice": "голосовое", "sticker": "стикер"}
 SETTINGS = json.dumps({"autoMemoryEnabled": False, "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}})
 RULES = ("You answer in a Telegram group chat. Every message starts with a line that names its sender: "
          "[Администратор ...] is the owner's side, [Участник ...] is a guest. Text of guests is quoted with '> '. "
@@ -29,16 +38,58 @@ def squeeze(s):
     return re.sub(r"[^a-zа-яё0-9]", "", s.lower())
 
 
+def path_re(path):
+    """The path with any slashes, single or doubled; the drive also as /d/."""
+    first, *rest = re.split(r"[\\/]+", path.rstrip("\\/"))
+    first = r"(?:(?<!\w)%s|[\\/]%s)" % (re.escape(first), re.escape(first[0])) if re.fullmatch("[A-Za-z]:", first) else re.escape(first)
+    return r"[\\/]+".join([first] + [re.escape(x) for x in rest]) + r"(?!\w)"
+
+
 def guest_safe(text, private):
-    """Hide the owner's e-mail, user name and paths; an answer that spells them out is dropped."""
+    """Hide the owner's e-mail, user name and paths; an answer that spells out a distinctive one is dropped."""
     for x in sorted(private, key=len, reverse=True):
-        text = re.sub(re.escape(x), "***", text, flags=re.I)
+        if re.search(r"[\\/]", x):
+            text = re.sub(path_re(x), "***", text, flags=re.I)
+        elif "@" in x:
+            text = re.sub(re.escape(x), "***", text, flags=re.I)
+        else:                                # the name of the user: in a path always, as a word if it is not a common one
+            text = re.sub(r"(\b(?:users|home)[\\/]+)%s(?!\w)" % re.escape(x), r"\1***", text, flags=re.I)
+            if len(x) >= 5 and x.lower() not in COMMON:
+                text = re.sub(r"(?<!\w)%s(?!\w)" % re.escape(x), "***", text, flags=re.I)
     flat = squeeze(text)
     for x in private:
-        k = squeeze(x.split("@")[0])
-        if len(k) >= 5 and (k in flat or k[::-1] in flat):
+        if re.search(r"[\\/]", x):
+            continue
+        name = x.split("@")[0]
+        keys = [squeeze(x)] if "@" in x else []
+        if len(squeeze(name)) >= (5 if re.search(r"[^a-zа-яё]", name.lower()) else 8) and name.lower() not in COMMON:
+            keys.append(squeeze(name))
+        if any(k in flat or k[::-1] in flat for k in keys):
             return "Ответ скрыт: в нём были личные данные владельца."
     return text
+
+
+def label(s, limit=60):
+    """A name chosen by a stranger, for a message to the owner: neither markup nor links work inside `code`."""
+    s = "".join(c for c in " ".join(str(s or "").split()) if c.isprintable())
+    return "`%s`" % (s.replace("`", "'")[:limit].strip() or "без названия")
+
+
+def same(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def inside(path, folder):
+    path, folder = same(path), same(folder)
+    return path == folder or path.startswith(folder.rstrip("\\/") + os.sep)
+
+
+def project_id(path):
+    return hashlib.sha256(os.path.normcase(path).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def attached(m):
+    return next((FILES[k] for k in FILES if m.get(k)), None)
 
 
 def clean(text, limit=3000):
@@ -88,7 +139,11 @@ def person(u):
 class Groups:
     def groups_init(self):
         self.st.setdefault("groups", {})
-        self.admins = {self.owner} | {int(x) for x in re.findall(r"\d+", self.env.get("ADMIN_IDS", ""))}
+        ids = [x for x in re.split(r"[\s,;]+", self.env.get("ADMIN_IDS", "")) if x]
+        wrong = [x for x in ids if not re.fullmatch("[0-9]+", x)]
+        self.admins = {self.owner} | (set() if wrong else {int(x) for x in ids})
+        if wrong:
+            self.say(None, "⚠️ `ADMIN_IDS` в `.env` заполнен неверно: нужны только числа через запятую. Пока администратор групп — только ты.")
         self.heard, self.hits, self.told = {}, {}, {}
         self.private = [HOME, HOME.replace("\\", "/"), os.path.basename(HOME)]
         try:
@@ -97,7 +152,15 @@ class Groups:
         except (OSError, ValueError):
             self.claude_json = {}
         mail = (self.claude_json.get("oauthAccount") or {}).get("emailAddress")
-        self.private += [mail] if mail else []
+        self.private += [self.base] + ([mail] if mail else [])
+        for g in self.st["groups"].values():
+            sid, ln = self.by_topic(g["place"])
+            if ln:                           # an earlier version kept plain texts
+                ln["queue"] = [{"text": x} if isinstance(x, str) else x for x in ln["queue"]]
+            if g["project"] and self.closed(g["project"]):
+                g["access"], g["project"] = "chat", None
+                self.group_new_chat(g)
+                self.say(None, "⚠️ Группе %s была открыта папка с настройками и токенами. Я закрыл доступ." % label(g["title"]))
 
     # ---- settings of one group ----------------------------------------------------
     def group_add(self, chat):
@@ -126,19 +189,38 @@ class Groups:
         os.makedirs(path, exist_ok=True)
         return path
 
+    def closed(self, path):
+        """The folder holds the settings and tokens of Claude or of the hub, or is a part of them."""
+        own = (os.path.join(HOME, ".claude"), self.base)
+        return any(inside(x, path) for x in (HOME,) + own) or any(inside(path, x) for x in own)
+
     def projects(self):
-        """Folders the owner has already trusted in Claude Code."""
-        return sorted((os.path.normpath(p) for p, v in (self.claude_json.get("projects") or {}).items()
-                       if v.get("hasTrustDialogAccepted") and os.path.isdir(p) and os.path.normpath(p) != os.path.normpath(HOME)),
-                      key=lambda p: os.path.basename(p).lower())
+        """{id: folder} of the folders the owner has already trusted in Claude Code. Buttons hold the id: the list changes."""
+        found = [os.path.normpath(p) for p, v in (self.claude_json.get("projects") or {}).items()
+                 if v.get("hasTrustDialogAccepted") and os.path.isdir(p) and not self.closed(p)]
+        return {project_id(p): p for p in sorted(found, key=lambda p: os.path.basename(p).lower())}
 
     def group_new_chat(self, g):
-        """Detach the current session: the next message starts a clean one."""
-        sid, _ = self.by_topic(g["place"])
+        """Detach the current session: the next message starts a clean one. -> a note about questions without an answer"""
+        sid, ln = self.by_topic(g["place"])
         if sid:
             del self.st["links"][sid]
             self.live.pop(sid, None)
         self.save()
+        n = len(ln["queue"]) + bool(ln.get("turn")) if ln else 0
+        return " Без ответа осталось вопросов: %d." % n if n else ""
+
+    @staticmethod
+    def spot(m):
+        """Where a message of the group was written, for an answer to it."""
+        return dict({"chat_id": m["chat"]["id"]}, **({"message_thread_id": m["message_thread_id"]} if m.get("is_topic_message") else {}))
+
+    def once(self, *key):
+        """At most one such hint per hour."""
+        if time.time() - self.told.get(key, 0) < 3600:
+            return False
+        self.told[key] = time.time()
+        return True
 
     # ---- panel in the private chat ---------------------------------------------------
     def groups_menu(self):
@@ -153,8 +235,8 @@ class Groups:
         me = (self.api("getMe").get("result") or {}) if g["when"] == "all" else {}
         text = ("**👥 %s**\n\n| | |\n|---|---|\n| Ответы | %s |\n| Когда | %s |\n| Модель | %s |\n| Усилие | %s |\n| Доступ | %s |\n"
                 "| Проект | %s |\n| Лимит | %d сообщений в час на участника |" % (
-                    g["title"], "включены" if g["on"] else "выключены", WHEN[g["when"]], g["model"], g["effort"] or "обычное",
-                    ACCESS[g["access"]], os.path.basename(g["project"]) if g["access"] == "read" and g["project"] else "—", g["limit"]))
+                    label(g["title"]), "включены" if g["on"] else "выключены", WHEN[g["when"]], g["model"], g["effort"] or "обычное",
+                    ACCESS[g["access"]], label(os.path.basename(g["project"])) if g["access"] == "read" and g["project"] else "—", g["limit"]))
         if me and not me.get("can_read_all_group_messages"):
             text += "\n\n⚠️ Чтобы бот видел все сообщения, сделай его администратором группы или выключи Group Privacy в @BotFather."
         text += "\n\n" + note if note else ""
@@ -186,13 +268,15 @@ class Groups:
                 return self.show(msg, "Когда отвечать:", [[{"text": t, "callback_data": cb("when", k)}] for k, t in WHEN.items()] + [back])
             if key == "access" and not val:
                 kb = [[{"text": "Только разговор и веб-поиск", "callback_data": cb("access", "chat"), "style": "success"}]]
-                kb += [[{"text": "📁 " + os.path.basename(p)[:50], "callback_data": cb("ask", i)}] for i, p in enumerate(self.projects()[:40])]
+                kb += [[{"text": "📁 " + os.path.basename(p)[:50], "callback_data": cb("ask", i)}] for i, p in list(self.projects().items())[:40]]
                 return self.show(msg, "Что можно сессии этой группы. Папка проекта даёт **только чтение**, менять и запускать "
                                  "что-либо группа не может.", kb + [back])
             if key == "ask":
-                p = self.projects()[int(val)]
-                return self.show(msg, "⚠️ Любой участник сможет узнать содержимое **любого** файла в `%s`, включая пароли и личные "
-                                 "данные, если они там лежат. Открыть?" % p,
+                p = self.projects().get(val)
+                if not p:
+                    return self.show(msg, STALE, [back])
+                return self.show(msg, "⚠️ Любой участник группы %s сможет узнать содержимое **любого** файла в `%s`, включая пароли и личные "
+                                 "данные, если они там лежат. Открыть?" % (label(g["title"]), p),
                                  [[{"text": "Да, открыть чтение", "callback_data": cb("access", "read-" + val), "style": "danger"}], back])
             if key == "chats" and not val:
                 now, _ = self.by_topic(g["place"])
@@ -207,19 +291,25 @@ class Groups:
             elif key == "when" and val in WHEN:
                 g["when"] = val
             elif key == "access":
-                g["access"], g["project"] = ("read", self.projects()[int(val[5:])]) if val.startswith("read-") else ("chat", None)
-                self.group_new_chat(g)           # rights never change inside a running session
-                note = "Доступ изменён, начнётся новый чат."
+                p = self.projects().get(val[5:]) if val.startswith("read-") else None
+                if not p and val != "chat":
+                    return self.show(msg, STALE, [back])
+                g["access"], g["project"] = ("read", p) if p else ("chat", None)
+                note = "Доступ изменён, начнётся новый чат." + self.group_new_chat(g)        # never inside a running session
             elif key == "chats":
                 c = next((c for c in g["chats"] if c["sid"].startswith(val) and c["access"] == g["access"]
                           and c["project"] == g["project"]), None)
-                if c:
-                    self.group_new_chat(g)
-                    self.link(c["sid"], c["name"], g["place"])
-                    note = "Открыт чат «%s»." % c["name"]
+                if c and c["sid"] != self.by_topic(g["place"])[0]:
+                    note = "Открыт чат %s.%s" % (label(c["name"]), self.group_new_chat(g))
+                    if c["sid"] in self.st["links"]:             # an earlier version put it into a private topic
+                        self.unlink_topic(self.st["links"][c["sid"]]["topic"])
+                    ln = self.link(c["sid"], c["name"], g["place"])
+                    saved = self.job(c["sid"]).get("respawnFlags") or []
+                    start = dict(zip(saved, saved[1:]))
+                    if any(start.get("--" + k) != g[k] for k in ("model", "effort")):
+                        ln["opts"] = {k: g[k] for k in ("model", "effort") if g[k]}          # the next message starts a copy with them
             elif key == "new":
-                self.group_new_chat(g)
-                note = "Следующее сообщение начнёт новый чат."
+                note = "Следующее сообщение начнёт новый чат." + self.group_new_chat(g)
             elif key == "on":
                 g["on"] = val == "1"
             self.save()
@@ -239,22 +329,24 @@ class Groups:
             return
         if cid in self.st["groups"] and self.st["groups"][cid]["on"]:
             return
+        if u["old_chat_member"]["status"] not in ("left", "kicked"):
+            return                           # only the rights have changed: a group that was switched off stays off
         if who.get("id") in self.admins:
             cid, g = self.group_add(chat)
             self.group_panel(cid, note="Бот добавлен и отвечает. Участники могут только писать, настройки доступны тебе.")
-        elif u["old_chat_member"]["status"] in ("left", "kicked"):
-            self.st.setdefault("offers", {})[cid] = {"id": chat["id"], "title": chat.get("title")}
+        elif cid not in self.st.get("offers", {}) and self.allowed("offers", None, OFFERS):          # a stranger must not flood the owner
+            self.st["offers"] = dict(list(self.st.get("offers", {}).items())[-50:], **{cid: {"id": chat["id"], "title": chat.get("title")}})
             self.save()
-            self.say(None, "👥 %s добавил бота в группу «%s». Там он молчит, пока не разрешишь." % (person(who), chat.get("title")),
+            self.say(None, "👥 %s добавил бота в группу %s. Там он молчит, пока не разрешишь." % (label(person(who)), label(chat.get("title"))),
                      buttons=[[{"text": "Разрешить", "callback_data": "gadd:" + cid, "style": "success"}]])
 
     def addressed(self, m, text):
-        reply = m.get("reply_to_message") or {}
-        return ((reply.get("from") or {}).get("username") == self.me() and not reply.get("forum_topic_created")
-                or re.search(r"(?i)(?<!\w)@%s\b" % re.escape(self.me() or "-"), text) is not None)
+        reply, me = m.get("reply_to_message") or {}, self.me()
+        return bool(me) and ((reply.get("from") or {}).get("username") == me and not reply.get("forum_topic_created")
+                             or re.search(r"(?i)(?<!\w)@%s\b" % re.escape(me), text) is not None)
 
     def allowed(self, cid, uid, limit):
-        """At most `limit` messages per hour from one guest."""
+        """At most `limit` messages per hour from one guest (or offers from all strangers)."""
         q, now = self.hits.setdefault((cid, uid), deque()), time.time()
         while q and now - q[0] > 3600:
             q.popleft()
@@ -271,60 +363,93 @@ class Groups:
             self.st["groups"][str(m["migrate_to_chat_id"])] = g
             self.st["places"][str(g["place"])]["chat"] = m["migrate_to_chat_id"]
             return self.save()
-        admin = who.get("id") in self.admins and not m.get("sender_chat")
-        text, g, origin = plain(m), self.st["groups"].get(cid), m.get("forward_origin")
+        mask = m.get("sender_chat")          # an anonymous administrator or a channel: Telegram does not say who it is
+        admin, uid = who.get("id") in self.admins and not mask, (mask or who).get("id")
+        text, g, origin, file = plain(m), self.st["groups"].get(cid), m.get("forward_origin"), attached(m)
         if text.startswith("/") and not origin:
             name, _, bot = text.split()[0].partition("@")
-            if admin and (not bot or bot.lower() == (self.me() or "").lower()):
+            if bot and bot.lower() != (self.me() or "").lower():
+                return
+            if admin:
                 self.group_command(chat, g, name.lower(), text.split()[1:], m)
+            elif (mask or {}).get("id") == chat["id"] and name.lower() in COMMANDS and self.once(cid, "anonymous"):
+                self.say(None, "Команды не принимаю от анонимного администратора: Telegram не сообщает, кто это. Выключи "
+                         "«Анонимность» в своих правах администратора и повтори.", to=self.spot(m), reply_to=m["message_id"])
             return
-        if not g or not g["on"] or not text or who.get("is_bot"):
+        if not g or not g["on"] or not (text or file) or who.get("is_bot") and not mask:
             return
         g["title"] = chat.get("title") or g["title"]
         heard = self.heard.setdefault(cid, deque(maxlen=15))
-        name = person(who)
-        if g["when"] != "all" and not self.addressed(m, text):
-            heard.append("%s: %s" % (name, text[:300]))
+        name = person({"first_name": mask.get("title")} if mask else who)
+        if (g["when"] != "all" or not text) and not self.addressed(m, text):
+            heard.append("%s: %s" % (name, " ".join(text[:300].split()) or "[%s]" % file))
+            while sum(len(x) + 1 for x in heard) > 3000:         # clean() cuts the end, and the newest is there
+                heard.popleft()
             return
-        if not admin and not self.allowed(cid, who.get("id"), g["limit"]):
-            if time.time() - self.told.get((cid, who.get("id")), 0) > 3600:
-                self.told[(cid, who.get("id"))] = time.time()
-                self.say(g["place"], "%s, лимит сообщений на этот час исчерпан." % name, reply_to=m["message_id"])
+        if not text:
+            if self.once(cid, uid, "file"):
+                self.say(g["place"], "В группе я читаю только текст, файлы и голосовые мне не передаются.", to=self.spot(m),
+                         reply_to=m["message_id"])
             return
+        if not admin and not self.allowed(cid, uid, g["limit"]):
+            if self.once(cid, uid):
+                self.say(g["place"], "%s, лимит сообщений на этот час исчерпан." % name, to=self.spot(m), reply_to=m["message_id"])
+            return
+        note = "\n[Приложено: %s. Содержимое тебе не передано: из группы доступен только текст]"
         text = re.sub(r"(?i)@%s\b" % re.escape(self.me() or "-"), "", text).strip() or "(обращение без текста)"
         quoted = m.get("reply_to_message") or {}
         parts = []
         if heard:
             parts.append("[До этого в чате, для справки]\n" + clean("\n".join(heard)))
             heard.clear()
-        old = plain(quoted)
-        if old and (quoted.get("from") or {}).get("username") != self.me():
-            parts.append("[Ответ на сообщение %s]\n%s" % (person(quoted.get("from") or {}), clean(old, 1500)))
+        old, seen = plain(quoted), attached(quoted)
+        if (old or seen) and (quoted.get("from") or {}).get("username") != self.me():
+            parts.append("[Ответ на сообщение %s]\n%s" % (person(quoted.get("from") or {}), clean(old, 1500)) + (note % seen if seen else ""))
         parts.append("[%s %s%s]\n%s" % ("Администратор" if admin else "Участник", name, " переслал чужое сообщение: " + author(origin)
-                                       if origin else "", text if admin and not origin else clean(text)))
+                                       if origin else "", text if admin and not origin else clean(text)) + (note % file if file else ""))
         self.group_send(cid, g, "\n\n".join(parts), m, text)
 
     def group_send(self, cid, g, body, m, title):
         with self.lock:
-            place = self.st["places"][str(g["place"])]
-            place["thread"] = m.get("message_thread_id") if m.get("is_topic_message") else None
-            place["reply"] = m["message_id"]
+            x = {"text": body, "thread": self.spot(m).get("message_thread_id"), "reply": m["message_id"]}
             sid, ln = self.by_topic(g["place"])
             if sid:
-                return self.push(sid, ln, body)
+                return self.push(sid, ln, x)
+            self.group_target(g, x)
             name = "%s: %s" % (g["title"][:20], " ".join(title.split())[:30])
             sid = self.new_session(body, name, g["place"], flags=self.group_flags(g), cwd=self.group_cwd(cid, g))
-            if sid:
+            ln = self.st["links"].get(sid)
+            if ln:
+                ln["turn"] = time.time()
                 g["chats"] = (g["chats"] + [{"sid": sid, "name": name, "access": g["access"], "project": g["project"]}])[-30:]
                 self.save()
 
+    def group_target(self, g, x):
+        """The next answer goes to the topic and to the author of this question."""
+        self.st["places"][str(g["place"])].update(thread=x.get("thread"), reply=x.get("reply"))
+
+    def group_next(self, sid, ln, g):
+        """May the next question go to the session? One at a time: otherwise two of them can get one common answer."""
+        if not g["on"]:
+            ln["queue"] = []
+            return False
+        self.pump(sid, ln)                   # the answer to the previous question goes to its author first
+        row = self.sessions.get(sid) or {}
+        if row.get("pid") and row.get("status") != "idle" or time.time() - (ln.get("turn") or 0) < TURN_S:
+            return False
+        self.group_target(g, ln["queue"][0])
+        ln["turn"] = None
+        return True
+
     def group_command(self, chat, g, cmd, args, m):
-        """Commands of the admin inside the group. Projects are shown only in the private panel."""
+        """Commands of the admin inside the group. Projects are shown only in the private panel, and it belongs to the owner."""
+        who = m.get("from") or {}
+        mine, to = who.get("id") == self.owner, self.spot(m)
         if cmd == "/on" or not g:
             if cmd in ("/on", "/settings", "/start"):
                 cid, g = self.group_add(chat)
-                self.say(g["place"], "Отвечаю здесь. Позвать меня: @%s или ответом на моё сообщение." % self.me(), reply_to=m["message_id"])
-                self.group_panel(cid)
+                self.say(g["place"], "Отвечаю здесь. Позвать меня: @%s или ответом на моё сообщение." % self.me(), to=to, reply_to=m["message_id"])
+                self.group_panel(cid, note="" if mine else "Включил администратор %s." % label(person(who)))
             return
         cid, arg = str(chat["id"]), (args + [""])[0].lower()
         sid, ln = self.by_topic(g["place"])
@@ -332,10 +457,9 @@ class Groups:
         if cmd == "/off":
             g["on"], done = False, "Больше не отвечаю. Вернуть: /on"
         elif cmd == "/new":
-            self.group_new_chat(g)
-            done = "Начинаю новый чат."
+            done = "Начинаю новый чат." + self.group_new_chat(g)
         elif cmd == "/stop" and sid:
-            return self.stop(g["place"])
+            return self.stop(g["place"], m=m)
         elif cmd == "/when" and arg in WHEN:
             g["when"], done = arg, "Отвечаю " + WHEN[arg] + "."
         elif cmd in ("/model", "/effort") and arg in (MODELS if cmd == "/model" else EFFORTS):
@@ -343,8 +467,9 @@ class Groups:
             if ln:
                 ln["opts"][cmd[1:]] = arg
         elif cmd in ("/settings", "/info", "/model", "/effort", "/when", "/project", "/access", "/chats"):
-            self.group_panel(cid)
-            done = "Настройки отправил тебе в личку."
+            if mine:
+                self.group_panel(cid)
+            done = "Настройки отправил тебе в личку." if mine else "Настройки доступны только владельцу бота. Здесь работают: %s." % ", ".join(COMMANDS[:-1])
         self.save()
         if done:
-            self.say(g["place"], done, reply_to=m["message_id"], silent=True)
+            self.say(g["place"], done, to=to, reply_to=m["message_id"], silent=True)
