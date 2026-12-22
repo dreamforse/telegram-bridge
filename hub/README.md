@@ -146,7 +146,8 @@ What limits a group session:
   background tasks go on. Stop is Esc. A closed session is started again with `--resume`.
 - Claude Code fixes the model, effort and permission mode when a session starts. To change them, the hub continues the
   conversation in a copy, moves the topic to it and removes the old session from the list. Its transcript stays on disk.
-  `/effort ultracode` is switched on in the live session, without a copy.
+  `/effort ultracode` is switched on in the live session, without a copy. If the start of the copy is not confirmed, the hub
+  tells you and does not send the message again, because it may already be running.
 - Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
   repeats it at most twice. After other server errors it makes up to 6 attempts in about 5 minutes. Then the bot tells you that
   the message may be missing.

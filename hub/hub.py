@@ -59,7 +59,7 @@ LOG_BYTES = 2_000_000
 GROUP_SESSION = N("⚠️ This is a session of a group: the members see its answers. I do not connect it to the private chat.")
 FORK = N(" · fork")        # at the end of a session name
 RETRIES = 8               # attempts to deliver a queued text, about 15 minutes in all
-LATE_S = 120              # a session whose start was not confirmed may still appear in the list
+UNSURE = "unsure"         # result of a delivery: the text may be running already, the owner is told and it is not sent again
 JOIN_S = 1.5              # parts of an album or of a long text arrive one after another
 LONG_PROMPT = 15000
 LONG_TEXT = 3500          # Telegram splits a text at 4096 characters or a little earlier
@@ -76,15 +76,17 @@ AUTH_RE = re.compile(r"(?i)\b(bearer\s+|authorization\W{1,6}basic\s+)[\w.~+/-]{1
 # key = value, "key": "value", key = 'value', \"key\": \"value\", **key:** `value`. The runs are short: the time must not grow
 # with the square of the length.
 MASK = r"(?!(?:\\?\*){3,}(?![\w*]))"       # "***" is not masked again
+QUOTED = r"([\"'`])(?:(?!\3)[^\n]){4,200}\3\*{3}"      # after "***": markup around a value, not a mask
 ASSIGN_RE = re.compile(
-    r"(?i)((?:password|passwd|secret|token|api[_-]?key|пароль)\w{0,40}(?:\\*[\"']|[*_`]{1,3})?\s*[=:](?!\s*\*{3}(?![\w*]))"
-    r"(?:\*{1,2}|_{1,2}|`)?\s*(?:(?:bearer|basic)\s+)?(?:\*{1,2}(?=\\*[\"'`]))?)"
-    r"(?:(\\*[\"'`])" + MASK + r"(?:(?!\2)(?:\\.|[^\\\n])){4,}(?:\2)?|" + MASK + r"(?!bearer\s|basic\s)[^\s`'\"|]{6,})")
+    r"(?i)((?:(\*{3})(?=\w)[^\n*:=]{0,40}?)?(?:password|passwd|secret|token|api[_-]?key|пароль)\w{0,40}(?:\\*[\"']|[*_`]{1,3})?\s*[=:]"
+    r"(?:\2|(?!\s*\*{3}(?!" + QUOTED + r")(?![\w*])))"          # ***key:*** value
+    r"(?:[*_]{1,3}|`)?\s*(?:(?:bearer|basic)\s+)?(?:\*{1,3}(?=\\*[\"'`]))?)"
+    r"(?:(\\*[\"'`])" + MASK + r"(?:(?!\4)(?:\\.|[^\\\n])){4,}(?:\4)?|" + MASK + r"(?!bearer\s|basic\s)[^\s`'\"|]{6,})")
 
 
 def redact(s):
     s = URL_RE.sub(r"\1:***", SECRET_RE.sub("***", s or ""))
-    return ASSIGN_RE.sub(lambda m: m[1] + (m[2] or "") + "***" + (m[2] or ""), AUTH_RE.sub(r"\1***", s))
+    return ASSIGN_RE.sub(lambda m: m[1] + (m[4] or "") + "***" + (m[4] or ""), AUTH_RE.sub(r"\1***", s))
 
 
 def write_log(base, *a):
@@ -641,11 +643,6 @@ def unsent(e):
         getattr(e.args[0] if e.args else None, "reason", None), NewConnectionError)
 
 
-def is_late(c, sid, row):
-    """This session is the copy c whose start was not confirmed."""
-    return sid.startswith(c["id"]) if c["id"] else sid not in c["before"] and row.get("name") == c["name"]
-
-
 def has_parts(m):
     """More messages may belong to this one."""
     return bool(m.get("media_group_id") or m.get("forward_origin") or len(m.get("text") or "") >= LONG_TEXT)
@@ -900,14 +897,14 @@ class Hub(Groups):
 
     def started(self, out, name, before):
         """Id of the session that `claude --bg` has just started. After a timeout it is found by its name."""
-        sid8 = spawned_id(out)
-        for _ in range(10 if sid8 else 1 if out == "TimeoutExpired" and before else 0):
+        sid8, end = spawned_id(out), time.time() + 20
+        for _ in range(10 if sid8 or out == "TimeoutExpired" and before else 0):
             try:
                 new = next((s for s, r in self.refresh().items() if (
                     s.startswith(sid8) if sid8 else s not in before and r.get("name") == name)), None)
             except (ValueError, OSError, subprocess.SubprocessError):
                 new = None                   # the session exists, only the list has failed
-            if new or not sid8:
+            if new or time.time() > end:         # the list itself can be slow
                 return new
             time.sleep(1)
         return None
@@ -1480,14 +1477,16 @@ class Hub(Groups):
             before = dict(ln["opts"])
             if act == "grant":
                 ln["opts"]["mode"] = "bypassPermissions"
-            if self.attempt(sid, self.t("I allow it. Repeat the action and continue.") if act == "grant"
-                            else self.t("I do not allow this action. Do not repeat it, suggest another way.")):
+            done = self.attempt(sid, self.t("I allow it. Repeat the action and continue.") if act == "grant"
+                                else self.t("I do not allow this action. Do not repeat it, suggest another way."))
+            if done and done != UNSURE:
                 self.close_permission(ln, self.t("✅ Full access is given.") if act == "grant" else self.t("✖️ Denied."))
             else:
                 ln["opts"], ln["asked"] = before, None       # sync() shows the request again if it is still open
-                self.close_permission(ln, self.t("⚠️ The decision was not delivered."))
-                self.say(topic, self.t("⚠️ Could not deliver the decision, the settings are the same as before. If the request is still open, I "
-                                       "will show it again."))
+                self.close_permission(ln, self.t("⚠️ The decision is not confirmed.") if done else self.t("⚠️ The decision was not delivered."))
+                if not done:
+                    self.say(topic, self.t("⚠️ Could not deliver the decision, the settings are the same as before. If the request is still open, I "
+                                           "will show it again."))
             self.save()
 
     def allow_once(self, sid, ln):
@@ -2160,6 +2159,7 @@ class Hub(Groups):
         return False
 
     def deliver(self, sid, text):
+        """-> True, False (try again) or UNSURE."""
         with self.lock:
             ln, row = self.st["links"][sid], self.refresh().get(sid) or {}
             g = self.group_of(ln["topic"])
@@ -2249,34 +2249,30 @@ class Hub(Groups):
 
     def push(self, sid, ln, *texts):
         """Deliver the queue of a session and the new texts after it. False: the rest waits in the queue, sync()
-        repeats it with growing pauses and gives up after RETRIES attempts."""
+        repeats it with growing pauses and gives up after RETRIES attempts. UNSURE: the first texts have left the queue."""
         with self.lock:
             g = self.group_of(ln["topic"])           # its queue holds {text, thread, reply}
             ln["queue"] += texts
             if texts:
                 ln["retry"] = None
             while ln["queue"]:
-                try:
-                    late = self.late_copy(sid, ln, self.refresh()) if ln.get("copy") else None
-                except (ValueError, OSError, subprocess.SubprocessError):
-                    late = False             # no list, no answer: wait
-                if late:
-                    sid = self.by_topic(ln["topic"])[0] or sid
-                    continue
                 if g and not self.group_next(sid, ln, g):
                     break                    # waits for the answer to the previous question
                 q = ln["queue"]              # a command goes alone, plain texts go together
                 n = 1 if g else next((i for i, x in enumerate(q) if x.startswith("/")), len(q)) or 1
                 ln["queue"] = q[n:]
-                if late is None and self.attempt(sid, q[0]["text"] if g else "\n\n".join(q[:n])):
+                done = self.attempt(sid, q[0]["text"] if g else "\n\n".join(q[:n]))
+                if done == UNSURE:           # sync() sends the rest
+                    ln["retry"] = None
+                    self.save()
+                    return done
+                if done:
                     ln["retry"] = None
                     if g:
                         ln["turn"] = time.time()
                     sid = self.by_topic(ln["topic"])[0] or sid       # new options move the talk to a copy
                     continue
                 ln["queue"] = q
-                if late is None and ln.get("copy"):
-                    ln["copy"]["texts"] = q[:n]      # late_copy() takes them out of the queue
                 tries = (ln.get("retry") or {}).get("n", 0) + 1
                 ln["retry"] = {"n": tries, "at": time.time() + min(300, 5 * 2 ** tries)}
                 if tries == RETRIES:
@@ -2306,7 +2302,9 @@ class Hub(Groups):
                 n, ln["queue"] = len(ln["queue"]), []
                 self.save()
                 return self.say(to, self.t("Removed from the queue: %d.") % n, silent=True)
-            return self.say(to, self.t("Delivered.") if self.push(sid, ln) else self.t("🕓 Still could not deliver it. I will keep trying."), silent=True)
+            done = self.push(sid, ln)
+            if done != UNSURE:
+                self.say(to, self.t("Delivered.") if done else self.t("🕓 Still could not deliver it. I will keep trying."), silent=True)
 
     def retire(self, sid):
         """Take the stopped original of a moved talk off the session list. The transcript stays
@@ -2328,36 +2326,18 @@ class Hub(Groups):
         new = self.started(out, name, before)
         if not new or new == sid:
             self.log("copy failed", sid[:8], out[:300])
-            if not new and (spawned_id(out) or out == "TimeoutExpired"):         # it has the text and may still appear
-                ln["copy"] = {"id": spawned_id(out), "name": name, "before": sorted(before), "at": time.time(), "since": since,
-                              "text": text, "texts": [], "opts": dict(ln["opts"]), "ultra": ultra}
-            return False
-        self.follow(sid, new, ln, since, text, ultra)
-        return True
-
-    def late_copy(self, sid, ln, rows):
-        """Look for a copy whose start was not confirmed. True: it runs, the topic has moved to it, the texts that it got have
-        left the queue. False: it may still appear, a second start would run the text twice. None: there is nothing to wait for."""
-        c = ln.get("copy")
-        if not c:
-            return None
-        new = next((s for s, r in rows.items() if is_late(c, s, r)), None)
-        if not new:
-            if abs(time.time() - c["at"]) < LATE_S:
+            if new or not spawned_id(out) and out != "TimeoutExpired":
                 return False
-            ln["copy"] = None
-            return None
-        opts, n = {k: v for k, v in ln["opts"].items() if c["opts"].get(k) != v}, len(c["texts"])        # chosen since then
-        if n and ln["queue"][:n] == c["texts"]:
-            ln.update(queue=ln["queue"][n:], retry=None)
-            if self.group_of(ln["topic"]):
-                ln["turn"] = time.time()
-        self.follow(sid, new, ln, c["since"], c["text"], c["ultra"], opts)
-        return True
-
-    def follow(self, sid, new, ln, since, text, ultra, opts=None):
-        """The topic goes to the copy that was started with the text."""
-        ln.update(opts=opts or {}, since=since, offset=0, sent=(ln["sent"] + [text])[-20:], copy=None)
+            g = self.group_of(ln["topic"])           # the copy has the text: a second start could run it twice
+            self.say(None if g else ln["topic"], self.t(
+                "⚠️ I started a copy of the session %s with the new settings, but it is not in the list. The message may already be running in it, "
+                "so I will not send it again by myself.%s%s If nothing appears, send it again:\n\n%s") % (
+                    label(self.t, name) if g else self.session_ref(name),
+                    self.t(" The copy would have full access.") if "bypassPermissions" in flags else "",
+                    "" if g else self.t(" If the copy appears, you will find it in /chats.") if self.single else
+                    self.t(" If the copy appears, it gets a topic of its own."), quote(text, 600)))
+            return UNSURE
+        ln.update(opts={}, since=since, offset=0, sent=(ln["sent"] + [text])[-20:])
         self.st["links"][new] = self.st["links"].pop(sid)
         self.others(sid, new, ln)
         self.st["known"] = sorted(set(self.st["known"]) | {new})
@@ -2368,6 +2348,7 @@ class Hub(Groups):
         self.draft(new, ln, force=True)
         self.retire(sid)
         ultra and self.ultra_again(ln)
+        return True
 
     def send_or_queue(self, topic, text, m):
         with self.lock:                      # the session is looked up here: it can move while a file is downloaded
@@ -2965,15 +2946,12 @@ class Hub(Groups):
                     if not self.group_of(ln["topic"]) and self.is_group(sid):
                         self.unlink_topic(ln["topic"])
                         self.say(None, self.t("%s Disconnected: %s.") % (self.t(GROUP_SESSION), label(self.t, ln["name"] or sid[:8])))
-            for sid, ln in list(self.st["links"].items()):
-                self.late_copy(sid, ln, rows)
-            waited = [ln["copy"] for o in HUBS for ln in list(o.st["links"].values()) if ln.get("copy")]
             if self.st["known"] is None:         # first run: old sessions only through /sessions
                 self.st["known"] = sorted(rows)
                 self.save()
             fresh, apart = [], set()
             for sid, r in rows.items():
-                if sid in self.st["known"] or any(is_late(c, sid, r) for c in waited):
+                if sid in self.st["known"]:
                     continue
                 if self.single or self.is_group(sid):
                     apart.add(sid)           # the one chat takes sessions by /chats; groups never come here
@@ -3151,6 +3129,12 @@ class Hub(Groups):
         r = self.api("getUpdates", offset=self.kept, timeout=25,
                      allowed_updates=["message", "edited_message", "callback_query", "stopped_message_generation", "my_chat_member"])
         if r.get("ok"):
+            low = min([u["update_id"] for u in r["result"]], default=self.kept)
+            if low < self.kept:              # new numbers: after a quiet week or for another bot
+                for u in self.st["work"] + [self.st.get("doing") or {}]:
+                    u.pop("update_id", None)         # the old ones must not raise the offset after a restart
+                self.log("update ids start again", self.kept, "->", low)
+                self.st["offset"] = self.kept = low
             new = [u for u in r["result"] if u["update_id"] >= self.st["offset"]]
             for u in new:
                 self.receive(u)

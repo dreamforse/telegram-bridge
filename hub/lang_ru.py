@@ -286,6 +286,7 @@ TEXTS = {
     "I do not allow this action. Do not repeat it, suggest another way.": "Не разрешаю это действие. Не повторяй его, предложи другой путь.",
     "✅ Full access is given.": "✅ Дан полный доступ.",
     "✖️ Denied.": "✖️ Отклонено.",
+    "⚠️ The decision is not confirmed.": "⚠️ Решение не подтверждено.",
     "⚠️ The decision was not delivered.": "⚠️ Решение не передано.",
     "⚠️ Could not deliver the decision, the settings are the same as before. If the request is still open, I will show it again.":
         "⚠️ Передать решение не вышло, настройки прежние. Если запрос ещё открыт, покажу его снова.",
@@ -411,6 +412,13 @@ TEXTS = {
         "⏳ Команду передал, ответ придёт, когда сессия её выполнит.",
     "⚠️ I typed the message into the session, but I do not see it in the log. Check it on the computer before you send it again.":
         "⚠️ Напечатал сообщение в сессию, но не вижу его в журнале. Проверь на компьютере, прежде чем повторять.",
+    "⚠️ I started a copy of the session %s with the new settings, but it is not in the list. The message may already be running in it, so I will not "
+    "send it again by myself.%s%s If nothing appears, send it again:\n\n%s":
+        "⚠️ Запустил копию сессии %s с новыми настройками, но в списке её нет. Возможно, сообщение в ней уже выполняется, поэтому сам я его не "
+        "повторю.%s%s Если ничего не появится, отправь ещё раз:\n\n%s",
+    " The copy would have full access.": " У копии будет полный доступ.",
+    " If the copy appears, you will find it in /chats.": " Если копия появится, она будет в /chats.",
+    " If the copy appears, it gets a topic of its own.": " Если копия появится, у неё будет своя тема.",
     "The user's message is long, read all of it from the file: %s\n\nIt begins with:\n%s…":
         "Сообщение пользователя длинное, прочитай его целиком из файла: %s\n\nНачало:\n%s…",
     "⚠️ I cannot deliver to the session %s and have stopped trying. Messages waiting: %d.%s\n\n%s":

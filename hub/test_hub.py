@@ -37,18 +37,20 @@ class T(unittest.TestCase):
                         ("postgres://user:pa55@host/db", "postgres://user:***@host/db"), ("http://127.0.0.1:80/a@b", "http://127.0.0.1:80/a@b")):
             self.assertEqual(hub.redact(s), want)
             self.assertEqual(hub.redact(want), want)
-        for s in ("password: **%s**", "PASSWORD=*%s", 'password = "*%s"', "**password:** %s", "`password`: `%s`", "**password**: **`%s`**", "Token: __%s__"):
+        for s in ("password: **%s**", "PASSWORD=*%s", 'password = "*%s"', "**password:** %s", "`password`: `%s`", "**password**: **`%s`**", "Token: __%s__",
+                  "***password:*** %s", "***DB password:*** `%s`", "Token: ***`%s`***", "Token: ***%s***", "**_password:_** %s"):
             got = hub.redact(s % "hunter2secret" + " some more words")
             self.assertNotIn("hunter2", got)
             self.assertIn(" some more words", got)
             self.assertEqual(hub.redact(got), got)
-        for s in ("TOKEN=***,something", "**Token:** *** something", "TOKEN: *** something"):
+        for s in ("TOKEN=***,something", "**Token:** *** something", "TOKEN: *** something", "***password:*** *** something", "***Token***: *** something",
+                  "'token: ***' and 'other words'", "TOKEN=*** and password:*** something", "Token: ***`***`*** something"):
             self.assertEqual(hub.redact(s), s)
 
     def test_redact_is_fast(self):
         import time
         t = time.time()
-        for s in ("token" * 5000, "password" * 3000, "secret_" * 4000):
+        for s in ("token" * 5000, "password" * 3000, "secret_" * 4000, "***token" * 4000, "***a" * 8000, "token: ***`" * 3000):
             hub.redact(s)
         self.assertLess(time.time() - t, 2)
 
@@ -964,40 +966,95 @@ class T(unittest.TestCase):
         ln["opts"]["model"] = "opus"
         return a, b, ln, at
 
-    def test_late_copy_gets_the_text_once(self):
-        a, b, ln, at = self.late_hub()
-        self.assertFalse(a.push("s", ln, "pay the bill"))
-        self.assertEqual(a.stored()["links"]["s"]["copy"]["texts"], ["pay the bill"])
-        ln["retry"]["at"] = 0
-        a.sync()                                             # it may still appear: no second start
+    def test_unconfirmed_copy_is_not_started_again(self):
+        """The copy may run with the text already: the owner decides, and a late copy is a session like any other."""
+        a, _, ln, at = self.late_hub()
+        a.push("s", ln, "pay the bill")
+        self.assertEqual((ln["queue"], list(a.st["links"]), ln["opts"]), ([], ["s"], {"model": "opus"}))
+        self.assertIn("will not send it again", a.told())
+        self.assertIn("pay the bill", a.told())
+        self.assertNotIn("full access", a.told())
+        at[0] += 1000
+        a.sync()
         self.assertEqual(len(a.ran), 1)
         a.appear()
-        b.sync()                                             # the other bot does not take it for a new session
-        self.assertEqual(b.st["links"], {})
-        done = []
-        a.deliver = lambda sid, text: not done.append((sid, text))
-        a.push("s", ln, "and then rest")
-        self.assertEqual((done, ln["queue"], list(a.st["links"]), len(a.ran)), ([("abcdef12", "and then rest")], [], ["abcdef12"], 1))
-        a.sync(), b.sync()
-        self.assertEqual((len(a.st["links"]), b.st["links"], ln["copy"]), (1, {}, None))
+        a.sync()
+        self.assertEqual((sorted(a.st["links"]), a.st["replaced"], a.st["links"]["abcdef12"]["topic"] != 7), (["abcdef12", "s"], [], True))
+        a.start = a.appear
+        a.rows.pop("abcdef12")
+        self.assertTrue(a.push("s", ln, "and then rest"))    # goes without the first text
+        self.assertEqual([x[-1] for x in a.ran], ["pay the bill", "and then rest"])
 
-    def test_copy_that_never_appears_is_started_again(self):
+    def test_copy_listed_after_a_timeout_is_followed(self):
         a, _, ln, at = self.late_hub()
-        a.push("s", ln, "pay the bill")
-        at[0] += hub.LATE_S + 1
+        real, n = a.refresh, [0]
+
+        def refresh():
+            n[0] += 1
+            if n[0] == 6:
+                a.appear()
+            return real()
+        a.refresh = refresh
+        self.assertIs(a.push("s", ln, "pay the bill"), True)
+        self.assertEqual((ln["queue"], list(a.st["links"]), len(a.ran), a.told().count("pay the bill")), ([], ["abcdef12"], 1, 0))
+
+    def test_unconfirmed_copy_and_the_rest_of_the_queue(self):
+        a, _, ln, at = self.late_hub()
+        a.st["known"] = ["s"]
+        ln["queue"], ln["retry"] = ["one", "/compact"], {"n": hub.RETRIES, "at": 0}
+        a.on_queue_button("r", 7)
+        self.assertEqual(ln["queue"], ["/compact"])
+        self.assertNotIn("Delivered", a.told())
         a.start = a.appear
         a.sync()
-        self.assertEqual((len(a.ran), list(a.st["links"]), ln["queue"]), (2, ["abcdef12"], []))
+        self.assertEqual(([x[-1] for x in a.ran], ln["queue"], list(a.st["links"])), (["one", "/compact"], [], ["abcdef12"]))
 
-    def test_late_copy_found_by_sync(self):
+    def test_rewind_after_an_unconfirmed_copy(self):
         a, _, ln, at = self.late_hub()
-        a.start = lambda: "backgrounded · abcdef12"          # the id is printed, the list does not show it
         a.push("s", ln, "pay the bill")
-        ln["opts"]["effort"] = "low"                         # chosen meanwhile
+        a.rows["rewound"] = {"sessionId": "rewound", "name": "n", "status": "idle"}
+        a.move("s", "rewound", ln)
+        a.sync()
+        self.assertEqual((list(a.st["links"]), a.st["replaced"]), (["rewound"], ["s"]))
+        self.assertIn("pay the bill", a.told())              # not lost in silence
+
+    def test_full_access_with_an_unconfirmed_copy(self):
+        a, _, ln, at = self.late_hub()
+        ln["opts"].clear()
+        a.need = lambda sid, row: ("rm", "k") if sid == "s" else (None, None)
+        a.ask_permission(ln, "rm", "k")
+        a.on_permission("grant", 7, str(ln["perm"]["n"]))
+        self.assertIn("bypassPermissions", a.ran[0])
+        self.assertEqual((ln["opts"], ln["perm"]), ({}, None))
+        self.assertIn("would have full access", a.told())
+        self.assertNotIn("Could not deliver the decision", a.told())
         a.appear()
         a.sync()
-        self.assertEqual((ln["queue"], list(a.st["links"]), ln["opts"], len(a.ran)), ([], ["abcdef12"], {"effort": "low"}, 1))
-        self.assertNotIn("createForumTopic", [m for m, _ in self.calls])
+        self.assertEqual(a.st["links"]["s"]["topic"], 7)     # the topic does not move to it in silence
+
+    def test_stop_after_an_unconfirmed_copy(self):
+        a, _, ln, at = self.late_hub()
+        a.push("s", ln, "delete the old branch")
+        a.stop(7)
+        self.assertNotIn("Removed from the queue", a.told())
+        self.assertIn("may already be running", a.told())
+        a.appear()
+        a.sync()
+        self.assertEqual(a.st["links"]["s"]["topic"], 7)
+
+    def test_unconfirmed_copy_in_one_chat_and_in_a_group(self):
+        a, _, ln, at = self.late_hub()
+        a.single = True
+        a.push("s", ln, "text")
+        self.assertIn("/chats", a.told())
+        a, _, ln, at = self.late_hub()
+        _, g = a.group_add({"id": -5, "title": "G"})
+        ln["topic"] = g["place"]
+        a.group_mislabelled = lambda sid: False
+        x = {"text": "question", "thread": None, "reply": 1}
+        a.push("s", ln, x)
+        self.assertEqual((ln["queue"], ln.get("turn"), a.st["outbox"][-1]["topic"]), ([], None, None))       # only the owner is told
+        self.assertNotIn("topic of its own", a.told())
 
     def test_lost_start_result(self):
         h = self.real_hub()
@@ -1555,6 +1612,24 @@ class T(unittest.TestCase):
         again = hub.Hub(h.base)
         self.addCleanup(hub.HUBS.remove, again)
         self.assertEqual((again.st["offset"], again.kept), (43, 43))
+
+    def test_update_ids_start_again_from_a_lower_number(self):
+        """After a quiet week Telegram chooses a new number, and another bot has its own."""
+        h = self.real_hub(state='{"offset": 900000000, "work": [{"update_id": 899999999, "message": {"text": "old"}}]}')
+        self.fake_time()
+        updates = [{"update_id": n, "message": self.msg(n, text="m%d" % n)} for n in (500000001, 500000002)]
+        # the server gives the queue from its beginning if the offset is far after its end
+        self.net = lambda m, p: {"ok": True, "result": [u for u in updates if u["update_id"] >= p["offset"] or p["offset"] > 500000013]}
+        save, h.save = h.save, lambda **k: None              # the disk does not work yet
+        for _ in range(3):
+            h.poll()
+        self.assertEqual([x["message"]["text"] for x in h.st["work"]], ["old", "m500000001", "m500000002"])
+        h.save = save
+        h.poll(), h.poll()
+        self.assertEqual((self.calls[-1][1]["offset"], h.stored()["offset"], len(h.st["work"])), (500000003, 500000003, 3))
+        again = hub.Hub(h.base)                              # an old message in the work does not bring the old number back
+        self.addCleanup(hub.HUBS.remove, again)
+        self.assertEqual((again.st["offset"], again.kept), (500000003, 500000003))
 
     def test_settings_without_a_session(self):
         h = self.owner_hub("HUB_PERMISSION_MODE=plan\n")
