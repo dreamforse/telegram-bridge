@@ -603,6 +603,52 @@ def _poller_lock_owner() -> int:
         return 0
 
 
+# ---------------------------------------------------------------------------
+# Channel-session gate. The plugin is enabled globally, so every forked /
+# background Claude session spawns its own mcp_server, and by the NEWEST-wins
+# rule above it steals the bot from the main session. Only the session that
+# was started with the channel flag (--dangerously-load-development-channels /
+# --channels plugin:ozon-bridge@...) may run the bridge; other sessions exit.
+# If the launching session cannot be determined, keep the old behaviour.
+# OZON_BRIDGE_FORCE=1 skips the check.
+# ---------------------------------------------------------------------------
+
+_CHANNEL_FLAG_RE = re.compile(
+    r"--(?:dangerously-load-development-)?channels\b.*ozon-bridge", re.IGNORECASE
+)
+
+
+def _channel_session_check(start_pid: int | None = None) -> bool | None:
+    """True: launched by the channel session. False: by another Claude
+    session. None: could not tell."""
+    if os.environ.get("OZON_BRIDGE_FORCE") == "1":
+        return True
+    try:
+        ps = (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+            "Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,ParentProcessId,Name,CommandLine | "
+            "ConvertTo-Json -Compress"
+        )
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, timeout=45,
+        ).stdout.decode("utf-8", "replace")
+        procs = {p["ProcessId"]: p for p in json.loads(out)}
+    except Exception as exc:
+        logger.warning("Channel-session check failed: %r", exc)
+        return None
+    pid = start_pid or os.getpid()
+    for _ in range(10):
+        proc = procs.get(pid)
+        if not proc:
+            return None
+        if (proc.get("Name") or "").lower() == "claude.exe":
+            return bool(_CHANNEL_FLAG_RE.search(proc.get("CommandLine") or ""))
+        pid = proc.get("ParentProcessId")
+    return None
+
+
 @dp.message(Command("stop"))
 async def cmd_stop(message: types.Message) -> None:
     """Soft Ctrl+C from Telegram: sets a flag consumed by the PreToolUse gate."""
@@ -1194,6 +1240,12 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    if _channel_session_check() is False:
+        logger.info(
+            "Not the channel session (no ozon-bridge channel flag) — exiting "
+            "without polling, the main session keeps the bot"
+        )
+        os._exit(0)
     try:
         anyio.run(main)
     except KeyboardInterrupt:
