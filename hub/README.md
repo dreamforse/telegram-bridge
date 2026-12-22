@@ -62,13 +62,14 @@
 
 ## Запуск
 
-`python hub/setup.py` создаёт настройки сам. Вручную:
+`python hub/setup.py` создаёт настройки сам, первым вопросом спрашивает язык. Вручную:
 
 `~/.claude/channels/session-hub/.env`:
 
 ```
 TELEGRAM_BOT_TOKEN=<токен отдельного бота>
 OWNER_ID=<ваш user id>
+HUB_LANG=ru                             # язык бота: en (по умолчанию) или ru; у каждого бота свой
 TELEGRAM_PROXY=http://127.0.0.1:10809   # необязательно
 HUB_CWD=<папка для новых сессий>        # по умолчанию домашняя
 HUB_PERMISSION_MODE=auto                # к этому режиму возвращает /bypass off

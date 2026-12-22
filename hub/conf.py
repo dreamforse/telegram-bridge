@@ -6,11 +6,13 @@ import shutil
 import subprocess
 import sys
 
+from lang import EN, Lang, N
+
 HOME = os.path.expanduser("~")
 BASE = os.environ.get("SESSION_HUB_DIR") or os.path.join(HOME, ".claude", "channels", "session-hub")
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALL = 'python -m pip install -r "%s"' % os.path.join(HERE, "requirements.txt")
-NO_CLAUDE = "Claude Code не найден: команды claude нет в PATH. Установите его, откройте новый терминал и проверьте: claude --version"
+NO_CLAUDE = N("Claude Code is not found: there is no claude command in PATH. Install it, open a new terminal and check: claude --version")
 # Variables of the user: sign-in, provider, folders. Everything else named CLAUDE* belongs to the session that started us.
 KEEP_RE = re.compile(r"CLAUDE_CONFIG_DIR|CLAUDE_CODE_(?:OAUTH_TOKEN$|USE_|SKIP_\w*AUTH|CLIENT_|CERT_STORE|API_KEY_HELPER|GIT_BASH_PATH"
                      r"|MAX_|DISABLE_|ENABLE_|PROXY_|SUBAGENT_MODEL)")
@@ -27,14 +29,14 @@ def utf8():
             f.reconfigure(encoding="utf-8", errors="replace")
 
 
-def missing():
+def missing(t):
     """Why the hub cannot work in this Python, or None."""
     if os.name != "nt":
-        return "Хаб работает только в Windows."
+        return t("The hub works only on Windows.")
     if sys.version_info < (3, 10):
-        return "Нужен Python 3.10 или новее, сейчас %d.%d." % sys.version_info[:2]
+        return t("Python 3.10 or newer is needed, this is %d.%d.") % sys.version_info[:2]
     no = [m for m in ("requests", "pyte", "winpty") if not importlib.util.find_spec(m)]
-    return "Не хватает библиотек: %s. Выполните:\n  %s" % (", ".join(no), INSTALL) if no else None
+    return t("Some libraries are missing: %s. Run:\n  %s") % (", ".join(no), INSTALL) if no else None
 
 
 # ---- .env -----------------------------------------------------------------------
@@ -44,14 +46,14 @@ def value(v):
     return m[2] if m else re.sub(r"(?:^|\s+)#\s.*", "", v).strip()
 
 
-def read(path):
+def read(path, t=EN):
     """-> lines of the file. Notepad and PowerShell may add a mark or write UTF-16."""
     with open(path, "rb") as f:
         raw = f.read()
     try:
         return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig").splitlines()
     except UnicodeDecodeError:
-        raise ConfigError("%s: сохраните файл в кодировке UTF-8." % path) from None
+        raise ConfigError(t("%s: save this file in UTF-8.") % path) from None
 
 
 def key(line):
@@ -63,32 +65,41 @@ def parse(lines):
     return {key(x): value(x.split("=", 1)[1]) for x in lines if key(x)}
 
 
-def load(base):
-    """Settings of one bot. ConfigError says what to correct."""
-    path = os.path.join(base, ".env")
+def language(base):
+    """The language of a bot, also when its other settings are wrong or missing."""
+    try:
+        return Lang(parse(read(os.path.join(base, ".env"))).get("HUB_LANG"))
+    except (OSError, ConfigError):
+        return EN
+
+
+def load(base, t=None):
+    """Settings of one bot. ConfigError says what to correct, in the language t or in that of the bot."""
+    path, t = os.path.join(base, ".env"), t or language(base)
     if not os.path.isfile(path):
-        raise ConfigError("Нет файла настроек %s. %s" % (path, "Рядом лежит .env.txt: уберите из имени «.txt»." if os.path.isfile(path + ".txt")
-                          else "Создайте его: python \"%s\"" % os.path.join(HERE, "setup.py")))
-    env = parse(read(path))
+        raise ConfigError(t("There is no settings file %s. %s") % (path, t("There is a .env.txt next to it: remove \".txt\" from its name.")
+                          if os.path.isfile(path + ".txt") else t("Create it: python \"%s\"") % os.path.join(HERE, "setup.py")))
+    env = parse(read(path, t))
     if not env.get("TELEGRAM_BOT_TOKEN"):
-        raise ConfigError("%s: не заполнен TELEGRAM_BOT_TOKEN." % path)
+        raise ConfigError(t("%s: TELEGRAM_BOT_TOKEN is empty.") % path)
     if not re.fullmatch("[0-9]+", env.get("OWNER_ID", "")):
-        raise ConfigError("%s: OWNER_ID — ваш числовой id в Telegram, сейчас %s." % (path, "там не число" if env.get("OWNER_ID") else "его нет"))
+        raise ConfigError(t("%s: OWNER_ID must be your numeric Telegram id, but it %s.") % (
+            path, t("is not a number") if env.get("OWNER_ID") else t("is missing")))
     return env
 
 
-def explain(r):
+def explain(t, r):
     """A failed answer of Telegram, or the type of a network error -> what to do about it."""
     code, why = r.get("error_code"), str(r.get("description"))
     if code in (401, 404):
-        return "Telegram не принял токен бота (%s). Скопируйте его заново в @BotFather." % why
+        return t("Telegram did not accept the bot token (%s). Copy it again from @BotFather.") % why
     if code == 409:
-        return ("у бота включён webhook, снимите его методом deleteWebhook" if "webhook" in why else
-                "этого бота уже опрашивает другая программа. Остановите её или возьмите другого бота") + " (%s)." % why
+        return (t("the bot has a webhook, remove it with the deleteWebhook method") if "webhook" in why else
+                t("another program is already polling this bot. Stop that program or use another bot")) + " (%s)." % why
     if why in ("InvalidSchema", "InvalidProxyURL", "InvalidURL", "LocationParseError"):
-        return "адрес прокси не подходит (%s). Нужен http://узел:порт или socks5h://узел:порт; для SOCKS выполните:\n  %s" % (why, INSTALL)
+        return t("the proxy address does not work (%s). It must look like http://host:port or socks5h://host:port; for SOCKS run:\n  %s") % (why, INSTALL)
     if code is None:
-        return "нет связи с Telegram (%s). Если он недоступен напрямую, нужен прокси (TELEGRAM_PROXY)." % why
+        return t("cannot connect to Telegram (%s). If Telegram is blocked in your network, set a proxy (TELEGRAM_PROXY).") % why
     return why
 
 

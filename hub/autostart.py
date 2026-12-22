@@ -42,8 +42,8 @@ def schtasks(*args):
     return subprocess.run(["schtasks", *args, "/TN", TASK]).returncode == 0      # it prints its errors itself
 
 
-def install():
-    why = conf.missing()
+def install(t):
+    why = conf.missing(t)
     if why:
         sys.exit(why)
     try:
@@ -52,30 +52,31 @@ def install():
         sys.exit(str(e))
     python = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.isfile(python):
-        sys.exit("Нет файла %s: поставьте Python с python.org." % python)
+        sys.exit(t("There is no file %s: install Python from python.org.") % python)
     if os.environ.get("SESSION_HUB_DIR"):
-        print("SESSION_HUB_DIR должна быть постоянной переменной Windows (setx), иначе задача её не увидит.")
+        print(t("SESSION_HUB_DIR must be a permanent Windows variable (use setx), or the task will not see it."))
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "task.xml")
         with open(path, "w", encoding="utf-16") as f:
             f.write(task_xml(conf.user_sid(), python))
         if not schtasks("/Create", "/F", "/XML", path):
-            sys.exit("Задача не создана. Если отказано в доступе, откройте терминал от имени администратора той же учётной записи.")
+            sys.exit(t("The task was not created. If access was denied, open a terminal as administrator of the same account."))
     schtasks("/Run")
-    print("Готово: хаб запускается без окна при входе в Windows. Журнал: %s\nЕсли хаб уже открыт в терминале, закройте его: "
-          "задача запустит свой в течение 5 минут." % os.path.join(conf.BASE, "hub.log"))
+    print(t("Done: the hub starts without a window when you sign in to Windows. Log: %s\n"
+            "If the hub is already open in a terminal, close it: the task will start its own within 5 minutes.") % os.path.join(conf.BASE, "hub.log"))
 
 
-def remove():
+def remove(t):
     schtasks("/End")
     if not schtasks("/Delete", "/F"):
-        sys.exit("Задача не удалена.")
-    print("Автозапуск убран, хаб остановлен. Настройки остались в %s" % conf.BASE)
+        sys.exit(t("The task was not deleted."))
+    print(t("Autostart is removed, the hub is stopped. The settings are still in %s") % conf.BASE)
 
 
 if __name__ == "__main__":
     conf.utf8()
+    t = conf.language(conf.BASE)
     todo = {"install": install, "remove": remove}.get("".join(sys.argv[1:]))
     if not todo:
-        sys.exit("python hub/autostart.py install — включить автозапуск\npython hub/autostart.py remove — убрать")
-    todo()
+        sys.exit(t("python hub/autostart.py install — turn autostart on\npython hub/autostart.py remove — turn it off"))
+    todo(t)

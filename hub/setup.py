@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""First-run setup: asks for the bot token and the layout, finds your Telegram id, writes .env.
+"""First-run setup: asks for the language, the bot token and the layout, finds your Telegram id, writes .env.
 Started again, it keeps every setting that it does not ask about."""
 import getpass
 import json
@@ -11,11 +11,15 @@ import sys
 import time
 
 import conf
+import lang
 from groups import trusted
 
-if conf.missing() and __name__ == "__main__":
+t = lang.EN                                  # main() asks for the language
+if __name__ == "__main__":
     conf.utf8()
-    sys.exit(conf.missing())
+    t = conf.language(conf.BASE)
+    if conf.missing(t):
+        sys.exit(conf.missing(t))
 import requests  # noqa: E402
 
 BASE = conf.BASE
@@ -30,21 +34,31 @@ def api(token, proxy, method, **params):
 
 
 def yes(question):
-    return input(question + " [д/н] ").strip().lower() in ("д", "да", "y", "yes")
+    return bool(re.fullmatch("(?i)y|yes|д|да", input(question + t(" [y/n] ")).strip()))
+
+
+def ask_language(old):
+    """The question itself is in all languages."""
+    codes = ["en", *lang.CATALOGUES]
+    print(" / ".join(lang.every(lang.N("Language"))))
+    for i, code in enumerate(codes):
+        print("  %d. %s" % (i + 1, lang.CATALOGUES[code].NAME if i else "English"))
+    got = input("[%d]: " % (codes.index(lang.Lang(old).code) + 1)).strip()
+    return lang.Lang(dict(zip("123456789", codes)).get(got, got or old))
 
 
 def find_owner(token, proxy):
     """The person who sends the bot the code shown at this keyboard. A name could be copied by a stranger."""
     offset, code, told = None, "%08d" % secrets.randbelow(10 ** 8), None
-    print("Отправьте боту в личку этот код: %s\nЖду..." % code)
+    print(t("Send this code to the bot in a private chat: %s\nWaiting...") % code)
     while True:
         r = api(token, proxy, "getUpdates", timeout=50, allowed_updates=["message"], **({"offset": offset} if offset else {}))
         if not r.get("ok"):
             if (r.get("error_code") or 500) < 500 and r["error_code"] != 429:
-                sys.exit("Telegram: " + conf.explain(r))
+                sys.exit("Telegram: " + conf.explain(t, r))
             if told != r.get("description"):
                 told = r.get("description")
-                print("Telegram: %s\nПовторяю, Ctrl+C — прервать." % conf.explain(r))
+                print(t("Telegram: %s\nTrying again, press Ctrl+C to stop.") % conf.explain(t, r))
             time.sleep((r.get("parameters") or {}).get("retry_after") or 3)
             continue
         for u in r["result"]:
@@ -55,43 +69,43 @@ def find_owner(token, proxy):
             if (m.get("text") or "").split()[-1:] == [code]:
                 api(token, proxy, "getUpdates", offset=offset, timeout=0)
                 return m["from"]["id"]
-            print("Пришло сообщение без кода, жду код %s" % code)
+            print(t("Got a message without the code, still waiting for the code %s") % code)
 
 
 def check_claude():
     """Stop with an explanation if Claude Code cannot be used."""
     exe = conf.program()
     if not exe:
-        sys.exit(conf.NO_CLAUDE)
+        sys.exit(t(conf.NO_CLAUDE))
 
     def run(*args):
         return subprocess.run([exe, *args], env=conf.cli_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     try:
         if b"[" not in run("agents", "--json", "--all").stdout:
-            sys.exit("Claude Code не показывает фоновые сессии. Обновите его: claude update")
+            sys.exit(t("Claude Code does not list background sessions. Update it: claude update"))
         if run("auth", "status").returncode:
-            sys.exit("Claude Code не выполнил вход. Запустите claude, войдите и повторите настройку.")
+            sys.exit(t("Claude Code is not signed in. Run claude, sign in and start this setup again."))
     except (OSError, subprocess.SubprocessError) as e:
-        sys.exit("Claude Code не запускается (%s): %s" % (type(e).__name__, exe))
+        sys.exit(t("Claude Code does not start (%s): %s") % (type(e).__name__, exe))
 
 
 def ask_folder(old):
     """The folder for new sessions. Claude Code starts nothing in the background in the home folder or in one it does not trust."""
     while True:
-        text = input("Папка проекта для новых сессий%s: " % (" [%s]" % old if old else "")).strip().strip('"\'') or old
+        text = input(t("Project folder for new sessions%s: ") % (" [%s]" % old if old else "")).strip().strip('"\'') or old
         cwd = os.path.abspath(os.path.expanduser(text)) if text else ""
         if not cwd:
-            print("Укажите папку, например %s" % os.path.join(conf.HOME, "projects", "my-app"))
+            print(t("Enter a folder, for example %s") % os.path.join(conf.HOME, "projects", "my-app"))
         elif not os.path.isdir(cwd):
-            print("Нет такой папки: " + cwd)
+            print(t("There is no such folder: %s") % cwd)
         elif os.path.normcase(cwd) == os.path.normcase(conf.HOME):
-            print("Домашняя папка не подходит: Claude Code не запускает в ней фоновые сессии. Укажите папку внутри неё.")
+            print(t("The home folder cannot be used: Claude Code does not run background sessions in it. Enter a folder inside it."))
         else:
             break
     while not trusts(cwd):
-        print("Claude Code ещё не доверяет этой папке, фоновая сессия в ней не запустится. Откройте второй терминал:\n"
-              '  cd "%s"\n  claude\nи подтвердите доверие.' % cwd)
-        if input("Enter — проверить ещё раз, 2 — продолжить так: ").strip() == "2":
+        print(t("Claude Code does not trust this folder yet, so a background session will not start in it. Open a second terminal:\n  cd \"%s\"\n"
+                "  claude\nand confirm that you trust the folder.") % cwd)
+        if input(t("Enter — check again, 2 — continue anyway: ")).strip() == "2":
             break
     return cwd
 
@@ -133,63 +147,64 @@ def write_env(path, lines):
         os.remove(tmp)
     os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     if not protect(tmp):                     # before the token gets into the file
-        print("⚠️ Не вышло ограничить доступ к файлу. Проверьте, кто может его читать: %s" % path)
+        print(t("⚠️ Could not restrict access to the file. Check who can read it: %s") % path)
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
 
 
 def main():
+    global t
     path = os.path.join(BASE, ".env")
-    lines = []
-    if os.path.exists(path):
-        if not yes("%s уже есть. Изменить? Настройки, о которых я не спрошу, останутся." % path):
-            return
-        lines = conf.read(path)
+    lines = conf.read(path) if os.path.exists(path) else []
     old = conf.parse(lines)
-    print("Проверяю Claude Code...")
+    t = ask_language(old.get("HUB_LANG"))
+    if lines and not yes(t("%s already exists. Change it? Settings that I do not ask about will stay.") % path):
+        return
+    print(t("Checking Claude Code..."))
     check_claude()
-    print("Создайте бота в @BotFather и скопируйте токен.")
+    print(t("Create a bot in @BotFather and copy its token."))
     ask = getpass.getpass if sys.stdin.isatty() else input
     while True:
-        token = ask("Токен (не отображается%s): " % (", Enter — прежний" if old.get("TELEGRAM_BOT_TOKEN") else "")).strip() or old.get("TELEGRAM_BOT_TOKEN", "")
+        token = ask(t("Token (not shown%s): ") % (t(", Enter — keep the current one") if old.get("TELEGRAM_BOT_TOKEN") else "")).strip()
+        token = token or old.get("TELEGRAM_BOT_TOKEN", "")
         if not re.fullmatch(r"\d+:[\w-]{30,}", token, re.A):
-            print("Это не похоже на токен, он выглядит как 123456789:AAE... Вставьте его правой кнопкой мыши.")
+            print(t("This does not look like a token. A token looks like 123456789:AAE... Paste it with the right mouse button."))
             continue
-        proxy = input("Прокси, если Telegram недоступен напрямую: http://узел:порт или socks5h://узел:порт (Enter — %s): " % (
-            "прежний, «-» — без него" if old.get("TELEGRAM_PROXY") else "без него")).strip() or old.get("TELEGRAM_PROXY", "")
+        proxy = input(t("Proxy, if Telegram is blocked in your network: http://host:port or socks5h://host:port (Enter — %s): ") % (
+            t("keep the current one, \"-\" — no proxy") if old.get("TELEGRAM_PROXY") else t("no proxy"))).strip() or old.get("TELEGRAM_PROXY", "")
         proxy = "" if proxy == "-" else proxy
         me = api(token, proxy, "getMe")
         if me.get("ok"):
             break
-        print("Бот не отвечает: %s\nПопробуем ещё раз, Ctrl+C — прервать." % conf.explain(me))
-    print("Бот: @%s\n\nКак показывать сессии?\n  1. Темы: у каждой сессии своя тема в личке с ботом"
-          "\n  2. Один чат: сессию выбирает команда /chats" % me["result"]["username"])
+        print(t("The bot does not answer: %s\nLet's try again, press Ctrl+C to stop.") % conf.explain(t, me))
+    print(t("Bot: @%s\n\nHow do you want to see the sessions?\n  1. Topics: every session has its own topic in the private chat with the bot\n"
+            "  2. One chat: you choose a session with the /chats command") % me["result"]["username"])
     was = "2" if old.get("HUB_LAYOUT") == "single" else "1"
-    single = (input("Выбор [%s]: " % was).strip() or was) == "2"
+    single = (input(t("Your choice [%s]: ") % was).strip() or was) == "2"
     while not single and not (me.get("result") or {}).get("has_topics_enabled"):
-        print("Без Threaded Mode темы не создаются. Включите его: @BotFather → Bot Settings → Threaded Mode, "
-              "и выключите «Disallow users to create new threads».")
-        single = input("Enter — проверить ещё раз, 2 — один чат: ").strip() == "2"
+        print(t("Topics need Threaded Mode. Turn it on: @BotFather → Bot Settings → Threaded Mode, and turn off \"Disallow users to create new "
+                "threads\"."))
+        single = input(t("Enter — check again, 2 — one chat: ")).strip() == "2"
         me = api(token, proxy, "getMe")
     cwd = ask_folder(old.get("HUB_CWD"))
     owner = find_owner(token, proxy)
     write_env(path, merged(lines, {
-        "TELEGRAM_BOT_TOKEN": token, "OWNER_ID": owner, "HUB_LAYOUT": "single" if single else "topics", "HUB_CWD": cwd,
+        "HUB_LANG": t.code, "TELEGRAM_BOT_TOKEN": token, "OWNER_ID": owner, "HUB_LAYOUT": "single" if single else "topics", "HUB_CWD": cwd,
         "HUB_PERMISSION_MODE": old.get("HUB_PERMISSION_MODE") or "auto", "TELEGRAM_PROXY": proxy or None}))
-    print('\nГотово: %s\nЗапуск в этом окне:       python "%s"\nЗапуск вместе с Windows:  python "%s" install\nЕсли хаб уже работает, перезапустите его.' % (
+    print(t("\nDone: %s\nStart in this window:     python \"%s\"\nStart with Windows:       python \"%s\" install\n"
+            "If the hub is already running, restart it.") % (
         path, os.path.join(conf.HERE, "hub.py"), os.path.join(conf.HERE, "autostart.py")))
     groups = os.path.join(BASE, "groups")
     if not trusts(groups):
         os.makedirs(groups, exist_ok=True)
-        print('\nЕсли добавите бота в группу, один раз подтвердите доверие и этой папке:\n  cd "%s"\n  claude' % groups)
+        print(t("\nIf you add the bot to a group, confirm once that you trust this folder too:\n  cd \"%s\"\n  claude") % groups)
 
 
 if __name__ == "__main__":
-    conf.utf8()
     try:
         main()
     except conf.ConfigError as e:
         sys.exit(str(e))
     except (EOFError, KeyboardInterrupt):
-        sys.exit("\nПрервано, настройки не изменены.")
+        sys.exit(t("\nStopped, the settings are not changed."))

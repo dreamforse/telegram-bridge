@@ -163,7 +163,7 @@ def net(edits, first_turn=0):
     return out
 
 
-def untracked(root, names):
+def untracked(t, root, names):
     """New files that git does not know yet -> the same list as net()."""
     out = []
     for name in names:
@@ -171,12 +171,12 @@ def untracked(root, names):
         try:
             kb, text = os.path.getsize(path) // 1024, None
             if os.path.islink(path) or not os.path.isfile(path):
-                lines = [" (ссылка или папка)"]
+                lines = [" (%s)" % t("link or folder")]
             else:
                 text = read(path) if kb < 200 else None
-                lines = [" (двоичный или большой файл, %d КБ)" % kb] if text is None or "\0" in text else compare([], split(text))
+                lines = [" (%s)" % (t("binary or large file, %d KB") % kb)] if text is None or "\0" in text else compare([], split(text))
         except OSError:
-            lines = [" (файл не читается)"]
+            lines = [" (%s)" % t("the file cannot be read")]
         out.append(entry(name, lines, True))
     return out
 
@@ -287,14 +287,14 @@ def rows(lines):
     return "".join(out)
 
 
-def page(title, subtitle, files, root):
+def page(t, title, subtitle, files, root):
     nav, body = [], []
     for i, f in enumerate(files):
         name = html.escape(short(f["file"], root))
         nums = '<span class="a">+%d</span> <span class="r">−%d</span>' % (f["add"], f["rem"])
         nav.append('<a href="#f%d"><span>%s</span><span>%s</span></a>' % (i, name, nums))
         body.append('<details open id="f%d"><summary>%s %s%s</summary><table>%s</table></details>' % (
-            i, name, nums, ' <span class="dim">новый</span>' if f["new"] else "", rows(f["lines"])))
-    return ('<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,'
+            i, name, nums, ' <span class="dim">%s</span>' % t("new") if f["new"] else "", rows(f["lines"])))
+    return ('<!doctype html><html lang="%s"><meta charset="utf-8"><meta name="viewport" content="width=device-width,'
             'initial-scale=1"><title>%s</title><style>%s</style><main><h1>%s</h1><div class="dim">%s</div><nav>%s</nav>%s</main></html>'
-            % (html.escape(title), CSS, html.escape(title), html.escape(subtitle), "".join(nav), "".join(body)))
+            % (t.code, html.escape(title), CSS, html.escape(title), html.escape(subtitle), "".join(nav), "".join(body)))
