@@ -11,7 +11,9 @@ import re
 import time
 from collections import deque
 
-HOME = os.path.expanduser("~")
+import conf
+
+HOME = conf.HOME
 TOOLS = {"chat": "WebSearch", "read": "Read,Grep,Glob,WebSearch"}
 ACCESS = {"chat": "только разговор и веб-поиск", "read": "чтение файлов проекта"}
 WHEN = {"mention": "по упоминанию или ответу", "all": "на каждое сообщение"}
@@ -84,6 +86,13 @@ def inside(path, folder):
     return path == folder or path.startswith(folder.rstrip("\\/") + os.sep)
 
 
+def trusted(path, claude_json):
+    """Claude Code starts background sessions only in folders that the owner has trusted, or inside them. Trust of the
+    home folder is never saved."""
+    return any(isinstance(v, dict) and v.get("hasTrustDialogAccepted") and same(p) != same(HOME) and inside(path, p)
+               for p, v in (claude_json.get("projects") or {}).items())
+
+
 def project_id(path):
     return hashlib.sha256(os.path.normcase(path).encode("utf-8", "replace")).hexdigest()[:12]
 
@@ -147,7 +156,7 @@ class Groups:
         self.heard, self.hits, self.told = {}, {}, {}
         self.private = [HOME, HOME.replace("\\", "/"), os.path.basename(HOME)]
         try:
-            with open(os.path.join(HOME, ".claude.json"), encoding="utf-8") as f:
+            with open(conf.claude_json(), encoding="utf-8") as f:
                 self.claude_json = json.load(f)
         except (OSError, ValueError):
             self.claude_json = {}
@@ -191,7 +200,7 @@ class Groups:
 
     def closed(self, path):
         """The folder holds the settings and tokens of Claude or of the hub, or is a part of them."""
-        own = (os.path.join(HOME, ".claude"), self.base)
+        own = (os.path.join(HOME, ".claude"), conf.dot(), self.base)
         return any(inside(x, path) for x in (HOME,) + own) or any(inside(path, x) for x in own)
 
     def projects(self):

@@ -69,7 +69,7 @@ logger = logging.getLogger("ozon-bridge")
 ENV_FILE = mcp_access.STATE_DIR / ".env"
 try:
     for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^(\w+)=(.*)$", line)
+        m = re.match(r"^(\w+)=(.*?)(?:\s+#\s.*)?\s*$", line)
         if m and os.environ.get(m.group(1)) is None:
             os.environ[m.group(1)] = m.group(2)
 except FileNotFoundError:
@@ -685,7 +685,7 @@ async def cmd_reload(message: types.Message) -> None:
     changed = []
     try:
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^(\w+)=(.*)$", line)
+            m = re.match(r"^(\w+)=(.*?)(?:\s+#\s.*)?\s*$", line)
             if m and os.environ.get(m.group(1)) != m.group(2):
                 os.environ[m.group(1)] = m.group(2)
                 changed.append(m.group(1))

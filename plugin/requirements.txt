@@ -1,0 +1,6 @@
+aiogram>=3.27,<4
+mcp>=1.27,<2
+anyio>=4.15,<5
+aiohttp-socks>=0.11,<1
+google-auth>=2.49,<3
+requests>=2.33,<3

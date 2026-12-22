@@ -1,5 +1,6 @@
 import unittest
 import os
+import groups
 import hub
 
 
@@ -289,7 +290,7 @@ class T(unittest.TestCase):
 
     def test_admin_ids(self):
         h = self.real_hub("ADMIN_IDS=5, 6   # Bob, since 2026\nHUB_CWD=C:/My #1 folder\n")
-        self.assertEqual((h.admins, h.cwd), ({1, 5, 6}, "C:/My #1 folder"))
+        self.assertEqual((h.admins, h.cwd), ({1, 5, 6}, os.path.abspath("C:/My #1 folder")))
         h = self.real_hub("ADMIN_IDS=5 #Bob 2026\n")
         self.assertEqual(h.admins, {1})
         self.assertIn("ADMIN_IDS", h.st["outbox"][0]["md"])
@@ -920,8 +921,8 @@ class T(unittest.TestCase):
         import json
         import pathlib
         h = self.owner_hub()
-        home, hub.HOME = hub.HOME, h.base
-        self.addCleanup(setattr, hub, "HOME", home)
+        dot, hub.conf.dot = hub.conf.dot, lambda *p: os.path.join(h.base, ".claude", *p)
+        self.addCleanup(setattr, hub.conf, "dot", dot)
         d = h.rows["s"]["cwd"] = os.path.join(h.base, "w")
         copies = os.path.join(h.base, ".claude", "file-history", "s")
         os.makedirs(d), os.makedirs(copies)
@@ -1364,6 +1365,176 @@ class T(unittest.TestCase):
         self.assertEqual(len(lv["steps"]), 1)
         hub.track(lv, entry([{"type": "image"}, {"type": "text", "text": "look"}]))
         self.assertEqual((lv["steps"], lv["start"]), ([], hub.when(entry(""))))
+
+    def test_env_file(self):
+        import tempfile
+        conf = hub.conf
+        for raw, want in ((" http://h:1   # note", "http://h:1"), ("   # note", ""), ('"C:/a # b"  # x', "C:/a # b"), ("'x'", "x"), ("C:/My #1", "C:/My #1")):
+            self.assertEqual(conf.value(raw), want)
+        with tempfile.TemporaryDirectory() as d:
+            def why(data, name=".env"):
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(data)
+                with self.assertRaises(conf.ConfigError) as e:
+                    conf.load(d)
+                return str(e.exception)
+            self.assertIn(".env.txt", why(b"", ".env.txt"))
+            self.assertIn("TELEGRAM_BOT_TOKEN", why(b"OWNER_ID=1"))
+            self.assertIn("OWNER_ID", why(b"TELEGRAM_BOT_TOKEN=x"))
+            self.assertIn("OWNER_ID", why(b"TELEGRAM_BOT_TOKEN=x\nOWNER_ID=@me"))
+            self.assertIn("UTF-8", why("HUB_CWD=папка".encode("cp1251")))
+            text = "# c=1\n TELEGRAM_BOT_TOKEN = x\nOWNER_ID=7  # me\n"
+            for enc in ("utf-8-sig", "utf-16"):
+                with open(os.path.join(d, ".env"), "w", encoding=enc) as f:
+                    f.write(text)
+                self.assertEqual(conf.load(d), {"TELEGRAM_BOT_TOKEN": "x", "OWNER_ID": "7"})
+
+    def test_claude_environment(self):
+        from unittest import mock
+        keep = {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_GIT_BASH_PATH", "X"}
+        drop = {"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_EFFORT", "CLAUDE_JOB_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"}
+        with mock.patch.dict(os.environ, dict.fromkeys(keep | drop, "v"), clear=True):
+            self.assertEqual(set(hub.conf.cli_env()), keep)
+            self.assertEqual(hub.conf.dot("jobs"), os.path.join("v", "jobs"))
+
+    def test_npm_claude(self):
+        """claude.cmd is never run itself: cmd.exe would execute parts of a message."""
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            shim, exe = os.path.join(d, "claude.cmd"), os.path.join(d, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+            with open(shim, "w") as f:
+                f.write('@ECHO off\nIF EXIST "%dp0%\\node.exe" (\n)\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\n')
+            with mock.patch.object(hub.conf.shutil, "which", lambda name: shim):
+                self.assertIsNone(hub.conf.program())
+                h = self.real_hub()
+                self.assertEqual(h.launch("--version"), hub.conf.NO_CLAUDE)
+                os.makedirs(os.path.dirname(exe))
+                open(exe, "w").close()
+                self.assertEqual(os.path.normcase(hub.conf.program()), os.path.normcase(exe))
+
+    def test_wrong_extra_bot(self):
+        from unittest import mock
+        h = self.real_hub()
+        for name, text in (("a", "TELEGRAM_BOT_TOKEN=y"), ("b", "OWNER_ID=1\nTELEGRAM_BOT_TOKEN=x"), ("c", "OWNER_ID=1\nTELEGRAM_BOT_TOKEN=z")):
+            os.makedirs(os.path.join(h.base, "bots", name))
+            with open(os.path.join(h.base, "bots", name, ".env"), "w") as f:
+                f.write(text)
+        n = len(hub.HUBS)
+        self.addCleanup(lambda: hub.HUBS.__delitem__(slice(n, None)))
+        with mock.patch.multiple(hub, BASE=h.base, STATE=h.state, print=lambda *a, **k: None, create=True):
+            bots = hub.make_bots()
+        self.assertEqual([b.env["TELEGRAM_BOT_TOKEN"] for b in bots], ["x", "z"])
+        told = "\n".join(x["md"] for x in bots[0].st["outbox"])
+        self.assertIn("OWNER", told)
+        self.assertIn("уже занят", told)
+
+    def test_changed_layout(self):
+        import json
+        h = self.real_hub()
+        _, g = h.group_add({"id": -5, "title": "t"})
+        h.link("g", "group", topic=g["place"])
+        ln = h.st["links"]["s"]
+        ln.update(queue=["wait"], card=3, asked="k", perm={"n": 1, "key": "k", "msg": 9, "text": "x"},
+                  ask={"id": "t", "n": 1, "i": 0, "qs": [{"question": "q"}], "answers": [], "picked": [], "msg": 8})
+        h.say(7, "late answer")
+        h.save()
+
+        def again(layout):
+            with open(os.path.join(h.base, ".env"), "w") as f:
+                f.write("OWNER_ID=1\nTELEGRAM_BOT_TOKEN=x\nHUB_LAYOUT=%s\n" % layout)
+            new = hub.Hub(h.base)
+            self.addCleanup(hub.HUBS.remove, new)
+            new.save()
+            return new
+        one = again("single")
+        ln = one.st["links"]["s"]
+        self.assertTrue(ln["topic"] < 0 and ln["topic"] != g["place"])
+        self.assertEqual((ln["queue"], ln["perm"], ln["ask"], ln["asked"], one.st["cur"]), (["wait"], None, None, None, ln["topic"]))
+        self.assertEqual((one.st["groups"], one.st["links"]["g"]["topic"]), (h.st["groups"], g["place"]))
+        self.assertEqual([x["to"] for x in one.st["outbox"] if x["md"].startswith("late")], [{"chat_id": 1}])
+        self.assertEqual({k[2] for k in one.calls}, {8, 9})                  # the old buttons are taken away
+        self.assertNotIn("🔀", json.dumps(again("single").st["outbox"][2:], ensure_ascii=False))        # only once
+        two = again("topics")
+        two.refresh, two.pump = lambda: two.__dict__.update(sessions={}) or {}, lambda *a: None
+        two.push = lambda *a: False                           # nothing here may start the real program
+        self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "not a forum"} if m == "createForumTopic" else {}
+        two.sync()
+        self.assertLess(two.st["links"]["s"]["topic"], 0)                    # still connected, tried again later
+        two.topics_at = 0
+        self.net = lambda m, p: {"message_thread_id": 77} if m == "createForumTopic" else {}
+        two.sync(), two.sync()
+        self.assertEqual((two.st["links"]["s"]["topic"], two.st["links"]["g"]["topic"], two.st["links"]["s"]["queue"]), (77, g["place"], ["wait"]))
+        self.assertEqual([m for m, _ in self.calls].count("createForumTopic"), 2)
+
+    def test_start_report(self):
+        from unittest import mock
+        h = self.real_hub("HUB_CWD=no-such-folder\n")
+        lines = []
+        with mock.patch.multiple(hub, HUBS=[h], print=lambda text, **k: lines.append(text), create=True):
+            self.net = lambda m, p: {"ok": False, "error_code": 401, "description": "Unauthorized"}
+            self.assertFalse(h.hello() or h.hello())
+            self.assertEqual(len(lines), 1)                  # a repeated trouble is shown once
+            self.net = lambda m, p: {"username": "test_bot"}
+            self.assertTrue(h.hello())
+            self.assertTrue("@test_bot" in lines[-1] and "hub.log" in lines[-1])
+            h.launch = lambda *a, **k: hub.conf.NO_CLAUDE
+            h.check()
+        told = "\n".join(x["md"] for x in h.st["outbox"])
+        self.assertTrue("claude" in told and "such" in told, told)
+
+    def test_untrusted_folder(self):
+        h = self.real_hub()
+        h.link, h.refresh = None, lambda: {}
+        h.launch = lambda *a, **k: "Error: Workspace not trusted. Run claude there"
+        h.new_session("text", "n", 9, cwd=h.base)
+        self.assertIn('cd "%s"' % h.base, h.st["outbox"][-1]["md"])
+        self.assertIn('cd "%s"' % os.path.join(h.base, "groups"), h.trust_note("not trusted", os.path.join(h.base, "groups", "-5")))
+        trust = lambda p: {"projects": {p: {"hasTrustDialogAccepted": True}}}
+        self.assertTrue(groups.trusted(os.path.join(h.base, "x"), trust(h.base)))
+        self.assertFalse(groups.trusted(h.base, trust(os.path.join(h.base, "x"))) or groups.trusted(groups.HOME, trust(groups.HOME)))
+
+    def test_setup(self):
+        import setup
+        from unittest import mock
+        sent = lambda text, uid: {"update_id": uid, "message": {"chat": {"type": "private"}, "from": {"id": uid}, "text": text}}
+        answers = [{"ok": False, "description": "ReadTimeout"}, {"ok": True, "result": [sent("/start", 5), sent("11111111", 5)]},
+                   {"ok": True, "result": [sent("/start 00000042", 6)]}, {"ok": True, "result": []}]
+        with mock.patch.multiple(setup, api=lambda *a, **k: answers.pop(0), print=lambda *a: None, create=True), \
+                mock.patch.object(setup.time, "sleep"), mock.patch.object(setup.secrets, "randbelow", lambda n: 42):
+            self.assertEqual(setup.find_owner("t", ""), 6)               # not the first who writes
+            answers[:] = [{"ok": False, "error_code": 409, "description": "Conflict"}]
+            self.assertRaises(SystemExit, setup.find_owner, "t", "")
+        old = ["# mine", "ADMIN_IDS=5  # x", "OWNER_ID=1", "TELEGRAM_PROXY=p", "OWNER_ID=2"]
+        self.assertEqual(setup.merged(old, {"OWNER_ID": 3, "TELEGRAM_PROXY": None, "HUB_CWD": "C:/a # b"}),
+                         ["# mine", "ADMIN_IDS=5  # x", "OWNER_ID=3", 'HUB_CWD="C:/a # b"'])
+        h = self.real_hub()
+        path = os.path.join(h.base, "new", ".env")
+        for text in ("A=1", "A=2"):
+            setup.write_env(path, [text])
+            with open(path) as f:
+                self.assertEqual(f.read(), text + "\n")
+        self.assertEqual(os.listdir(os.path.dirname(path)), [".env"])
+        typed = [groups.HOME, "no-such-folder", "."]
+        with mock.patch.multiple(setup, input=lambda q: typed.pop(0), print=lambda *a: None, trusts=lambda p: True, create=True):
+            self.assertEqual(setup.ask_folder(None), os.getcwd())
+
+    def test_autostart_task(self):
+        import autostart
+        import xml.etree.ElementTree as ET
+        text = autostart.task_xml("S-1-5-21-1", r"C:\A & B\pythonw.exe")
+        root = ET.fromstring(text.split("\n", 1)[1])
+        get = lambda name: [x.text for x in root.iter("{http://schemas.microsoft.com/windows/2004/02/mit/task}" + name)]
+        self.assertEqual((get("Command"), get("UserId"), get("ExecutionTimeLimit"), get("RunLevel")),
+                         ([r"C:\A & B\pythonw.exe"], ["S-1-5-21-1"] * 2, ["PT0S"], ["LeastPrivilege"]))
+
+    def test_help_fits_the_layout(self):
+        for env, has, no in (("HUB_LAYOUT=single\n", "/new", "тем"), ("", "Новая тема", "/chats")):
+            h = self.owner_hub(env)
+            h.send(text="/help", thread=None)
+            self.assertIn(has, h.told())
+            self.assertNotIn(no, h.told())
 
     def test_copy_detection(self):
         self.assertEqual(hub.spawned_id("note: started a copy as 355449e7\nbackgrounded · 355449e7\n"), "355449e7")

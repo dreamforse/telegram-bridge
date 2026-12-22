@@ -192,7 +192,7 @@ def load_env(path: str | None = None) -> dict:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                k, v = k.strip(), v.strip()
+                k, v = k.strip(), re.sub(r"\s+#\s.*", "", v).strip()     # a comment after the value
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                     v = v[1:-1]
                 cfg[k] = v

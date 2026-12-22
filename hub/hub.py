@@ -9,8 +9,17 @@ Writes  to a live session: types into `claude attach <id>` through a pseudo
         is discarded.
         Model, effort and permission mode are fixed when a session is created, so
         changing them continues the talk in a copy and moves the topic to that copy.
-Config  ~/.claude/channels/session-hub/.env: TELEGRAM_BOT_TOKEN, OWNER_ID,
-        TELEGRAM_PROXY, HUB_CWD, HUB_PERMISSION_MODE, HUB_STT.
+Config  ~/.claude/channels/session-hub/.env, written by setup.py, read at start:
+        TELEGRAM_BOT_TOKEN, OWNER_ID   required
+        HUB_CWD                        folder for new sessions, not the home folder
+        HUB_LAYOUT=topics              or single: all sessions in one chat
+        HUB_PERMISSION_MODE=auto       for new sessions and /bypass off
+        TELEGRAM_PROXY                 http:// or socks5h://
+        ADMIN_IDS                      more administrators of groups
+        HUB_HIDE_PREFIX                sessions with such names get no topics
+        HUB_STT=<file.py>:<function>   voice recognition
+        More bots: bots/<name>/.env next to it, with all settings of their own.
+        SESSION_HUB_DIR (an environment variable) is another place for this folder.
 """
 import glob
 import hashlib
@@ -30,10 +39,11 @@ from datetime import datetime
 import requests
 
 import changes
-from groups import Groups, author, clean, guest_safe, plain, rich_plain
+import conf
+from groups import Groups, author, clean, guest_safe, inside, plain, rich_plain, trusted
 
 HOME = os.path.expanduser("~")
-BASE = os.environ.get("SESSION_HUB_DIR") or os.path.join(HOME, ".claude", "channels", "session-hub")
+BASE = conf.BASE
 STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
@@ -67,6 +77,21 @@ ASSIGN_RE = re.compile(
 def redact(s):
     s = URL_RE.sub(r"\1:***", SECRET_RE.sub("***", s or ""))
     return ASSIGN_RE.sub(lambda m: m[1] + (m[2] or "") + "***" + (m[2] or ""), AUTH_RE.sub(r"\1***", s))
+
+
+def write_log(base, *a):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + redact(" ".join(str(x) for x in a))
+    path = os.path.join(base, "hub.log")
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > LOG_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    try:
+        with open(path, "a", encoding="utf-8", errors="replace") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass                             # the log must not stop the service
 
 
 def redact_diff(lines):
@@ -311,7 +336,7 @@ def running_agents(sid, now=None, root=None):
     """Unfinished workflows and subagents of a session, from the files Claude Code keeps:
     ([{id, name, phases, at, agents: [{label, phase, at, done, path}]}], [{label, at, path}])."""
     now, flows, solo = now or time.time(), [], []
-    for base in glob.glob(os.path.join(root or os.path.join(HOME, ".claude", "projects"), "*", sid)):
+    for base in glob.glob(os.path.join(root or conf.dot("projects"), "*", sid)):
         for d in glob.glob(os.path.join(base, "subagents", "workflows", "wf_*")):
             run, journal = os.path.basename(d), os.path.join(d, "journal.jsonl")
             files = glob.glob(os.path.join(d, "*"))
@@ -533,10 +558,9 @@ class Console:
     def __init__(self, sid, rows=60):
         import pyte
         from winpty import PtyProcess
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
         self.screen, self.guard = pyte.Screen(120, rows), threading.Lock()
         self.stream = pyte.Stream(self.screen)
-        self.p = PtyProcess.spawn(["claude", "attach", sid[:8]], cwd=HOME, env=env, dimensions=(rows, 120))
+        self.p = PtyProcess.spawn([conf.program() or "claude", "attach", sid[:8]], cwd=HOME, env=conf.cli_env(), dimensions=(rows, 120))
         threading.Thread(target=self.reader, daemon=True).start()
 
     def reader(self):
@@ -632,18 +656,12 @@ class Hub(Groups):
     def __init__(self, base=None):
         self.base = base or BASE
         self.state = os.path.join(base, "state.json") if base else STATE
-        self.env = {}
-        with open(os.path.join(self.base, ".env"), encoding="utf-8") as f:
-            lines = f.read().splitlines()
-        for line in lines:
-            if "=" in line and not line.startswith("#"):
-                k, v = line.strip().split("=", 1)
-                self.env[k] = re.sub(r"\s+#\s.*", "", v)         # a comment after the value
+        self.env = conf.load(self.base)
         self.owner = int(self.env["OWNER_ID"])
-        self.cwd = self.env.get("HUB_CWD") or HOME
+        self.cwd = os.path.abspath(os.path.expanduser(self.env.get("HUB_CWD") or HOME))
         self.mode = self.env.get("HUB_PERMISSION_MODE") or "auto"
         self.lock = LOCK
-        self.single = self.env.get("HUB_LAYOUT") == "single"     # one chat instead of topics
+        self.single = self.env.get("HUB_LAYOUT", "").lower() == "single"     # one chat instead of topics
         self.sessions = {}      # sessionId -> last `claude agents` row
         self.hide = self.env.get("HUB_HIDE_PREFIX")      # sessions with such names get no topics
         self.tidy = False
@@ -652,6 +670,7 @@ class Hub(Groups):
         self.asides = set()                  # sessions with an open /btw window
         self.usage_at = 0
         self.username = None
+        self.said = None                     # the last line in the console
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
         self.calls = {}         # key -> (method, params, done): the latest call wins
@@ -671,6 +690,7 @@ class Hub(Groups):
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
                 ln.setdefault(key, val)
         self.groups_init()
+        self.relayout()
         HUBS.append(self)
         cut = (self.st.pop("doing", None) or {}).get("message") or {}
         if (cut.get("from") or {}).get("id") == self.owner:
@@ -680,7 +700,7 @@ class Hub(Groups):
             self.log("damaged state", damaged)
             self.say(None, "⚠️ Файл состояния был повреждён, я отложил его: `%s`. %s" % (
                 os.path.basename(damaged), "Работаю с прошлой копией." if self.st["links"] else
-                "Копии нет, начинаю с чистого: подключи сессии через /sessions."))
+                "Копии нет, начинаю с чистого: подключи сессии через %s." % ("/chats" if self.single else "/sessions")))
             self.save()
 
     def load(self):
@@ -709,6 +729,32 @@ class Hub(Groups):
         self.st["places"][str(n)] = {"chat": chat}
         return n
 
+    def strayed(self):
+        """Private links made in the other layout: [(session, link)]."""
+        return [(s, ln) for s, ln in list(self.st["links"].items()) if (ln["topic"] > 0 if self.single else (
+            self.st["places"].get(str(ln["topic"])) or {}).get("chat") == self.owner)]
+
+    def relayout(self):
+        """HUB_LAYOUT was changed: the sessions stay connected. New topics need the network, sync() makes them."""
+        strayed = self.strayed()
+        if not strayed:
+            return
+        for _, ln in strayed if self.single else ():
+            self.rehome(ln, self.new_place(self.owner))
+        self.st["cur"], self.st["msgs"] = strayed[0][1]["topic"] if self.single and len(strayed) == 1 else None, {}
+        self.say(None, "🔀 Теперь все сессии в одном чате. Подключённые сохранились (%d), выбрать — /chats." % len(strayed) if self.single
+                 else "🔀 Теперь у каждой сессии своя тема. Создаю темы для подключённых (%d)." % len(strayed))
+
+    def rehome(self, ln, topic):
+        """The link gets another place. Open requests are shown again there: their buttons belong to the old one."""
+        old = ln["topic"]
+        self.close_question(ln, "Перенесён в другое место.")
+        self.close_permission(ln)
+        ln.update(topic=topic, ask=None, asked=None, card=None, retry=None)
+        for x in list(self.st["outbox"]):
+            if x["topic"] == old:
+                x.update(topic=topic, to=self.where(topic))
+
     def where(self, topic):
         p = self.st["places"].get(str(topic)) if topic else None
         thread = p.get("thread") if p else topic
@@ -725,18 +771,14 @@ class Hub(Groups):
 
     # ---- plumbing -------------------------------------------------------------
     def log(self, *a):
-        line = time.strftime("%Y-%m-%d %H:%M:%S ") + redact(" ".join(str(x) for x in a))
-        path = os.path.join(self.base, "hub.log")
-        try:
-            if os.path.isfile(path) and os.path.getsize(path) > LOG_BYTES:
-                os.replace(path, path + ".1")
-        except OSError:
-            pass
-        try:
-            with open(path, "a", encoding="utf-8", errors="replace") as f:
-                f.write(line + "\n")
-        except OSError:
-            pass                             # the log must not stop the service
+        write_log(self.base, *a)
+
+    def tell(self, text):
+        """For the console and the log. The console shows a repeated trouble once."""
+        if text != self.said:
+            self.said = text
+            print(redact(text), flush=True)      # nothing under pythonw
+        self.log(text)
 
     def save(self, wait=True):
         """Never raises. wait=False: if the lock is taken, sync() saves within seconds."""
@@ -794,9 +836,10 @@ class Hub(Groups):
         threading.Thread(target=work, daemon=True).start()
 
     def claude(self, *args, cwd=None, timeout=60, extra=None):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
-        env.update(extra or {})
-        p = subprocess.run(["claude", *args], cwd=cwd or HOME, env=env, stdin=subprocess.DEVNULL,
+        exe = conf.program()
+        if not exe:
+            raise FileNotFoundError(conf.NO_CLAUDE)
+        p = subprocess.run([exe, *args], cwd=cwd or HOME, env=dict(conf.cli_env(), **(extra or {})), stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
         return p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")
 
@@ -806,6 +849,10 @@ class Hub(Groups):
             return self.claude(*args, **kw)
         except (OSError, subprocess.SubprocessError) as e:
             self.log("claude", type(e).__name__)
+            if isinstance(e, OSError) and not conf.program():
+                return conf.NO_CLAUDE
+            if isinstance(e, OSError) and kw.get("cwd") and not os.path.isdir(kw["cwd"]):
+                return "Нет папки: " + kw["cwd"]
             return type(e).__name__
 
     def started(self, out, name, before):
@@ -995,7 +1042,7 @@ class Hub(Groups):
         for f in before[0]:
             if f["id"] in live:
                 continue
-            end = glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid, "workflows", f["id"] + ".json"))
+            end = glob.glob(conf.dot("projects", "*", sid, "workflows", f["id"] + ".json"))
             try:
                 with open(end[0], encoding="utf-8") as h:
                     d = json.load(h)
@@ -1076,7 +1123,7 @@ class Hub(Groups):
 
     @staticmethod
     def transcript(sid):
-        f = glob.glob(os.path.join(HOME, ".claude", "projects", "*", sid + ".jsonl"))
+        f = glob.glob(conf.dot("projects", "*", sid + ".jsonl"))
         return max(f, key=os.path.getmtime) if f else None
 
     def tail(self, sid, size=2_000_000):
@@ -1101,7 +1148,7 @@ class Hub(Groups):
     def job(sid):
         """Extra details; not a stable interface, so everything read here is optional."""
         try:
-            return json.load(open(os.path.join(HOME, ".claude", "jobs", sid[:8], "state.json"), encoding="utf-8"))
+            return json.load(open(conf.dot("jobs", sid[:8], "state.json"), encoding="utf-8"))
         except (OSError, ValueError):
             return {}
 
@@ -1500,7 +1547,7 @@ class Hub(Groups):
         for path, name in point.items():     # Claude Code sets back every file it follows, whoever changed it
             path, f = os.path.normpath(os.path.join(cwd, path)), wrote.pop(norm(path), None)
             paths[norm(path)] = path
-            copy = os.path.join(HOME, ".claude", "file-history", sid, name) if name else None
+            copy = conf.dot("file-history", sid, name) if name else None
             if name is False or copy and not os.path.isfile(copy):
                 out += [f] if f else []
             elif digest(path) != digest(copy or ""):
@@ -1619,7 +1666,7 @@ class Hub(Groups):
             return None
         self.drain(sid)
         path = os.path.join(os.path.dirname(old), new + ".jsonl")
-        history = os.path.join(HOME, ".claude", "file-history")
+        history = conf.dot("file-history")
         name, before, got = row.get("name") or ln["name"], set(self.sessions), None
         try:
             with open(path, "wb") as f:
@@ -2201,7 +2248,7 @@ class Hub(Groups):
                 self.log("spawn failed", out[:300])
                 self.say(None if made or self.group_of(topic) else topic,
                          "⚠️ Сессия запущена, но в списке её нет. Когда появится, подключи её через /sessions." if spawned_id(out) else
-                         "⚠️ Не удалось создать сессию, сообщение не передано:\n```\n%s\n```" % out[:500])
+                         "⚠️ Не удалось создать сессию, сообщение не передано:\n```\n%s\n```%s" % (out[:500], self.trust_note(out, cwd or self.cwd)))
                 if made:
                     self.later(("gone", made), "deleteForumTopic", chat_id=self.owner, message_thread_id=made)
                 return None
@@ -2214,6 +2261,16 @@ class Hub(Groups):
                 self.draft(sid, ln, force=True)
                 self.save()
             return sid
+
+    def trust_note(self, out, cwd):
+        """What to do when Claude Code refuses a folder that it does not trust."""
+        if "not trusted" not in out.lower():
+            return ""
+        if os.path.normcase(cwd) == os.path.normcase(HOME):
+            return "\n\nВ домашней папке фоновые сессии не запускаются. Укажи папку проекта в `HUB_CWD` (`.env`) и перезапусти хаб."
+        root = os.path.join(self.base, "groups")
+        return "\n\nОдин раз открой в этой папке Claude Code на компьютере и подтверди доверие, потом повтори сообщение:\n```\ncd \"%s\"\nclaude\n```" % (
+            root if inside(cwd, root) else cwd)
 
     # ---- incoming -------------------------------------------------------------
     def fetch(self, file_id, name):
@@ -2326,16 +2383,22 @@ class Hub(Groups):
         cmd = [] if m.get("forward_origin") else (m.get("text") or "").split("@")[0].split()      # never a command of a stranger
         cmd = cmd[0].lower() if cmd else ""
         if cmd in ("/start", "/help"):
-            return self.say(topic, "**Хаб сессий Claude**\n\n- Тема = сессия: пиши в тему, ответ придёт сюда же.\n"
-                            "- Новая тема = новая сессия.\n- /sessions — подключить уже идущие сессии.\n"
-                            "- /info — карточка сессии; вне темы — сводка по всем.\n"
-                            "- /model, /effort, /mode — настройки этой сессии; вне темы — для новых.\n"
-                            "- /bypass и /bypass off — дать полный доступ и вернуть обычный.\n"
-                            "- /rename имя — переименовать (или просто переименуй тему).\n"
-                            "- /fork [текст] — новая тема с той же памятью.\n- /diff — что изменено в файлах, /rewind — откат, его можно отменить.\n- /btw вопрос — спросить, не отвлекая сессию.\n- /usage — лимиты.\n- /icon — смайлик темы; ⚡ и ❓ ставятся сами.\n- /stop — прервать текущий ход (как Esc).\n- /unlink — отвязать тему, сессию не трогать.\n\n"
-                            "- /groups — группы, где бот отвечает.\n"
-                            + ("- /chats — выбрать сессию, /new — начать новую. Ответ на сообщение уходит в его сессию.\n" if self.single else "")
-                            + "\nДругие команды с косой чертой, например /compact, уходят в саму сессию.")
+            return self.say(topic, "**Хаб сессий Claude**\n\n" + (
+                "- /new текст — начать новую сессию.\n- /chats — выбрать сессию. Обычные сообщения идут в выбранную.\n"
+                "- Ответ на сообщение бота уходит в ту сессию, от которой оно пришло.\n"
+                "- /info — карточка сессии; если она не выбрана — сводка по всем.\n"
+                "- /model, /effort, /mode — настройки этой сессии; сразу после /new — для новых.\n" if self.single else
+                "- Тема = сессия: пиши в тему, ответ придёт сюда же.\n- Новая тема = новая сессия.\n"
+                "- /sessions — подключить уже идущие сессии.\n- /info — карточка сессии; вне темы — сводка по всем.\n"
+                "- /model, /effort, /mode — настройки этой сессии; вне темы — для новых.\n")
+                + "- /bypass и /bypass off — дать полный доступ и вернуть обычный.\n"
+                + ("- /rename имя — переименовать.\n- /fork [текст] — новая сессия с той же памятью.\n" if self.single else
+                   "- /rename имя — переименовать (или просто переименуй тему).\n- /fork [текст] — новая тема с той же памятью.\n")
+                + "- /diff — что изменено в файлах, /rewind — откат, его можно отменить.\n- /btw вопрос — спросить, не отвлекая сессию.\n"
+                "- /usage — лимиты.\n" + ("" if self.single else "- /icon — смайлик темы; ⚡ и ❓ ставятся сами.\n")
+                + "- /stop — прервать текущий ход (как Esc).\n- /unlink — отвязать %s, сессию не трогать.\n\n"
+                "- /groups — группы, где бот отвечает.\n\nДругие команды с косой чертой, например /compact, уходят в саму сессию." % (
+                    "сессию от чата" if self.single else "тему"))
         if cmd == "/groups":
             return self.groups_menu()
         if cmd == "/new" and self.single:
@@ -2744,6 +2807,20 @@ class Hub(Groups):
                 self.say(None, self.no_topic())
             if ln:
                 self.card(sid, ln)
+        for sid, ln in [] if self.single else self.strayed():
+            if self.down or time.time() < self.topics_at:
+                break
+            first, topic = not self.topics_at, self.make_topic(ln["name"] or sid[:8])
+            if first and self.topics_at:
+                self.say(None, self.no_topic())
+            if not topic:
+                break
+            with self.lock:
+                if self.st["links"].get(sid) is ln:
+                    self.rehome(ln, topic)
+                    self.save()
+                else:
+                    self.later(("gone", topic), "deleteForumTopic", chat_id=self.owner, message_thread_id=topic)
         with self.lock:
             rows = self.sessions
             for sid, ln in list(self.st["links"].items()):
@@ -2825,7 +2902,39 @@ class Hub(Groups):
                 self.log("sync", type(e).__name__, str(e)[:200])
             time.sleep(SYNC_S)
 
+    def check(self):
+        """Tell the owner what will not work, in words. The first bot checks Claude Code for all."""
+        bad = []
+        if self is HUBS[0]:
+            why = conf.missing()
+            out = self.launch("--version").strip()
+            if re.match(r"\d", out):
+                self.tell("Claude Code %s" % out)
+            else:
+                bad.append(out if out == conf.NO_CLAUDE else "Claude Code не запускается: %s" % out[:200])
+            bad += [why] if why else []
+        if not os.path.isdir(self.cwd):
+            bad.append("Нет папки для новых сессий (HUB_CWD): %s" % self.cwd)
+        elif not trusted(self.cwd, self.claude_json):
+            self.tell("Папка для новых сессий %s: %s" % (self.cwd, "домашняя, фоновые сессии в ней могут не запускаться. Укажите в HUB_CWD папку проекта."
+                      if os.path.normcase(self.cwd) == os.path.normcase(HOME) else "Claude Code ей ещё не доверяет. Откройте в ней claude и подтвердите доверие."))
+        for x in bad:
+            self.tell(x)
+            self.say(None, "⚠️ " + md(x))
+
+    def hello(self):
+        """The first success or failure of the connection, for the person who has just started the hub."""
+        r = self.api("getMe", _read=15)
+        if r.get("ok"):
+            self.username = r["result"].get("username")
+            self.tell("Работает: @%s, вид: %s. Журнал: %s" % (self.username, "один чат" if self.single else "темы", os.path.join(self.base, "hub.log")))
+        else:
+            self.tell("%s: %s" % (os.path.join(self.base, ".env"), conf.explain(r)))
+        return bool(r.get("ok"))
+
     def run(self):
+        ready = self.hello()
+        self.spawn(self.check)
         self.api("deleteMyCommands")             # the full list is for the owner's private chat only
         self.api("setMyCommands", scope={"type": "chat", "chat_id": self.owner}, commands=[
             {"command": "chats", "description": "Выбрать сессию"} if self.single else
@@ -2836,7 +2945,7 @@ class Hub(Groups):
             {"command": "effort", "description": "Усилие рассуждений"},
             {"command": "mode", "description": "Режим прав"},
             {"command": "rename", "description": "Переименовать сессию и тему"},
-            {"command": "fork", "description": "Продолжить с той же памятью в новой теме"},
+            {"command": "fork", "description": "Продолжить с той же памятью в новой %s" % ("сессии" if self.single else "теме")},
             {"command": "compact", "description": "Сжать контекст сессии"},
             {"command": "context", "description": "Чем занят контекст"},
             {"command": "diff", "description": "Что сессия изменила в файлах"},
@@ -2856,11 +2965,12 @@ class Hub(Groups):
             threading.Thread(target=loop, daemon=True).start()
         while True:
             try:
-                self.me(), self.icons()          # both are remembered after the first success
+                ready = ready or self.hello()
+                self.icons()                     # remembered after the first success
                 r = self.api("getUpdates", offset=self.st["offset"], timeout=25,
                              allowed_updates=["message", "edited_message", "callback_query", "stopped_message_generation", "my_chat_member"])
                 if not r.get("ok"):
-                    self.log("poll", r.get("description"))
+                    self.tell("Telegram: " + conf.explain(r))
                     time.sleep(5)
                     continue
                 for u in r["result"]:
@@ -2870,14 +2980,44 @@ class Hub(Groups):
                 time.sleep(5)
 
 
-if __name__ == "__main__":
+def make_bots():
+    """The main bot and those of bots/<name>/. Every bot has its own folder, token and state; a wrong one does not stop the others."""
+    bots = [Hub()]
+    tokens = {bots[0].env["TELEGRAM_BOT_TOKEN"]}
+    for path in sorted(glob.glob(os.path.join(glob.escape(BASE), "bots", "*", ".env"))):
+        folder = os.path.dirname(path)
+        try:
+            token = conf.load(folder)["TELEGRAM_BOT_TOKEN"]
+            if token in tokens:
+                raise conf.ConfigError("%s: этот токен уже занят другим ботом хаба." % path)
+            bots.append(Hub(folder))
+            tokens.add(token)
+        except Exception as e:
+            why = str(e) if isinstance(e, conf.ConfigError) else "%s: %s" % (path, type(e).__name__)
+            bots[0].tell("Бот не запущен. " + why)
+            bots[0].say(None, "⚠️ Бот %s не запущен. %s" % (md(os.path.basename(folder)), md(why)))
+    return bots
+
+
+def main():
+    conf.utf8()
     guard = socket.socket()
     try:
         guard.bind(("127.0.0.1", LOCK_PORT))     # one hub per machine
     except OSError:
-        sys.exit("session hub is already running")
-    extra = [os.path.dirname(p) for p in sorted(glob.glob(os.path.join(BASE, "bots", "*", ".env")))]
-    bots = [Hub()] + [Hub(d) for d in extra]     # every bot has its own folder, token and state
+        sys.exit("Хаб уже запущен (session hub is already running).")
+    try:
+        bots = make_bots()
+    except Exception as e:
+        if os.path.isdir(BASE):                  # under pythonw the log is the only trace
+            write_log(BASE, "start", e if isinstance(e, conf.ConfigError) else "%s %s" % (type(e).__name__, str(e)[:200]))
+        if isinstance(e, conf.ConfigError):
+            sys.exit(str(e))
+        raise
     for b in bots[1:]:
         threading.Thread(target=b.run, daemon=True).start()
     bots[0].run()
+
+
+if __name__ == "__main__":
+    main()
