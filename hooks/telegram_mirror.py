@@ -23,12 +23,12 @@ import urllib.request
 # Per-agent instances: the launching `claude` process exports OZON_BRIDGE_STATE_DIR
 # and every child (MCP server + these hooks) inherits it; default = the original channel.
 CHANNEL_DIR = (os.environ.get("OZON_BRIDGE_STATE_DIR", "").strip()
-               or r"C:\Users\user\.claude\channels\ozon-bridge")
+               or os.path.join(os.path.expanduser("~"), ".claude", "channels", "ozon-bridge"))
 ENV_PATH    = CHANNEL_DIR + r"\.env"
 ACCESS_PATH = CHANNEL_DIR + r"\access.json"
 KILL_SWITCH = CHANNEL_DIR + r"\mirror.off"
 
-HOOKS_DIR   = r"C:\Users\user\.claude\hooks"
+HOOKS_DIR   = os.path.join(os.path.expanduser("~"), ".claude", "hooks")
 LOG_PATH    = HOOKS_DIR + r"\telegram_mirror.log"
 STATE_PATH  = HOOKS_DIR + r"\telegram_mirror.state.json"
 LOCK_PATH   = HOOKS_DIR + r"\telegram_mirror.lock"

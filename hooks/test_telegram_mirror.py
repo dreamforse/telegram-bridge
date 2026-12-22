@@ -20,7 +20,7 @@ try:
 except Exception:
     pass
 
-HOOKS = r"C:\Users\user\.claude\hooks"
+HOOKS = os.path.dirname(os.path.abspath(__file__))
 REAL_TRANSCRIPT = (r"C:\Users\user\.claude\projects\C--Users-user"
                    r"\00000000-0000-0000-0000-000000000000.jsonl")
 # Frozen one-time copy of the live transcript (2026-07-07). NEVER regenerate:
