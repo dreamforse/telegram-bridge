@@ -134,8 +134,7 @@ class Groups:
 
     def show(self, msg, text, kb):
         if msg:
-            return self.api("editMessageText", chat_id=self.owner, message_id=msg, rich_message={"markdown": text},
-                            reply_markup={"inline_keyboard": kb})
+            return self.edit(self.owner, msg, text, kb)
         return self.say(None, text, buttons=kb)
 
     def group_button(self, cid, key, val, msg):

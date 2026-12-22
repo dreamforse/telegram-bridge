@@ -39,33 +39,81 @@ HUBS, LOCK = [], threading.RLock()       # several bots in one process share the
 LOCK_PORT = 47619
 SYNC_S = 3
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
-RICH_CHARS = 12000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
+RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
+KEEP_DAYS = 30            # downloaded files and copies made before a rewind
+LOG_BYTES = 2_000_000
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 SECRET_RE = re.compile(
-    r"\b\d{8,11}:[\w-]{34,}|\b(?:sk|xai|ghp|gho|glpat|github_pat)[-_][\w-]{16,}|\bAIza[\w-]{30,}"
+    r"(?<!\d)\d{8,11}:[\w-]{34,}|\b(?:sk|xai|gh[opsur]|glpat|github_pat)[-_][\w-]{16,}|\bAIza[\w-]{30,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
-ASSIGN_RE = re.compile(r"(?i)\b(\w*(?:password|passwd|secret|token|api_?key|пароль)\w*\s*[=:]\s*)(?!\*)[^\s`'\"|]{6,}")
+URL_RE = re.compile(r"(?<=://)([^\s/:@'\"]*):[^\s/@'\"]+(?=@)")
+AUTH_RE = re.compile(r"(?i)\b(bearer\s+|authorization\W{1,6}basic\s+)[\w.~+/-]{12,}=*")
+# key = value, "key": "value", key = 'value', \"key\": \"value\"
+ASSIGN_RE = re.compile(
+    r"(?i)\b(\w*(?:password|passwd|secret|token|api[_-]?key|пароль)\w*(?:\\*[\"'])?\s*[=:]\s*(?:(?:bearer|basic)\s+)?)"
+    r"(?:(\\*[\"'`])(?!\*)(?:(?!\2)(?:\\.|[^\\\n])){4,}(?:\2)?|(?!\*|bearer\s|basic\s)[^\s`'\"|]{6,})")
 
 
 def redact(s):
-    return ASSIGN_RE.sub(r"\1***", SECRET_RE.sub("***", s or ""))
+    s = URL_RE.sub(r"\1:***", SECRET_RE.sub("***", s or ""))
+    return ASSIGN_RE.sub(lambda m: m[1] + (m[2] or "") + "***" + (m[2] or ""), AUTH_RE.sub(r"\1***", s))
 
 
-def split_md(text, limit=RICH_CHARS):
-    """Split on paragraph/line borders; a code fence cut in half is closed and reopened."""
-    out, cur, fence = [], "", None
+def redact_diff(lines):
+    """Mask a diff line by line, before it is cut into pages. A hunk may show only a part of a key."""
+    out, key = [], False
+    for x in lines:
+        key = "PRIVATE KEY-----" in x and "-----BEGIN" in x or key and not x.startswith("@@") and bool(
+            re.fullmatch(r"[\w+/=:, -]*", x) or re.search(r"[\w+/]{40}", x))
+        if "PRIVATE KEY-----" in x and "-----END" in x:
+            i = len(out)
+            while i and re.fullmatch(r".?\s*[\w+/=]{16,}\s*", out[i - 1]):
+                i -= 1
+                out[i] = out[i][:1] + "***"
+            out.append(x[:1] + "***")
+            key = False
+        else:
+            out.append(x[:1] + "***" if key else redact(x))
+    return out
+
+
+def masked(files):
+    return [dict(f, lines=redact_diff(f["lines"])) for f in files]
+
+
+def size(s):
+    return len(s.encode("utf-8", "replace"))
+
+
+def split_md(text, limit=RICH_BYTES):
+    """Split on paragraph/line borders, the limit is in bytes. A code fence cut in half is closed and
+    reopened, a table cut in half gets its header again."""
+    out, cur, head, fence, table, prev = [], "", "", None, "", ""
+
+    def flush():
+        nonlocal cur
+        if cur.strip() and cur != head:
+            out.append(cur + (("" if cur.endswith("\n") else "\n") + "```" if fence else ""))
+        cur = head
     for line in text.splitlines(keepends=True):
-        while len(line) > limit:
-            line, rest = line[:limit], line[limit:]
-            out.append(cur + line) if cur else out.append(line)
-            cur, line = "", rest
-        if len(cur) + len(line) > limit:
-            out.append(cur + ("```" if fence else ""))
-            cur = (fence + "\n") if fence else ""
-        if line.lstrip().startswith("```"):
-            fence = None if fence else line.strip()
+        if not fence and not table and re.fullmatch(r"\s*\|[\s:|-]*-[\s:|-]*", line) and prev.lstrip().startswith("|"):
+            table = prev + line if size(prev + line) < limit // 4 else ""
+        elif not line.lstrip().startswith("|"):
+            table = ""
+        prev = line
+        head = fence + "\n" if fence else table if not line == table[-len(line):] else ""
+        room = limit - size(head) - 4                 # 4: the closing fence
+        if size(cur) + size(line) > limit - 4:
+            flush()
+        while size(line) > room:                      # one very long line
+            piece = line.encode("utf-8", "replace")[:room].decode("utf-8", "ignore")
+            cur, line = head + piece, line[len(piece):]
+            flush()
         cur += line
+        if line.lstrip().startswith("```"):
+            fence = None if fence else line.strip() if size(line) < limit // 4 else "```"
+    head = ""
     if cur.strip():
         out.append(cur)
     return out
@@ -75,10 +123,10 @@ def tool_line(name, inp):
     inp = inp or {}
     what = (inp.get("description") or inp.get("file_path") or inp.get("pattern")
             or inp.get("query") or inp.get("skill") or inp.get("command") or "")
-    what = " ".join(str(what).split())
+    what = redact(" ".join(str(what).split()))       # before the cut: half a token is not recognised
     if inp.get("file_path"):
         what = os.path.basename(what.replace("\\", "/"))
-    return redact("⚙️ %s%s" % (name.split("__")[-1], (": " + what[:110]) if what else ""))
+    return "⚙️ %s%s" % (name.split("__")[-1], (": " + what[:110]) if what else "")
 
 
 def parse_peer(origin):
@@ -96,6 +144,7 @@ def parse_output(c):
 
 
 def quote(text, limit=1500):
+    text = redact(text)
     text = text if len(text) <= limit else text[:limit] + "…"
     return "> " + text.replace("\n", "\n> ")
 
@@ -153,11 +202,11 @@ def parse_entry(d):
 
 def tool_command(inp):
     """First lines of the command itself, shown under the running step."""
-    cmd = str((inp or {}).get("command") or "").strip()
+    cmd = redact(str((inp or {}).get("command") or "").strip())
     if not cmd:
         return ""
     lines = cmd.splitlines()
-    return redact("\n".join("   " + x[:90] for x in lines[:3]) + ("\n   …" if len(lines) > 3 else ""))
+    return "\n".join("   " + x[:90] for x in lines[:3]) + ("\n   …" if len(lines) > 3 else "")
 
 
 def when(entry):
@@ -461,12 +510,22 @@ def spawned_id(out):
     return m.group(1) if m else None
 
 
+def unchanged(r):
+    return bool(re.search(r"(?i)not.modified", str(r.get("description"))))
+
+
 class Hub(Groups):
+    # Threads of one bot: run() only polls and puts updates into st["work"]; worker() handles them in
+    # order (Stop goes past the queue); sync_loop() reads the sessions; sender() is the only one that
+    # sends messages. LOCK guards sessions and links and is never held for a flood wait: code under it
+    # puts messages into st["outbox"] (kept until delivered) and other calls into self.calls.
     def __init__(self, base=None):
         self.base = base or BASE
         self.state = os.path.join(base, "state.json") if base else STATE
         self.env = {}
-        for line in open(os.path.join(self.base, ".env"), encoding="utf-8"):
+        with open(os.path.join(self.base, ".env"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        for line in lines:
             if "=" in line and not line.startswith("#"):
                 k, v = line.strip().split("=", 1)
                 self.env[k] = v
@@ -485,18 +544,44 @@ class Hub(Groups):
         self.username = None
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
-        try:
-            self.st = json.load(open(self.state, encoding="utf-8"))
-        except FileNotFoundError:
-            self.st = {"offset": 0, "known": None, "links": {}, "topic_names": {}}
-
-        for key, val in (("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {})):
+        self.calls = {}         # key -> (method, params, done): the latest call wins
+        self.flood = {}         # chat -> time before which Telegram accepts nothing
+        self.down = False       # the last call did not reach Telegram
+        self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
+        self.saved, self.clean_at = None, 0
+        self.st, damaged = self.load()
+        for key, val in (("offset", 0), ("known", None), ("links", {}), ("topic_names", {}), ("outbox", []), ("work", []),
+                         ("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {})):
             self.st.setdefault(key, val)
         for ln in self.st["links"].values():
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
                 ln.setdefault(key, val)
         self.groups_init()
         HUBS.append(self)
+        if damaged:
+            self.log("damaged state", damaged)
+            self.say(None, "⚠️ Файл состояния был повреждён, я отложил его: `%s`. %s" % (
+                os.path.basename(damaged), "Работаю с прошлой копией." if self.st["links"] else
+                "Копии нет, начинаю с чистого: подключи сессии через /sessions."))
+            self.save()
+
+    def load(self):
+        """-> (state, name of the damaged file or None). A damaged file is set aside, the copy is used."""
+        damaged = None
+        for path in (self.state, self.state + ".bak"):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    st = json.load(f)
+                if isinstance(st, dict):
+                    return st, damaged
+            except FileNotFoundError:
+                break
+            except ValueError:
+                pass
+            bad = path + time.strftime(".bad-%Y%m%d-%H%M%S")
+            os.replace(path, bad)
+            damaged = damaged or bad
+        return {}, damaged
 
     # ---- places ---------------------------------------------------------------
     # A positive number is a topic of the private chat. A negative one is a place without a topic:
@@ -523,35 +608,72 @@ class Hub(Groups):
     # ---- plumbing -------------------------------------------------------------
     def log(self, *a):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + redact(" ".join(str(x) for x in a))
-        with open(os.path.join(self.base, "hub.log"), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        path = os.path.join(self.base, "hub.log")
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > LOG_BYTES:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        try:
+            with open(path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass                             # the log must not stop the service
 
-    def save(self):
-        with self.lock:
-            tmp = self.state + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.st, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, self.state)
+    def save(self, wait=True):
+        """Never raises. wait=False: if the lock is taken, sync() saves within seconds."""
+        if not self.lock.acquire(blocking=wait):
+            return
+        try:
+            for n in range(5):
+                try:
+                    text = json.dumps(self.st, ensure_ascii=False, indent=1)
+                    if text == self.saved:
+                        return
+                    with open(self.state + ".tmp", "w", encoding="utf-8", errors="replace") as f:
+                        f.write(text)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    if os.path.isfile(self.state):
+                        shutil.copyfile(self.state, self.state + ".bak")
+                    os.replace(self.state + ".tmp", self.state)
+                    self.saved = text
+                    return
+                except (OSError, RuntimeError) as e:     # held by an antivirus; changed by another thread
+                    err = type(e).__name__
+                    time.sleep(0.1 * n)
+            self.log("save", err)
+        finally:
+            self.lock.release()
 
-    def api(self, method, _read=40, **params):
+    def api(self, method, _read=40, _files=None, **params):
+        """One call, no waiting: during a flood limit of the chat it fails at once."""
+        chat = params.get("chat_id")
+        if chat and self.flood.get(chat, 0) > time.time():
+            return {"ok": False, "error_code": 429, "description": "flood limit"}
         url = "https://api.telegram.org/bot%s/%s" % (self.env["TELEGRAM_BOT_TOKEN"], method)
         proxies = {"https": self.env["TELEGRAM_PROXY"]} if self.env.get("TELEGRAM_PROXY") else None
-        r = {}
-        for _ in range(3):
-            try:
-                r = requests.post(url, json=params, proxies=proxies, timeout=(15, _read)).json()
-            except requests.exceptions.ConnectTimeout:
-                continue                    # nothing was sent: safe to repeat
-            except (requests.exceptions.RequestException, ValueError) as e:
-                # the text of the exception holds the URL with the token: log the type only
-                return {"ok": False, "description": type(e).__name__}
-            wait = (r.get("parameters") or {}).get("retry_after")
-            if r.get("ok") or not wait or method.endswith("Draft"):
-                break
-            time.sleep(min(wait, 30) + 1)
-        if not r.get("ok") and method != "getUpdates" and "not modified" not in str(r.get("description")):
+        try:
+            r = requests.post(url, proxies=proxies, timeout=(10, _read),
+                              **({"data": params, "files": _files} if _files else {"json": params})).json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            # the text of the exception holds the URL with the token: keep the type only
+            r = {"ok": False, "description": type(e).__name__}
+        code = r.get("error_code")
+        self.down = not r.get("ok") and (code is None or code >= 500 or code == 401)
+        if code == 429 and chat:
+            self.flood[chat] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
+        if not r.get("ok") and method != "getUpdates" and not unchanged(r):
             self.log("tg", method, r.get("description"))
         return r
+
+    def spawn(self, fn, *args, **kw):
+        def work():
+            try:
+                fn(*args, **kw)
+            except Exception as e:
+                self.log(fn.__name__, type(e).__name__, str(e)[:200])
+        threading.Thread(target=work, daemon=True).start()
 
     def claude(self, *args, cwd=None, timeout=60, extra=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
@@ -562,36 +684,127 @@ class Hub(Groups):
 
     def refresh(self):
         out = self.claude("agents", "--json", "--all")
-        rows = json.loads(out[out.index("["):out.rindex("]") + 1])
+        rows = json.JSONDecoder().raw_decode(out, out.index("["))[0]     # warnings may follow the list
         self.sessions = {r["sessionId"]: r for r in rows
                          if r.get("kind") == "background" and r.get("sessionId")
                          and not (self.hide and str(r.get("name")).startswith(self.hide))}
         return self.sessions
 
     # ---- sending --------------------------------------------------------------
-    def say(self, thread, text, silent=False, buttons=None, reply_to=None):
-        base, group = dict(self.where(thread), disable_notification=silent), self.group_of(thread)
-        if group:
+    def say(self, thread, text, silent=False, buttons=None, reply_to=None, **mark):
+        """Put a message into the outbox. It is stored with the state and leaves it after delivery."""
+        if self.group_of(thread):
             text = guest_safe(text, self.private)
             reply_to = reply_to or self.st["places"][str(thread)].pop("reply", None)
         elif self.single and thread and thread != self.st["cur"]:
             text = "▫️ **%s**\n\n%s" % ((self.by_topic(thread)[1] or {}).get("name"), text)
-        if reply_to:
-            base["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-        res = {}
-        parts = split_md(redact(text))
+        parts = split_md(redact(text).encode("utf-8", "replace").decode("utf-8"))
         for i, part in enumerate(parts):
-            kb = {"reply_markup": {"inline_keyboard": buttons}} if buttons and i == len(parts) - 1 else {}
-            res = self.api("sendRichMessage", rich_message={"markdown": part}, **base, **kb)
-            if not res.get("ok") and "Timeout" not in str(res.get("description")):
-                if re.search(r"thread not found|TOPIC_(DELETED|ID_INVALID)", str(res.get("description"))):
-                    self.unlink_topic(thread)
-                    return res
-                for j in range(0, len(part), 4000):
-                    res = self.api("sendMessage", text=part[j:j + 4000], **base, **kb)
-            if self.single and thread and not group and res.get("ok"):       # a reply goes to the same session
-                self.st["msgs"] = dict(list(self.st["msgs"].items())[-300:], **{str(res["result"]["message_id"]): thread})
-        return res
+            x = {"topic": thread, "to": self.where(thread), "md": part, "silent": silent}
+            if reply_to and i == 0:
+                x["reply"] = reply_to
+            if i == len(parts) - 1:
+                x.update(mark, **({"kb": buttons} if buttons else {}))
+            self.st["outbox"].append(x)
+        self.calls.pop(("draft", thread), None)          # an old draft must not appear after the message
+        self.wake.set()
+
+    def later(self, key, method, done=None, **params):
+        """A call whose latest version is enough: drafts, edits, topic names. done(result) after success."""
+        self.calls[key] = (method, params, done)
+        self.wake.set()
+
+    def edit(self, chat, msg, text, kb=None):
+        self.later(("msg", chat, msg), "editMessageText", chat_id=chat, message_id=msg,
+                   rich_message={"markdown": redact(text)}, **({"reply_markup": {"inline_keyboard": kb}} if kb else {}))
+
+    def flush(self):
+        """Send one message or make one delayed call. False: nothing can be sent now."""
+        free = lambda to: self.flood.get(to.get("chat_id"), 0) <= time.time()
+        x = next((x for x in list(self.st["outbox"]) if free(x["to"])), None)
+        if x:
+            self.send_item(x)
+            return True
+        key, call = next(((k, c) for k, c in list(self.calls.items()) if free(c[1])), (None, None))
+        if not call:
+            return False
+        r = self.api(call[0], **call[1])
+        if (r.get("ok") or unchanged(r)) and call[2]:
+            call[2](r)
+        again = r.get("error_code") == 429 or not r.get("ok") and self.down
+        if self.calls.get(key) is call:
+            self.calls.pop(key, None)
+            if again and key[0] != "draft":
+                self.calls.setdefault(key, call)     # to the end of the line
+        return True
+
+    def send_item(self, x):
+        """A flood limit or a missing connection leaves the message in the outbox. When it is not known
+        whether the message has arrived, it is repeated, but only a few times."""
+        box, rich = self.st["outbox"], "md" in x
+        if x.get("void"):
+            box.remove(x)
+            return
+        extra = {"reply_markup": {"inline_keyboard": x["kb"]}} if x.get("kb") else {}
+        if x.get("reply"):
+            extra["reply_parameters"] = {"message_id": x["reply"], "allow_sending_without_reply": True}
+        r = self.api("sendRichMessage" if rich else "sendMessage", disable_notification=x["silent"], **x["to"], **extra,
+                     **({"rich_message": {"markdown": x["md"]}} if rich else {"text": x["text"]}))
+        code, why = r.get("error_code"), str(r.get("description"))
+        if r.get("ok"):
+            self.delivered(x, r["result"]["message_id"])
+        elif code in (401, 429) or why in ("ConnectTimeout", "ProxyError"):
+            return                           # certainly not sent
+        elif code is None or code >= 500:
+            x["tries"] = x.get("tries", 0) + 1       # sender() has checked the connection between the tries
+            if x["tries"] < (100 if code else 3):
+                return
+            self.log("gave up a message", why)
+        elif re.search(r"thread not found|TOPIC_(DELETED|ID_INVALID)", why):
+            for y in [y for y in box if y["topic"] == x["topic"]]:
+                box.remove(y)
+            self.unlink_topic(x["topic"])
+            return
+        elif rich:                           # Telegram did not accept the markup: send as plain text
+            raw = x["md"].encode("utf-16-le")
+            texts = [raw[i:i + 8000].decode("utf-16-le", "ignore") for i in range(0, len(raw), 8000)]
+            base = {k: v for k, v in x.items() if k not in ("md", "kb", "reply")}
+            plain = [dict(base, text=t) for t in texts]
+            for y, k in ((plain[0], "reply"), (plain[-1], "kb")):
+                y.update({k: x[k]} if k in x else {})
+            i = box.index(x)
+            box[i:i + 1] = plain
+            return
+        else:
+            self.log("message refused", why)
+        box.remove(x)
+        self.save(wait=False)
+
+    def delivered(self, x, msg):
+        topic = x["topic"]
+        if self.single and topic and not self.group_of(topic):       # a reply goes to the same session
+            self.st["msgs"] = dict(list(self.st["msgs"].items())[-300:], **{str(msg): topic})
+        _, ln = self.by_topic(topic) if topic else (None, None)
+        if ln and x.get("card"):
+            ln["card"] = msg
+            if topic > 0:
+                self.later(("pin", topic), "pinChatMessage", chat_id=self.owner, message_id=msg, disable_notification=True)
+        if ln and ln["ask"] and x.get("ask") == [ln["ask"]["n"], ln["ask"]["i"]]:
+            ln["ask"]["msg"] = msg
+
+    def sender(self):
+        while True:
+            try:
+                if self.down:                # do not repeat anything until Telegram answers again
+                    time.sleep(SYNC_S)
+                    if not self.api("getMe", _read=15).get("ok"):
+                        continue
+                if not self.flush():
+                    self.wake.wait(1)
+                    self.wake.clear()
+            except Exception as e:
+                self.log("send", type(e).__name__, str(e)[:200])
+                time.sleep(SYNC_S)
 
     def draft(self, sid, link, force=False):
         lv = self.live.setdefault(sid, new_live())
@@ -601,13 +814,13 @@ class Hub(Groups):
         lv["draft"] = lv["draft"] or int(now * 10) % 2000000000 + 1
         lv["at"] = now
         if self.group_of(link["topic"]):
-            return self.api("sendChatAction", action="typing", **self.where(link["topic"]))
+            return self.later(("draft", link["topic"]), "sendChatAction", action="typing", **self.where(link["topic"]))
         if self.quiet(link["topic"]):
             return
-        self.api("sendMessageDraft", **self.where(link["topic"]),
-                 draft_id=lv["draft"], text="\n\n".join(x for x in (
-                     agents_text(*self.agents.get(sid, ([], []))), status_text(lv, now) if busy else "") if x)[:4000],
-                 can_stop=bool(busy))         # Esc does not stop a background workflow
+        self.later(("draft", link["topic"]), "sendMessageDraft", **self.where(link["topic"]),
+                   draft_id=lv["draft"], text="\n\n".join(x for x in (
+                       agents_text(*self.agents.get(sid, ([], []))), status_text(lv, now) if busy else "") if x)[:4000],
+                   can_stop=bool(busy))       # Esc does not stop a background workflow
 
     def watch_agents(self, sid, ln):
         """Refresh the list of running agents; tell when a workflow has ended."""
@@ -630,16 +843,18 @@ class Hub(Groups):
 
     # ---- topics ---------------------------------------------------------------
     def link(self, sid, name, topic=None, from_start=False):
+        made = None
+        if sid not in self.st["links"] and not topic and not self.single:
+            r = self.api("createForumTopic", _read=15, chat_id=self.owner, name=(name or sid[:8])[:128])
+            if not r.get("ok"):
+                return None
+            topic = made = r["result"]["message_thread_id"]
         with self.lock:
             if sid in self.st["links"]:
+                if made:                     # another thread was faster
+                    self.later(("gone", made), "deleteForumTopic", chat_id=self.owner, message_thread_id=made)
                 return self.st["links"][sid]
-            if not topic and self.single:
-                topic = self.new_place(self.owner)
-            if not topic:
-                r = self.api("createForumTopic", chat_id=self.owner, name=(name or sid[:8])[:128])
-                if not r.get("ok"):
-                    return None
-                topic = r["result"]["message_thread_id"]
+            topic = topic or self.new_place(self.owner)
             path = self.transcript(sid)
             ln = {"topic": topic, "name": name, "queue": [], "sent": [], "asked": None, "opts": {},
                   "ask": None, "since": "", "card": None, "offset": 0 if from_start or not path else os.path.getsize(path)}
@@ -653,7 +868,7 @@ class Hub(Groups):
         name = re.sub(r" \[[0-9a-f]+\]$", "", name)
         label = "другая сессия" if name.startswith(("uds:", "bridge:")) else re.sub(r"[\[\]*`]", "", name)
         for ln in self.st["links"].values():
-            if ln["name"] == name and ln["topic"] > 0 and self.me():
+            if ln["name"] == name and ln["topic"] > 0 and self.username:
                 return "[«%s»](https://t.me/%s/%d)" % (label, self.username, ln["topic"])
         return "**«%s»**" % label
 
@@ -759,7 +974,7 @@ class Hub(Groups):
                 ("Контекст", "%d тыс. токенов" % round(m.get("context", 0) / 1000)),
                 ("ID", "`%s`" % sid[:8])]
         head = "**%s**" % (r.get("name") or ln["name"] or sid[:8])
-        doing = " ".join(str(self.job(sid).get("detail") or "").split())[:200].replace("|", "/")
+        doing = redact(" ".join(str(self.job(sid).get("detail") or "").split()))[:200].replace("|", "/")
         return redact("%s\n\n| | |\n|---|---|\n%s%s" % (
             head, "\n".join("| %s | %s |" % x for x in rows), ("\n\n" + doing) if doing else ""))
 
@@ -768,24 +983,15 @@ class Hub(Groups):
         lv = self.live.setdefault(sid, new_live())
         if not new and not ln["card"] and ln["topic"] < 0:
             return
-        if not new and ln["card"] and time.time() - lv.get("card_at", 0) < 30:
+        if not new and time.time() - lv.get("card_at", 0) < 30:
             return
-        text = self.card_text(sid, ln)
-        if not new and ln["card"]:
-            lv["card_at"] = time.time()
-            if text != lv.get("card"):
-                lv["card"] = text
-                self.api("editMessageText", chat_id=self.where(ln["topic"])["chat_id"], message_id=ln["card"],
-                         rich_message={"markdown": text})
-            return
-        r = self.api("sendRichMessage", **self.where(ln["topic"]),
-                     disable_notification=True, rich_message={"markdown": text})
-        if r.get("ok"):
-            ln["card"] = r["result"]["message_id"]
-            lv["card"], lv["card_at"] = text, time.time()
-            if ln["topic"] > 0:
-                self.api("pinChatMessage", chat_id=self.owner, message_id=ln["card"], disable_notification=True)
-            self.save()
+        text, old = self.card_text(sid, ln), lv.get("card")
+        lv["card"], lv["card_at"] = text, time.time()
+        if ln["card"] and not new:
+            if text != old:
+                self.edit(self.where(ln["topic"])["chat_id"], ln["card"], text)
+        elif new or not any(x.get("card") and x["topic"] == ln["topic"] for x in list(self.st["outbox"])):
+            self.say(ln["topic"], text, silent=True, card=True)
 
     # ---- rename and fork --------------------------------------------------------
     def rename(self, sid, ln, name):
@@ -808,7 +1014,7 @@ class Hub(Groups):
             if ok:
                 ln["name"] = name
                 if ln["topic"] > 0:
-                    self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"], name=name)
+                    self.later(("name", ln["topic"]), "editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"], name=name)
                 self.save()
             return self.say(ln["topic"], "✏️ Сессия и тема теперь «%s»." % name if ok else
                             "⚠️ Имя пока не сменилось. Если сессия занята, сменится после хода.", silent=True)
@@ -928,12 +1134,12 @@ class Hub(Groups):
             try:
                 r = subprocess.run(["git", "-c", "core.quotepath=off", "diff", "HEAD", "--no-color", "--no-ext-diff"],
                                    cwd=cwd, capture_output=True, timeout=40, creationflags=NO_WINDOW)
-                return changes.from_git(r.stdout.decode("utf-8", "replace")), cwd
+                return masked(changes.from_git(r.stdout.decode("utf-8", "replace"))), cwd
             except (OSError, subprocess.SubprocessError) as e:
                 self.log("git diff", str(e)[:200])
                 return [], cwd
         prompts, edits = changes.prompts_and_edits(self.lines(sid))
-        return changes.net(edits, len(prompts) - 1 if scope == "l" else -1), cwd
+        return masked(changes.net(edits, len(prompts) - 1 if scope == "l" else -1)), cwd
 
     def show_diff(self, topic, scope="a", idx=None, pg=0, msg=None):
         sid, ln = self.by_topic(topic)
@@ -977,26 +1183,23 @@ class Hub(Groups):
                 kb.append([{"text": "🌐 Открыть целиком", "style": "primary", "callback_data": cb(scope, "html")}])
         if not msg:
             return self.say(topic, text, buttons=kb, silent=True)
-        return self.api("editMessageText", chat_id=self.owner, message_id=msg,
-                        rich_message={"markdown": redact(text)}, reply_markup={"inline_keyboard": kb})
+        return self.edit(self.owner, msg, text, kb)
 
     def send_diff_page(self, topic, scope):
         sid, ln = self.by_topic(topic)
         files, cwd = self.changed(sid, scope) if sid else ([], "")
         if not files:
             return self.say(topic, "Изменений нет.")
-        page = changes.page(ln["name"] or sid[:8], time.strftime("Изменения на %d.%m.%Y %H:%M"), files, cwd)
-        return self.document(topic, time.strftime("diff-%m%d-%H%M.html"), redact(page).encode("utf-8"),
+        files = [dict(f, file=redact(f["file"])) for f in files]     # the lines are masked by changed()
+        page = changes.page(redact(ln["name"] or sid[:8]), time.strftime("Изменения на %d.%m.%Y %H:%M"), files, cwd)
+        return self.document(topic, time.strftime("diff-%m%d-%H%M.html"), page.encode("utf-8", "replace"),
                              "Файлов: %d. Открой в браузере." % len(files))
 
     def document(self, topic, name, data, caption):
-        try:
-            proxies = {"https": self.env["TELEGRAM_PROXY"]} if self.env.get("TELEGRAM_PROXY") else None
-            return requests.post("https://api.telegram.org/bot%s/sendDocument" % self.env["TELEGRAM_BOT_TOKEN"], proxies=proxies,
-                                 data=dict(self.where(topic), caption=caption, disable_notification=True), files={"document": (name, data)}, timeout=60).json()
-        except (requests.RequestException, ValueError) as e:
-            self.log("sendDocument", type(e).__name__)
-            return self.say(topic, "⚠️ Файл отправить не удалось.")
+        r = self.api("sendDocument", _read=60, _files={"document": (name, data)}, caption=caption,
+                     disable_notification=True, **self.where(topic))
+        if not r.get("ok"):
+            self.say(topic, "⚠️ Файл отправить не удалось.")
 
     # ---- rewind ------------------------------------------------------------------
     def rewind_menu(self, sid, ln):
@@ -1204,11 +1407,9 @@ class Hub(Groups):
     def show_icon(self, ln, row):
         """⚡ works, ❓ waits for a decision, otherwise the icon chosen by the owner (or 💬)."""
         want = "⚡" if is_busy(row) else "❓" if row.get("status") == "waiting" else ln.get("icon") or "💬"
-        if ln["topic"] > 0 and want != ln.get("shown") and want in self.icons():
-            r = self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"],
-                         icon_custom_emoji_id=self.icons()[want])
-            if r.get("ok") or "not modified" in str(r.get("description")).lower():
-                ln["shown"] = want
+        if ln["topic"] > 0 and want != ln.get("shown") and want in self.icon_ids:
+            self.later(("icon", ln["topic"]), "editForumTopic", lambda r: ln.update(shown=want), chat_id=self.owner,
+                       message_thread_id=ln["topic"], icon_custom_emoji_id=self.icon_ids[want])
 
     def choose_icon(self, topic, val):
         sid, ln = self.by_topic(topic)
@@ -1249,16 +1450,17 @@ class Hub(Groups):
 
     def show_question(self, ln):
         text, kb = self.question_view(ln)
-        r = self.say(ln["topic"], text, buttons=kb)
-        ln["ask"]["msg"] = (r.get("result") or {}).get("message_id")
+        self.say(ln["topic"], text, buttons=kb, ask=[ln["ask"]["n"], ln["ask"]["i"]])        # delivered() sets "msg"
         self.save()
 
     def close_question(self, ln, note):
         a = ln["ask"]
+        for x in list(self.st["outbox"]):
+            if a and x["topic"] == ln["topic"] and x.get("ask") == [a["n"], a["i"]]:
+                x["void"] = True             # closed before it was sent
         if a and a["msg"]:
             q = a["qs"][min(a["i"], len(a["qs"]) - 1)].get("question")
-            self.api("editMessageText", chat_id=self.owner, message_id=a["msg"],
-                     rich_message={"markdown": redact("❓ **%s**\n\n%s" % (q, note))})
+            self.edit(self.owner, a["msg"], "❓ **%s**\n\n%s" % (q, note))
 
     def answer(self, sid, ln, text):
         """Answer to the current question; the last one sends all answers to the session."""
@@ -1284,8 +1486,7 @@ class Hub(Groups):
         if what != "done" and q.get("multiSelect"):
             a["picked"] = sorted(set(a["picked"]) ^ {int(what)})
             text, kb = self.question_view(ln)
-            self.api("editMessageText", chat_id=self.owner, message_id=a["msg"],
-                     rich_message={"markdown": text}, reply_markup={"inline_keyboard": kb})
+            self.edit(self.owner, a["msg"], text, kb)
             self.save()
             return None
         picked = a["picked"] if what == "done" else [int(what)]
@@ -1590,12 +1791,16 @@ class Hub(Groups):
                 self.say(m.get("message_thread_id"), "⚠️ Файл не скачался (лимит бота 20 МБ).")
         return text.strip()
 
+    def topic_of(self, m):
+        if not self.single:
+            return m.get("message_thread_id")
+        return self.st["msgs"].get(str((m.get("reply_to_message") or {}).get("message_id"))) or self.st["cur"]
+
     def on_message(self, m):
         if (m.get("from") or {}).get("id") != self.owner or m["chat"]["type"] != "private":
             return
-        topic = m.get("message_thread_id")
+        topic = self.topic_of(m)
         if self.single:
-            topic = self.st["msgs"].get(str((m.get("reply_to_message") or {}).get("message_id"))) or self.st["cur"]
             if topic and not self.by_topic(topic)[0]:
                 topic = self.st["cur"] = None
             m = dict(m, message_thread_id=topic)
@@ -1645,7 +1850,7 @@ class Hub(Groups):
             rest = (m["text"].split(None, 1) + [""])[1].strip()
             return self.rename(sid, ln, rest) if cmd == "/rename" else self.fork(sid, ln, rest)
         if cmd in ("/usage", "/cost"):
-            return self.usage(topic)
+            return self.spawn(self.usage, topic)         # takes up to 90 s
         if cmd in ("/diff", "/rewind", "/undo", "/btw"):
             if not sid:
                 return self.say(topic, "Эта команда работает в теме с сессией.")
@@ -1660,7 +1865,7 @@ class Hub(Groups):
         if cmd in ("/stop", "/unlink"):
             if not sid:
                 return self.say(topic, "В этой теме нет сессии.")
-            return self.stop(sid) if cmd == "/stop" else (
+            return self.stop(sid, m.get("dropped", 0)) if cmd == "/stop" else (
                 self.say(topic, "Отвязал. Сессия продолжает жить сама."), self.unlink_topic(topic))
         text = self.content(m)
         if not text:
@@ -1670,13 +1875,13 @@ class Hub(Groups):
         else:
             self.new_session(text, self.st["topic_names"].pop(str(topic), None), topic)
 
-    def stop(self, sid):
+    def stop(self, sid, dropped=0):
         """Esc: break the current turn, keep the process with its timers and background tasks."""
         with self.lock:
             ln = self.st["links"].get(sid)
             if not ln:
                 return
-            dropped, ln["queue"], ln["ask"] = len(ln["queue"]), [], None
+            dropped, ln["queue"], ln["ask"] = dropped + len(ln["queue"]), [], None
             row = self.refresh().get(sid) or {}
             active = is_busy(row) or row.get("status") == "waiting"
             if active:
@@ -1753,8 +1958,7 @@ class Hub(Groups):
         if act == "q":
             with self.lock:
                 note = self.on_question_button(*rest.split(":"))
-            return self.api("answerCallbackQuery", callback_query_id=q["id"], **({"text": note} if note else {}))
-        self.api("answerCallbackQuery", callback_query_id=q["id"])
+            return self.say(int(rest.split(":")[0]), note, silent=True) if note else None
         if act == "opt":
             topic, key, val = rest.split(":", 2)
             return self.choose(int(topic) or None, key, val)
@@ -1785,8 +1989,11 @@ class Hub(Groups):
             return self.choose_icon(int(topic), val)
         if act == "linkall":
             for sid in list(self.refresh()):
-                if sid not in self.st["links"] and sid not in self.st["replaced"]:
-                    self.adopt(sid, silent=True)
+                if sid not in self.st["links"] and sid not in self.st["replaced"] and not self.adopt(sid, silent=True):
+                    wait = self.flood.get(self.owner, 0) - time.time()
+                    if wait > 0:             # many new topics at once: Telegram asks to slow down
+                        time.sleep(wait)
+                        self.adopt(sid, silent=True)
             return
         sid = next((s for s in list(self.st["links"]) + list(self.sessions) if s.startswith(rest)), None)
         if act == "link" and sid and sid not in self.st["links"]:
@@ -1805,14 +2012,55 @@ class Hub(Groups):
                     ln["opts"]["mode"] = "bypassPermissions"
                 self.deliver(sid, "Разрешаю. Повтори действие и продолжай." if act == "grant"
                              else "Не разрешаю это действие. Не повторяй его, предложи другой путь.")
+
     def adopt(self, sid, silent=False):
         """Give an existing session its topic: pinned card plus the last answer."""
-        with self.lock:
-            last = self.last_answer(sid)
-            ln = self.link(sid, (self.sessions.get(sid) or {}).get("name"))
-            if ln:
-                self.card(sid, ln)
-                self.say(ln["topic"], ("Последний ответ сессии:\n\n" + last) if last else "Подключено.", silent=silent)
+        last = self.last_answer(sid)
+        ln = self.link(sid, (self.sessions.get(sid) or {}).get("name"))      # network: not under the lock
+        if ln:
+            self.card(sid, ln)
+            self.say(ln["topic"], ("Последний ответ сессии:\n\n" + last) if last else "Подключено.", silent=silent)
+            self.save()
+        return ln
+
+    def receive(self, u):
+        """The polling thread: store the update for worker(). Nothing here waits for the lock."""
+        self.st["offset"] = u["update_id"] + 1
+        q, m, g = u.get("callback_query"), u.get("message") or {}, u.get("stopped_message_generation")
+        if q and (q.get("from") or {}).get("id") == self.owner:
+            self.api("answerCallbackQuery", _read=10, callback_query_id=q["id"])     # valid only for some seconds
+        mine = lambda x: x.get("chat", {}).get("id") == self.owner
+        press = g if g else m if ((m.get("text") or "").split("@")[0].split() or [""])[0].lower() == "/stop" else {}
+        topic = self.topic_of(press)
+        sid = self.by_topic(topic)[0] if mine(press) and topic else None
+        if sid:                              # Stop goes first and cancels what waits for the same session
+            press["dropped"] = 0
+            for x in list(self.st["work"]):
+                w = x.get("message") or {}
+                if mine(w) and self.topic_of(w) == topic and not (w.get("text") or "/").startswith("/"):
+                    try:
+                        self.st["work"].remove(x)
+                        press["dropped"] += 1
+                    except ValueError:
+                        pass                 # worker() has just taken it
+            self.spawn(self.handle, u)
+        else:
+            self.st["work"].append(u)
+            self.todo.set()
+        self.save(wait=False)
+
+    def worker(self):
+        while True:
+            try:
+                if not self.st["work"]:
+                    self.todo.wait(1)
+                    self.todo.clear()
+                    continue
+                u = self.st["work"].pop(0)
+                self.save()                  # first: a crash must not run a command twice
+                self.handle(u)
+            except Exception as e:
+                self.log("update", type(e).__name__, str(e)[:200])
 
     def handle(self, u):
         if u.get("message"):
@@ -1827,7 +2075,7 @@ class Hub(Groups):
             if g["chat"]["id"] == self.owner:
                 sid, _ = self.by_topic(self.st["cur"] if self.single else g.get("message_thread_id"))
                 if sid:
-                    self.stop(sid)
+                    self.stop(sid, g.get("dropped", 0))
 
     # ---- loops ----------------------------------------------------------------
     def pump(self, sid, ln):
@@ -1855,7 +2103,7 @@ class Hub(Groups):
                     continue                 # tools are shown in the status line
                 if e[0] in ("peer", "sent"):
                     if e[0] == "peer":
-                        self.st["peers"][e[2]] = e[1]        # address -> name, for the replies
+                        self.st["peers"] = dict(list(self.st["peers"].items())[-300:], **{e[2]: e[1]})       # address -> name, for the replies
                         head = "📨 Из сессии " + self.session_ref(e[1])
                     else:
                         head = "📤 В сессию " + self.session_ref(self.st["peers"].get(e[1], e[1]))
@@ -1864,11 +2112,11 @@ class Hub(Groups):
                     continue
                 if e[0] == "out":
                     if not e[1].startswith(("Ultracode on", "Session renamed", "Compacted")):
-                        self.say(ln["topic"], "```\n%s\n```" % e[1][:6000].replace("```", "") if "\n" in e[1] else e[1],
+                        self.say(ln["topic"], "```\n%s\n```" % redact(e[1])[:6000].replace("```", "") if "\n" in e[1] else e[1],
                                  silent=True)
                     continue
                 if e[0] == "think":          # the terminal shows it as "... · summary"
-                    self.say(ln["topic"], "💭 *%s*" % " ".join(e[1].replace("*", "").split())[:1500], silent=True)
+                    self.say(ln["topic"], "💭 *%s*" % " ".join(redact(e[1]).replace("*", "").split())[:1500], silent=True)
                     lv["draft"] = 0
                     continue
                 if e[0] == "note":
@@ -1877,14 +2125,11 @@ class Hub(Groups):
                     if e[1] in ln["sent"]:
                         ln["sent"].remove(e[1])
                     else:
-                        self.say(ln["topic"], "> 💻 " + e[1][:600].replace("\n", "\n> "), silent=True)
+                        self.say(ln["topic"], "> 💻 " + redact(e[1])[:600].replace("\n", "\n> "), silent=True)
                 else:
-                    self.save()              # offset first: a crash must not repeat messages
                     self.say(ln["topic"], e[1], silent=not e[2])
                     lv["draft"] = 0          # the message replaced the draft on the screen
-                    if sid not in self.st["links"]:
-                        return
-        self.save()
+        self.save()                          # the new offset and the messages of the outbox go together
 
     def sync(self):
         with self.lock:
@@ -1897,13 +2142,18 @@ class Hub(Groups):
             if self.st["known"] is None:         # first run: old sessions only through /sessions
                 self.st["known"] = sorted(rows)
                 self.save()
+            fresh = []
             for sid, r in rows.items():
-                if self.single or any(sid in o.st["links"] and o.group_of(o.st["links"][sid]["topic"]) for o in HUBS):
+                if self.single or self.down or any(sid in o.st["links"] and o.group_of(o.st["links"][sid]["topic"]) for o in HUBS):
                     continue                 # the one chat takes sessions by /chats; groups are apart
                 if sid not in self.st["known"]:
-                    ln = self.link(sid, r.get("name"), from_start=True)
-                    if ln:
-                        self.card(sid, ln)
+                    fresh.append((sid, r.get("name")))
+        for sid, name in fresh:              # network: not under the lock
+            ln = self.link(sid, name, from_start=True)
+            if ln:
+                self.card(sid, ln)
+        with self.lock:
+            rows = self.sessions
             for sid, ln in list(self.st["links"].items()):
                 r = rows.get(sid) or {}
                 self.pump(sid, ln)
@@ -1914,8 +2164,8 @@ class Hub(Groups):
                 if r.get("name") and r["name"] != ln["name"]:
                     ln["name"] = r["name"]
                     if ln["topic"] > 0:
-                        self.api("editForumTopic", chat_id=self.owner, message_thread_id=ln["topic"],
-                                 name=r["name"][:128])
+                        self.later(("name", ln["topic"]), "editForumTopic", chat_id=self.owner,
+                                   message_thread_id=ln["topic"], name=r["name"][:128])
                 flows = self.watch_agents(sid, ln) if r.get("pid") and not self.quiet(ln["topic"]) else False
                 self.show_icon(ln, dict(r, status="busy") if flows and r.get("status") == "idle" else r)
                 if flows and r.get("status") == "idle":
@@ -1953,13 +2203,32 @@ class Hub(Groups):
                         ln["queue"] = [text]
             self.save()
 
+    def clean(self):
+        """Once a day: old files, and ids of sessions that no longer exist."""
+        with self.lock:
+            used = {os.path.dirname(f["copy"]) for o in HUBS for ln in o.st["links"].values()
+                    for f in (ln.get("undo") or {}).get("files", []) if f.get("copy")}
+            here = os.path.join(glob.escape(os.path.dirname(self.state)), "rewind", "*")
+            for p in glob.glob(os.path.join(glob.escape(INBOX), "*")) + glob.glob(here):
+                if p in used or time.time() - os.path.getmtime(p) < KEEP_DAYS * 86400:
+                    continue
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+            if self.sessions:                # an empty list may be a failure of the CLI
+                for key in ("known", "replaced"):
+                    self.st[key] = [s for s in self.st[key] or [] if s in self.sessions or s in self.st["links"] or self.transcript(s)]
+            self.st["topic_names"] = dict(list(self.st["topic_names"].items())[-200:])
+            self.save()
+
     def sync_loop(self):
         while True:
             try:
                 self.sync()
                 if self is HUBS[0] and time.time() - self.usage_at > 1800:
                     self.usage_at = time.time()
-                    threading.Thread(target=self.usage, kwargs={"alert": True}, daemon=True).start()
+                    self.spawn(self.usage, alert=True)
+                if time.time() - self.clean_at > 86400:
+                    self.clean_at = time.time()
+                    self.clean()
             except Exception as e:
                 self.log("sync", type(e).__name__, str(e)[:200])
             time.sleep(SYNC_S)
@@ -1991,21 +2260,22 @@ class Hub(Groups):
             {"command": "unlink", "description": "Отвязать тему от сессии"},
             {"command": "help", "description": "Как это работает"}])
         self.log("start cwd=%s mode=%s links=%d" % (self.cwd, self.mode, len(self.st["links"])))
-        threading.Thread(target=self.sync_loop, daemon=True).start()
+        for loop in (self.sync_loop, self.sender, self.worker):
+            threading.Thread(target=loop, daemon=True).start()
         while True:
-            r = self.api("getUpdates", offset=self.st["offset"], timeout=25,
-                         allowed_updates=["message", "callback_query", "stopped_message_generation", "my_chat_member"])
-            if not r.get("ok"):
-                self.log("poll", r.get("description"))
+            try:
+                self.me(), self.icons()          # both are remembered after the first success
+                r = self.api("getUpdates", offset=self.st["offset"], timeout=25,
+                             allowed_updates=["message", "callback_query", "stopped_message_generation", "my_chat_member"])
+                if not r.get("ok"):
+                    self.log("poll", r.get("description"))
+                    time.sleep(5)
+                    continue
+                for u in r["result"]:
+                    self.receive(u)
+            except Exception as e:
+                self.log("poll", type(e).__name__, str(e)[:200])
                 time.sleep(5)
-                continue
-            for u in r["result"]:
-                self.st["offset"] = u["update_id"] + 1
-                self.save()
-                try:
-                    self.handle(u)
-                except Exception as e:
-                    self.log("update", type(e).__name__, str(e)[:200])
 
 
 if __name__ == "__main__":
