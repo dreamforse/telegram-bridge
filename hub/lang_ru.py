@@ -572,6 +572,9 @@ TEXTS = {
     "warnings. Finished answers come silently.":
         "**Звук** %s\n\nСейчас: %s\n\n«Только когда нужен я» — звук остаётся у вопросов, запросов разрешения и предупреждений. "
         "Готовые ответы приходят тихо.",
+    "ultracode off": "выключить ultracode",
+    "Ultracode will turn off with the next message.": "Ultracode выключится со следующего сообщения.",
+    "⚡ Ultracode will turn on with the next message.": "⚡ Ultracode включится со следующего сообщения.",
     "Context size": "Размер контекста",
     "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
     "Any size: `/window 250k`":

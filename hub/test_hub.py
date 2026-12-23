@@ -932,6 +932,47 @@ class T(unittest.TestCase):
             self.assertFalse(c.type("hello", lambda: False))
             self.assertEqual((c.now, c.enter), (left, False))
 
+    def test_settings_come_before_the_message(self):
+        h, done = self.owner_hub(), []
+        ln = h.st["links"]["s"]
+        h.deliver = hub.Hub.deliver.__get__(h)
+        h.meta = lambda sid: {"ultra": True, "effort": "medium", "at": {"ultra": "3", "effort": "1"}}
+        job = {"respawnFlags": ["--model", "opus"]}
+        h.job = lambda sid: job
+        h.set_flags = lambda sid, flags: job.update(respawnFlags=flags) or done.append("flags") or True
+        h.halt = lambda sid: h.rows["s"].update(pid=None) or done.append("stop") or True
+        h.launch = lambda *a, **k: h.rows["s"].update(pid=6) or done.append("start" if len(a) == 3 else "start with text") or ""
+        h.keys = lambda sid, text=None, esc=False: done.append(text) or True
+        h.ultra_again = lambda ln: done.append("ultracode")
+        h.after_typing = lambda *a: None
+        h.rows["s"].update(pid=5)
+        ln["opts"] = {"effort": "max", "mode": "bypassPermissions"}
+        self.assertTrue(h.deliver("s", "task"))
+        self.assertEqual(done, ["stop", "flags", "start", "ultracode", "task"])
+        self.assertEqual(job["respawnFlags"], ["--model", "opus", "--effort", "max", "--permission-mode", "bypassPermissions"])
+        done.clear()
+        ln["since"] = ""
+        h.rows["s"].update(pid=None)                         # it fell asleep: ultracode was only in the process
+        h.deliver("s", "again")
+        self.assertEqual(done, ["start", "ultracode", "again"])
+        done.clear()
+        ln["since"] = ""
+        h.choose(7, "effort", "ultracode-off")
+        h.deliver("s", "last")
+        self.assertNotIn("ultracode", done)
+        self.assertEqual(ln["opts"], {})
+
+    def test_pending_effort_survives_ultracode(self):
+        h = self.owner_hub()
+        ln = h.st["links"]["s"]
+        h.rows["s"].update(pid=None)
+        for val in ("max", "ultracode"):
+            h.send(text="/effort " + val)
+        self.assertEqual(ln["opts"], {"effort": "max", "ultra": "on"})
+        self.assertTrue(h.keeps_ultra("s", ln, []))
+        h.send(text="/effort ultracode-off")
+        self.assertEqual(ln["opts"], {"effort": "max", "ultra": "off"})
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
@@ -2116,7 +2157,9 @@ class T(unittest.TestCase):
         self.assertEqual((got["--effort"], ultra), ("high", True))
         got, ultra = flags(["--effort", "ultracode"], "claude-opus-5-5", ultra=True)
         self.assertEqual((got["--effort"], ultra), ("ultracode", False))
-        self.assertFalse(flags([], "claude-opus-5-5", ultra=True, effort="low")[1])
+        self.assertTrue(flags([], "claude-opus-5-5", ultra=True, effort="low")[1])           # they do not depend on each other
+        got, ultra = flags(["--effort", "ultracode"], "claude-opus-5-5", ultra=True, effort="max")
+        self.assertEqual((got["--effort"], ultra), ("max", True))
 
     def test_ultracode_after_a_copy(self):
         a, b = self.two_hubs(("s",))

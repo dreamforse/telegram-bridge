@@ -164,7 +164,8 @@ hostile program. Sessions of groups cannot send files. You can also run the comm
   id, memory and working folder stay. The job file is internal to Claude Code. If it cannot be used, and always in groups, the
   hub continues the conversation in a copy, moves the topic to it and removes the old session from the list. If the start of
   the copy is not confirmed, the hub tells you and does not send the message again, because it may already be running.
-  `/effort ultracode` is switched on in the live session. `/fork` and a rewind of the conversation always make a new session.
+  `/effort ultracode` is switched on in the live session and works together with any effort. After a restart the hub switches it on again
+  before it types your message; `/effort ultracode-off` ends it. `/fork` and a rewind of the conversation always make a new session.
 - Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
   repeats it at most twice. After other server errors it makes up to 6 attempts in about 5 minutes. Then the bot tells you that
   the message may be missing.

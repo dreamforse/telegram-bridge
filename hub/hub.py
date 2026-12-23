@@ -421,7 +421,7 @@ def is_busy(s):
 
 
 MODELS = ["fable", "opus", "sonnet", "haiku"]
-EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultracode"]
+EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultracode"]        # ultracode goes together with any effort
 MODES = ["auto", "bypassPermissions", "acceptEdits", "plan", "manual"]
 WINDOWS = ["auto"] + ["%d00k" % n for n in range(1, 10)] + ["1m"]     # as in the /autocompact menu of Claude Code
 OPTIONS = {"model": MODELS, "effort": EFFORTS, "mode": MODES, "window": WINDOWS}
@@ -1444,7 +1444,7 @@ class Hub(Groups):
         rows = [(self.t("State"), self.state_name(r)), (self.t("Project"), os.path.basename(cwd.rstrip("\\/"))),
                 (self.t("Folder"), "`%s`" % cwd), (self.t("Branch"), m.get("branch") or "—"),
                 (self.t("Model"), opt("model", m.get("model"))),
-                (self.t("Effort"), opt("effort", (m.get("effort") or "?") + (" + ultracode" if m.get("ultra") else ""))),
+                (self.t("Effort"), opt("effort", (m.get("effort") or "?") + (" + ultracode" if m.get("ultra") else "")) + (" · ultracode → **%s**" % pend["ultra"] if pend.get("ultra") else "")),
                 (self.t("Permissions"), opt("mode", m.get("mode"))),
                 (self.t("Context"), self.t("%dk tokens") % round(m.get("context", 0) / 1000)),
                 (self.t(TITLE["window"]), opt("window", self.window_of(sid))),
@@ -2065,6 +2065,9 @@ class Hub(Groups):
         if g:
             return self.group_flags(g)
         m, saved = self.meta(sid), self.job(sid).get("respawnFlags") or []
+        if ln["opts"].get("ultra") == "off" and "ultracode" in saved:
+            i = saved.index("ultracode")
+            saved = saved[:i - 1] + saved[i + 1:]
         start, at, now, old = dict(zip(saved, saved[1:])), m.get("at") or {}, {}, {}
         for k in FLAG:                       # a copy also holds the history of the session before it
             if m.get(k):
@@ -2079,9 +2082,10 @@ class Hub(Groups):
 
     def keeps_ultra(self, sid, ln, flags):
         """Ultracode was switched on over the usual effort: the copy starts with that effort and gets ultracode after the start."""
-        m = self.meta(sid)
-        return bool(m.get("ultra") and (m.get("at") or {}).get("ultra", "") >= ln["since"] and "ultracode" not in flags
-                    and not ln["opts"].get("effort") and not self.group_of(ln["topic"]))
+        m, want = self.meta(sid), ln["opts"].get("ultra")
+        if "ultracode" in flags or self.group_of(ln["topic"]):
+            return False
+        return want == "on" if want else bool(m.get("ultra") and (m.get("at") or {}).get("ultra", "") >= ln["since"])
 
     def ultra_again(self, ln):
         try:
@@ -2326,7 +2330,7 @@ class Hub(Groups):
             offset = os.path.getsize(path) if path else 0
             if not self.keys(sid, "/effort ultracode"):
                 return False
-            ln["opts"].pop("effort", None)
+            ln["opts"].pop("ultra", None)
             on = False
             for _ in range(16):
                 with open(self.transcript(sid), "rb") as f:
@@ -2374,6 +2378,8 @@ class Hub(Groups):
                                                        "sessions, use the command outside topics."))
         if not val:
             kb = [[{"text": v, "callback_data": "opt:%d:%s:%s" % (topic or 0, key, v)}] for v in OPTIONS[key]]
+            if key == "effort" and ln:
+                kb.append([{"text": self.t("ultracode off"), "callback_data": "opt:%d:effort:ultracode-off" % topic}])
             if key == "window":
                 now = ln["opts"].get(key) or self.window_of(self.by_topic(topic)[0]) if ln else self.st["defaults"].get(key) or "auto"
                 kb = [[dict(b, text="✓ " + b["text"]) if b["text"] == now else b for (b,) in kb[i:j]] for i, j in ((0, 1), (1, 6), (6, 11))]
@@ -2390,10 +2396,16 @@ class Hub(Groups):
         val = {"bypass": "bypassPermissions", "default": "manual"}.get(val, val)
         if key == "window":
             val = window_size(val) or val.lower()
-        if val not in OPTIONS[key] and not (key == "window" and window_size(val)) and not (key == "model" and re.fullmatch(r"claude-[\w.-]+", val)):
+        if val not in OPTIONS[key] and not (ln and (key, val) == ("effort", "ultracode-off")) and not (key == "window" and window_size(val)) and not (key == "model" and re.fullmatch(r"claude-[\w.-]+", val)):
             return self.say(topic, self.t("I do not know \"%s\". Possible values: %s.") % (val, ", ".join(OPTIONS[key])))
-        if val == "ultracode" and ln and self.ultracode_live(topic):
-            return None
+        if val in ("ultracode", "ultracode-off") and ln:
+            if val == "ultracode" and self.ultracode_live(topic):
+                return None
+            with self.lock:
+                ln["opts"]["ultra"] = "off" if val == "ultracode-off" else "on"
+                self.save()
+            return self.say(topic, self.t("Ultracode will turn off with the next message.") if val == "ultracode-off" else
+                            self.t("⚡ Ultracode will turn on with the next message."))
         with self.lock:
             (ln["opts"] if ln else self.st["defaults"])[key] = val
             self.save()
@@ -2470,6 +2482,14 @@ class Hub(Groups):
                 ln.update(opts={}, since=stamp())        # the same session wakes up below with the new settings
                 self.save()
                 row = dict(row, pid=None)
+            elif not row.get("pid") and not g:       # ultracode lives in the process: a session that fell asleep has lost it
+                ultra = self.keeps_ultra(sid, ln, self.job(sid).get("respawnFlags") or [])
+            if ultra and not row.get("pid"):         # first the settings, then the message
+                self.launch("--resume", sid, "--bg", cwd=row.get("cwd"))
+                if self.alive(sid):
+                    self.live.pop(sid, None)
+                    self.ultra_again(ln)
+                    row = self.refresh().get(sid) or row
             if row.get("pid"):
                 if row.get("status") == "waiting":       # close the dialog, then talk
                     self.keys(sid, esc=True)
@@ -2507,7 +2527,6 @@ class Hub(Groups):
                     self.live.pop(sid, None)
                     self.draft(sid, ln, force=True)
                     self.save()
-                    ultra and self.alive(sid) and self.ultra_again(ln)
                     return True
                 self.log("deliver problem", sid[:8], out[:200])
                 if new:                  # a copy was started: remove our copy, try again
