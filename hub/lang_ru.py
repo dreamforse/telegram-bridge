@@ -556,6 +556,10 @@ TEXTS = {
     "Groups and their settings": "Группы и их настройки",
     "Card of the session or a summary of all": "Карточка сессии или сводка по всем",
     "Context size": "Размер контекста",
+    "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
+    "Any size: `/window 250k`":
+        "\n\nСейчас: **%s**. Когда переписка дорастает до этого размера, Claude Code её сжимает. Чем больше размер, тем больше "
+        "расход токенов. Любой размер: `/window 250k`",
     "Context size: 250k, 1m…": "Размер контекста: 250k, 1m…",
     "Reasoning effort": "Усилие рассуждений",
     "Permission mode": "Режим прав",

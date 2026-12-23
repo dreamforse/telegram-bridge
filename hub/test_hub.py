@@ -699,9 +699,56 @@ class T(unittest.TestCase):
             h.send(text="/window " + val)
             self.assertEqual(ln["opts"].get("window"), want)
         self.assertEqual(h.told().count("I do not know"), 2)
+        for start, chosen, want in (([], None, "✓ auto"), (["--autocompact", "1m"], None, "✓ 1m"), (["--autocompact", "1m"], "300k", "✓ 300k"),
+                                    (["--autocompact", "250k"], None, None)):
+            h.job = lambda sid: {"respawnFlags": start}
+            ln["opts"] = {"window": chosen} if chosen else {}
+            h.say, shown = (lambda *a, **k: shown.append(k["buttons"])), []
+            h.choose(7, "window", "")
+            keys = [b for row in shown[0] for b in row]
+            self.assertEqual([b["text"] for b in keys if "✓" in b["text"]], [want] if want else [])
+            self.assertEqual([b["callback_data"].split(":")[-1] for b in keys], hub.WINDOWS)
         self.assertEqual(hub.merge_flags(["-n", "x", "--autocompact", "250k", "--model", "opus"], {"window": "1m"}),
                          ["--model", "opus", "--autocompact", "1m"])
         self.assertEqual(hub.merge_flags(["--autocompact", "250k"], {"model": "opus"}), ["--model", "opus", "--autocompact", "250k"])
+
+    def test_window_changes_in_the_same_session(self):
+        import json
+        import tempfile
+        from unittest import mock
+        h = self.owner_hub()
+        link = dict(h.st["links"]["s"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hub.conf, "dot", lambda *a: os.path.join(tmp, *a)):
+            path = os.path.join(tmp, "jobs", "s", "state.json")
+            os.makedirs(os.path.dirname(path))
+            for job, opts, group, copied in (({"respawnFlags": ["-n", "x", "--autocompact", "1m", "--model", "opus"]}, {"window": "300k"}, None, False),
+                                             ({"respawnFlags": []}, {"window": "300k"}, None, False),
+                                             ({"respawnFlags": []}, {"window": "300k", "model": "opus"}, None, True),
+                                             ({"respawnFlags": []}, {"window": "300k"}, {"on": True}, True),
+                                             ({"respawnFlags": [], "sessionId": "other"}, {"window": "300k"}, None, True),
+                                             ({}, {"window": "300k"}, None, True)):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(job, f)
+                calls = []
+                h.deliver = hub.Hub.deliver.__get__(h)
+                ln = h.st["links"]["s"] = dict(link, sent=[])
+                ln["opts"], h.group_of = dict(opts), lambda topic: group
+                h.group_mislabelled = lambda sid: False
+                h.refresh = lambda: {"s": {"pid": 5, "status": "idle", "cwd": tmp}}
+                h.halt = lambda sid: calls.append("halt") or True
+                h.deliver_to_copy = lambda *a: calls.append("copy") or True
+                h.launch = lambda *a, **k: calls.append(a[:3]) or "backgrounded \u00b7 " + "s" * 8
+                h.draft = lambda *a, **k: None
+                with mock.patch.object(hub, "spawned_id", lambda out: "s"):
+                    self.assertTrue(h.deliver("s", "go on"))
+                self.assertEqual(calls, ["halt", "copy"] if copied else ["halt", ("--resume", "s", "--bg")], (job, opts))
+                with open(path, encoding="utf-8") as f:
+                    flags = json.load(f).get("respawnFlags")
+                if not copied:
+                    self.assertEqual((ln["opts"], flags[-2:], flags.count("--autocompact")), ({}, ["--autocompact", "300k"], 1))
+                    self.assertEqual(flags[:-2], [x for x in job["respawnFlags"] if x not in ("--autocompact", "1m")])
+                else:
+                    self.assertEqual(flags, job.get("respawnFlags"))
 
     def test_unreachable_service_is_reported_once(self):
         for state, want in (("reachable", 0), ("unreachable (connect EPERM)", 1)):

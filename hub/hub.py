@@ -422,7 +422,7 @@ def is_busy(s):
 MODELS = ["fable", "opus", "sonnet", "haiku"]
 EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultracode"]
 MODES = ["auto", "bypassPermissions", "acceptEdits", "plan", "manual"]
-WINDOWS = ["250k", "500k", "1m", "auto"]        # when Claude Code compacts the talk
+WINDOWS = ["auto"] + ["%d00k" % n for n in range(1, 10)] + ["1m"]     # as in the /autocompact menu of Claude Code
 OPTIONS = {"model": MODELS, "effort": EFFORTS, "mode": MODES, "window": WINDOWS}
 FLAG = {"model": "--model", "effort": "--effort", "mode": "--permission-mode", "window": "--autocompact"}
 TITLE = {"model": N("Model"), "effort": N("Effort"), "mode": N("Permissions"), "window": N("Context size")}
@@ -1270,7 +1270,8 @@ class Hub(Groups):
     def job(sid):
         """Extra details; not a stable interface, so everything read here is optional."""
         try:
-            return json.load(open(conf.dot("jobs", sid[:8], "state.json"), encoding="utf-8"))
+            with open(conf.dot("jobs", sid[:8], "state.json"), encoding="utf-8") as f:
+                return json.load(f)
         except (OSError, ValueError):
             return {}
 
@@ -1323,7 +1324,7 @@ class Hub(Groups):
 
     def card_text(self, sid, ln):
         r, m, pend = self.sessions.get(sid) or {}, self.meta(sid), ln["opts"]
-        cwd, start = r.get("cwd") or "?", self.job(sid).get("respawnFlags") or []
+        cwd = r.get("cwd") or "?"
 
         def opt(key, now):
             now = str(now or "?")
@@ -1334,7 +1335,7 @@ class Hub(Groups):
                 (self.t("Effort"), opt("effort", (m.get("effort") or "?") + (" + ultracode" if m.get("ultra") else ""))),
                 (self.t("Permissions"), opt("mode", m.get("mode"))),
                 (self.t("Context"), self.t("%dk tokens") % round(m.get("context", 0) / 1000)),
-                (self.t(TITLE["window"]), opt("window", dict(zip(start, start[1:])).get("--autocompact") or "auto")),
+                (self.t(TITLE["window"]), opt("window", self.window_of(sid))),
                 ("ID", "`%s`" % sid[:8])]
         head = "**%s**" % (r.get("name") or ln["name"] or sid[:8])
         doing = redact(" ".join(str(self.job(sid).get("detail") or "").split()))[:200].replace("|", "/")
@@ -2102,6 +2103,32 @@ class Hub(Groups):
                      if on else self.t("⚡ I have sent the ultracode command, it will turn on after the current turn."))
             return True
 
+    def set_window(self, sid, val):
+        """Write the size into the start flags of a stopped session: it keeps its id and folder, no copy is needed.
+        The file belongs to Claude Code. If it looks different one day, a copy is made as for the other settings."""
+        path = conf.dot("jobs", sid[:8], "state.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                job = json.load(f)
+            flags = job.get("respawnFlags")
+            if job.get("sessionId", sid) != sid or not isinstance(flags, list):
+                return False
+            if "--autocompact" in flags:
+                i = flags.index("--autocompact")
+                del flags[i:i + 2]
+            flags += ["--autocompact", val]
+            with open(path + ".hub", "w", encoding="utf-8") as f:
+                json.dump(job, f, ensure_ascii=False, indent=2)
+            os.replace(path + ".hub", path)
+        except (OSError, ValueError, AttributeError) as e:
+            self.log("window", sid[:8], type(e).__name__)
+            return False
+        return self.window_of(sid) == val
+
+    def window_of(self, sid):
+        flags = self.job(sid).get("respawnFlags") or []
+        return dict(zip(flags, flags[1:])).get("--autocompact") or "auto"
+
     def choose(self, topic, key, val):
         """/model, /effort, /mode: for the session of the topic, or defaults for new ones."""
         _, ln = self.by_topic(topic) if topic else (None, None)
@@ -2112,6 +2139,12 @@ class Hub(Groups):
                                                        "sessions, use the command outside topics."))
         if not val:
             kb = [[{"text": v, "callback_data": "opt:%d:%s:%s" % (topic or 0, key, v)}] for v in OPTIONS[key]]
+            if key == "window":
+                now = ln["opts"].get(key) or self.window_of(self.by_topic(topic)[0]) if ln else self.st["defaults"].get(key) or "auto"
+                kb = [[dict(b, text="✓ " + b["text"]) if b["text"] == now else b for (b,) in kb[i:j]] for i, j in ((0, 1), (1, 6), (6, 11))]
+                return self.say(topic, (self.t("%s for this session:") if ln else self.t("%s for new sessions:")) % self.t(TITLE[key]) + self.t(
+                    "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
+                    "Any size: `/window 250k`") % now, buttons=kb)
             return self.say(topic, (self.t("%s for this session:") if ln else self.t("%s for new sessions:")) % self.t(TITLE[key]), buttons=kb)
         if (key, val) == ("mode", "off"):    # /bypass off: back to the configured mode
             val = self.mode if self.mode != "bypassPermissions" else "auto"
@@ -2192,7 +2225,11 @@ class Hub(Groups):
             if (ln["opts"] or g and self.group_mislabelled(sid)) and not self.background_tasks(sid) and not is_busy(row):
                 if row.get("pid") and not self.halt(sid):
                     return False
-                return self.deliver_to_copy(sid, ln, row, text)
+                if g or set(ln["opts"]) != {"window"} or not self.set_window(sid, ln["opts"]["window"]):
+                    return self.deliver_to_copy(sid, ln, row, text)
+                ln["opts"] = {}              # the same session wakes up below with the new size
+                self.save()
+                row = dict(row, pid=None)
             if row.get("pid"):
                 if row.get("status") == "waiting":       # close the dialog, then talk
                     self.keys(sid, esc=True)
