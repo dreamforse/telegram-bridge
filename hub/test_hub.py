@@ -830,6 +830,75 @@ class T(unittest.TestCase):
             self.assertEqual(send.send("a.csv", "", "s", 1)[0], "not sent")          # no hub
             self.assertIn("folder", hub.why_not_send(tmp)[1])
 
+    PLAN = "\n".join(("old text", "▔" * 60, "   Ready to code?", "  " + "╌" * 50, "   1. Do it", "  " + "╌" * 50, "  " + "─" * 50, "   Would you like to proceed?",
+                      "   ❯ 1. Yes, and use auto mode", "     2. Yes, manually approve edits", "     3. Tell Claude what to change", "─" * 50 + " name ─"))
+
+    def test_dialog_on_the_screen(self):
+        text, options, at = hub.dialog(self.PLAN.replace("   1. Do it", "   Do it"))
+        self.assertEqual((options, at), (["Yes, and use auto mode", "Yes, manually approve edits", "Tell Claude what to change"], 1))
+        self.assertIn("Do it", text)
+        self.assertNotRegex(text, "old text|name|╌|─")
+        self.assertEqual(hub.dialog("text\n❯ \n" + "─" * 50), ("", [], None))
+
+    def console_hub(self, screens):
+        """h.keys_sent collects what is pressed; an arrow moves to the next screen."""
+        h, at = self.owner_hub(), [0]
+        h.pressed = []
+
+        class C:
+            __enter__, __exit__ = lambda c: c, lambda c, *a: None
+            text = lambda c: screens[at[0]]
+            wait = lambda c, test, sec: bool(test(c.text()))
+
+            def press(c, key):
+                h.pressed.append(key)
+                at[0] = min(at[0] + 1, len(screens) - 1)
+        h.console = lambda sid, rows=200: C()
+        return h
+
+    def test_plan_is_approved_with_its_own_answers(self):
+        first = self.PLAN.replace("   1. Do it", "   Do it")
+        second = first.replace("❯ 1.", "  1.").replace("  2. Yes", "❯ 2. Yes")
+        h = self.console_hub([first, second, second])
+        ln = h.st["links"]["s"]
+        h.need = lambda sid, row: ("approve plan", "k")
+        h.ask_choice("s", ln, "approve plan", "k")
+        box = h.st["outbox"][-1]
+        self.assertIn("Do it", box["md"])
+        data = [b["callback_data"] for row in box["kb"] for b in row]
+        self.assertEqual([x.split(":")[0] for x in data], ["pick", "pick", "deny"])
+        n = str(ln["perm"]["n"])
+        h.pick(7, "1", 2)
+        self.assertEqual(h.pressed, [])                      # a button of another request
+        h.pick(7, n, 2)
+        self.assertEqual((h.pressed, ln["perm"]), (["\x1b[B", "\r"], None))
+        h = self.console_hub([first, second.replace("manually approve edits", "run everything")])
+        ln = h.st["links"]["s"]
+        h.need = lambda sid, row: ("approve plan", "k")
+        h.ask_choice("s", ln, "approve plan", "k")
+        h.pick(7, str(ln["perm"]["n"]), 2)
+        self.assertNotIn("\r", h.pressed)                    # the answers have changed on the screen
+
+    def test_windows_are_closed(self):
+        h = self.console_hub(["▔" * 40 + "\n  Version: 2\n" + "─" * 40, ""])
+        ln, row = h.st["links"]["s"], h.rows["s"]
+        opened = {"status": "waiting", "waitingFor": "dialog open"}
+        press = lambda: (row.update(opened), h.sync())
+        h.refresh = lambda: h.__dict__.update(sessions=h.rows) or (h.pressed and row.update(status="idle", waitingFor=None)) or h.rows
+        ln["window"] = ["/status", hub.time.time()]
+        press()
+        self.assertEqual((h.pressed, ln["window"], row["status"]), (["\x1b"], None, "idle"))
+        self.assertIn("Version: 2", h.told())
+        h.pressed.clear()
+        press()                                              # opened by somebody on the computer: only a question, after a minute
+        self.assertEqual((h.pressed, "A window is open" in h.told()), ([], False))
+        ln["window_at"] -= 100
+        press()
+        press()
+        self.assertEqual((h.pressed, h.told().count("A window is open")), ([], 1))
+        h.on_callback({"id": "1", "from": {"id": 1}, "data": "win:7", "message": {"chat": {"id": 1}}})
+        self.assertEqual(h.pressed, ["\x1b"])
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]

@@ -666,6 +666,23 @@ def why_not_send(path):
     return real, None
 
 
+def dialog(screen):
+    """The open window of Claude Code: the lines under the last thick rule. -> (text, numbered options, option with the cursor)"""
+    lines = re.split(r"▔{20,}", screen)[-1].split("\n") if "▔" * 20 in screen else []
+    body, options, cursor = [], [], None
+    for x in lines:
+        if x.startswith("─" * 20):           # the input box; a rule inside the window is indented
+            break
+        if re.fullmatch(r"\s*[─╌]{20,}\s*", x):
+            continue
+        m = re.match(r"\s*(❯)?\s*(\d)\.\s+(\S.*?)\s*$", x)
+        if m and int(m[2]) == len(options) + 1:
+            options.append(m[3])
+            cursor = len(options) if m[1] else cursor
+        body.append(x.rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(body)).strip("\n"), options, cursor
+
+
 def no_buttons(text):
     """Telegram draws a live button from a tag in the text. An answer that repeats a hostile file must not get one: a press
     of the owner would be a command. The buttons of the hub itself never stand in the text."""
@@ -1531,6 +1548,76 @@ class Hub(Groups):
         ids = "\n".join([what, text] + [str(x) for x in open_tools(self.tail(sid))])       # the same text can be asked twice
         return text, hashlib.sha256(ids.encode("utf-8", "replace")).hexdigest()[:16]
 
+    def ask_choice(self, sid, ln, need, key):
+        """A request with answers of its own, such as the approval of a plan: its text and options are on the screen only."""
+        with self.console(sid) as c:
+            c.wait(lambda t: dialog(t)[1], 10)
+            text, options, _ = dialog(c.text())
+        yes = [(i, x) for i, x in enumerate(options, 1) if x.startswith("Yes")]
+        if not yes:
+            return self.ask_permission(ln, need, key)
+        p = ln["perm"] = {"n": int(time.time() * 10), "key": key, "msg": None, "options": options,
+                          "text": self.t("🔐 The session asks for a decision:\n\n") + fence(self.t, text)}
+        self.say(ln["topic"], p["text"], perm=p["n"], buttons=[
+            [{"text": ("✅ " + x)[:120], "callback_data": "pick:%d:%d:%d" % (ln["topic"], p["n"], i)}] for i, x in yes] + [
+            [{"text": self.t("Deny"), "callback_data": "deny:%d:%d" % (ln["topic"], p["n"])}]])
+
+    def pick(self, topic, n, i):
+        """Press the option of the open request that the owner has chosen by its text."""
+        with self.lock:
+            sid, ln = self.by_topic(topic)
+            p = ln and ln.get("perm")
+            open_now = lambda: self.need(sid, self.refresh().get(sid) or {})[1] == p["key"]
+            if not p or str(p["n"]) != n or not p.get("options") or not open_now():
+                return self.say(topic if ln else None, self.t("This request is out of date."), silent=True)
+            with self.console(sid) as c:
+                ok = c.wait(lambda t: dialog(t)[1] == p["options"], 10)
+                for _ in range(len(p["options"])):
+                    at = dialog(c.text())[2]
+                    if not ok or not at or at == i:
+                        break
+                    c.press("\x1b[B" if at < i else "\x1b[A")
+                _, options, at = dialog(c.text())
+                ok = ok and options == p["options"] and at == i and open_now()
+                if ok:
+                    c.press("\r")
+            if not ok:
+                return self.say(topic, self.t("⚠️ Could not find the button on the screen. Allow it on the computer: `claude attach %s`") % sid[:8],
+                                silent=True)
+            self.close_permission(ln, "✅ " + p["options"][i - 1])
+            self.save()
+
+    def close_window(self, sid, ln, cmd=None):
+        """A window such as /status hides the input line and the requests of the session. Show it in the chat and close it."""
+        with self.console(sid) as c:
+            c.wait(lambda t: dialog(t)[0], 6)
+            text = dialog(c.text())[0]
+            for _ in range(4):
+                if (self.refresh().get(sid) or {}).get("waitingFor") != "dialog open":
+                    break
+                c.press("\x1b")
+        done = (self.refresh().get(sid) or {}).get("waitingFor") != "dialog open"
+        ln["window"] = ln["window_at"] = None
+        self.say(ln["topic"], "%s\n\n%s" % (("`%s`" % cmd if cmd else self.t("The window on the computer")) + (
+            "" if done else self.t(" — ⚠️ could not close the window, press Esc on the computer.")), fence(self.t, text)), silent=True)
+        self.save()
+
+    def watch_window(self, sid, ln, r):
+        """Close the windows that our own commands have opened; ask about those that somebody has opened on the computer."""
+        if r.get("waitingFor") != "dialog open":
+            if ln.get("window_at"):
+                ln["window_at"] = None
+            return
+        cmd, at = ln.get("window") or (None, 0)
+        if cmd and time.time() - at < 900:
+            return self.close_window(sid, ln, cmd)
+        if not ln.get("window_at"):
+            ln["window_at"] = time.time()
+        elif ln["window_at"] > 0 and time.time() - ln["window_at"] > 60:
+            ln["window_at"] = -1
+            self.say(ln["topic"], self.t("🪟 A window is open in this session on the computer. Until it is closed, the session cannot ask you anything."),
+                     buttons=[[{"text": self.t("Show and close it"), "callback_data": "win:%d" % ln["topic"]}]])
+
     def ask_permission(self, ln, need, key):
         p = ln["perm"] = {"n": int(time.time()), "key": key, "msg": None, "text": self.t("🔐 The session asks for permission:\n\n") + fence(self.t, need)}
         cb = lambda act: "%s:%d:%d" % (act, ln["topic"], p["n"])
@@ -1585,6 +1672,12 @@ class Hub(Groups):
             if ok:
                 c.press("\r")
         if not ok:
+            need, now = self.need(sid, self.refresh().get(sid) or {})
+            if need and now == key:          # the answers are different: show them
+                self.close_permission(ln, self.t("This request has other answers, choose below."))
+                self.ask_choice(sid, ln, need, key)
+                if (ln["perm"] or {}).get("options"):
+                    return self.save()
             return self.say(ln["topic"], self.t("⚠️ Could not find the button on the screen. Allow it on the computer: `claude attach %s`") % sid[:8],
                             silent=True)
         self.close_permission(ln, self.t("✅ Allowed once."))
@@ -2328,6 +2421,7 @@ class Hub(Groups):
         """-> True, False (try again) or UNSURE."""
         with self.lock:
             ln, row, ultra = self.st["links"][sid], self.refresh().get(sid) or {}, False
+            ln["window"] = [text.split()[0], time.time()] if text.startswith("/") else None      # it may open a window, also later
             g = self.group_of(ln["topic"])
             if g and not row.get("cwd"):
                 row = dict(row, name=ln["name"], cwd=self.group_cwd(str(self.st["places"][str(ln["topic"])]["chat"]), g))
@@ -2394,9 +2488,7 @@ class Hub(Groups):
         if text.startswith("/"):
             time.sleep(1)
             if self.refresh().get(sid, {}).get("waitingFor") == "dialog open":
-                self.keys(sid, esc=True)
-                return self.say(ln["topic"], self.t("The command `%s` opens a window that works only on the computer. I have closed the window.") %
-                                text.split()[0])
+                return self.close_window(sid, ln, text.split()[0])
         if not self.landed(sid, text, offset):
             self.log("no trace of the message", sid[:8])
             not g and self.say(ln["topic"], self.t("⏳ I have sent the command, the answer will come when the session runs it.")
@@ -2917,6 +3009,15 @@ class Hub(Groups):
                     time.sleep(wait)         # many new topics at once: Telegram asks to slow down
                     self.adopt(sid, silent=True)
             return
+        if act == "pick":
+            topic, n, i = rest.split(":")
+            return self.pick(int(topic), n, int(i))
+        if act == "win":
+            with self.lock:
+                sid, ln = self.by_topic(int(rest))
+                if sid and (self.refresh().get(sid) or {}).get("waitingFor") == "dialog open":
+                    return self.close_window(sid, ln)
+            return self.say(None, self.t("This request is out of date."), silent=True)
         if act in ("once", "grant", "deny"):
             topic, _, n = rest.rpartition(":")
             if topic:
@@ -3194,6 +3295,7 @@ class Hub(Groups):
                     self.log("group session waits", sid[:8], r.get("waitingFor"))
                     self.keys(sid, esc=True)         # a guest must never open or answer a dialog
                     continue
+                self.watch_window(sid, ln, r)
                 tid, qs = open_questions(self.tail(sid)) if waiting else (None, None)
                 late = tid and tid == ln.get("answered") and ln["queue"]          # our answer is still on its way
                 if ln["ask"] and ln["ask"]["id"] != tid:
@@ -3205,7 +3307,9 @@ class Hub(Groups):
                 if (ln.get("perm") or {}).get("key") != key:
                     self.close_permission(ln)
                 if need and key != ln["asked"]:
-                    if r.get("waitingFor") == "permission prompt":
+                    if need == "approve plan":
+                        self.ask_choice(sid, ln, need, key)
+                    elif r.get("waitingFor") == "permission prompt":
                         self.ask_permission(ln, need, key)
                     else:
                         self.say(ln["topic"], self.t("❓ The session is waiting for an answer:\n\n%s\n\nReply with a message.") % fence(self.t, need))

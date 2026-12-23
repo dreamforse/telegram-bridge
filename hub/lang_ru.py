@@ -406,8 +406,13 @@ TEXTS = {
     "from the next message": "со следующего сообщения",
     "from the next message in this topic": "со следующего сообщения в этой теме",
     "for new sessions": "для новых сессий",
-    "The command `%s` opens a window that works only on the computer. I have closed the window.":
-        "Команда `%s` открывает окно, оно работает только на компьютере. Окно я закрыл.",
+    "🔐 The session asks for a decision:\n\n": "🔐 Сессия просит решение:\n\n",
+    "The window on the computer": "Окно на компьютере",
+    " — ⚠️ could not close the window, press Esc on the computer.": " — ⚠️ окно закрыть не вышло, нажми Esc на компьютере.",
+    "🪟 A window is open in this session on the computer. Until it is closed, the session cannot ask you anything.":
+        "🪟 В этой сессии на компьютере открыто окно. Пока оно открыто, сессия не может ничего спросить.",
+    "Show and close it": "Показать и закрыть",
+    "This request has other answers, choose below.": "У этого запроса другие ответы, выбери ниже.",
     "⏳ I have sent the command, the answer will come when the session runs it.":
         "⏳ Команду передал, ответ придёт, когда сессия её выполнит.",
     "⚠️ I typed the message into the session, but I do not see it in the log. Check it on the computer before you send it again.":
