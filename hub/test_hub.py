@@ -899,6 +899,20 @@ class T(unittest.TestCase):
         h.on_callback({"id": "1", "from": {"id": 1}, "data": "win:7", "message": {"chat": {"id": 1}}})
         self.assertEqual(h.pressed, ["\x1b"])
 
+    def test_queue_does_not_wait_for_the_end_of_a_long_turn(self):
+        h = self.owner_hub()
+        ln = h.st["links"]["s"]
+        h.rows["s"].update(status="busy", pid=5)
+        h.ok = False
+        h.send(text="more")
+        h.sync()
+        h.ok = True
+        h.sync()
+        self.assertEqual(h.got, [])                          # the pause after the failure
+        ln["retry"]["at"] = 0
+        h.sync()
+        self.assertEqual((h.got, ln["queue"]), (["more"], []))
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]

@@ -2554,6 +2554,11 @@ class Hub(Groups):
             self.save()
             return True
 
+    def push_again(self, sid, ln):
+        t = ln.get("retry") or {"n": 0, "at": 0}
+        if ln["queue"] and t["n"] < RETRIES and t["at"] <= time.time():
+            self.push(sid, ln)
+
     def give_up(self, sid, ln):
         g, cwd = self.group_of(ln["topic"]), (self.sessions.get(sid) or {}).get("cwd")
         self.say(None if g else ln["topic"], self.t("⚠️ I cannot deliver to the session %s and have stopped trying. Messages waiting: %d.%s\n\n%s") % (
@@ -3289,6 +3294,8 @@ class Hub(Groups):
                     ln["asked"] = None
                     self.close_permission(ln)
                     self.draft(sid, ln)
+                    if ln["queue"] and not self.group_of(ln["topic"]):       # a turn can take hours: do not wait for its end
+                        self.push_again(sid, ln)
                     continue
                 waiting = r.get("status") == "waiting"
                 if waiting and self.group_of(ln["topic"]):
@@ -3316,9 +3323,7 @@ class Hub(Groups):
                 ln["asked"] = key
                 if waiting and not late:
                     continue                 # queued text must not close an open dialog
-                t = ln.get("retry") or {"n": 0, "at": 0}
-                if ln["queue"] and t["n"] < RETRIES and t["at"] <= time.time():
-                    self.push(sid, ln)
+                self.push_again(sid, ln)
             self.save()
 
     def clean(self):
