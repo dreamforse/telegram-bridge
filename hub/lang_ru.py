@@ -429,6 +429,15 @@ TEXTS = {
     "The queue is already empty.": "Очередь уже пуста.",
     "Removed from the queue: %d.": "Снял с очереди: %d.",
     "Delivered.": "Передал.",
+    "⚠️ Little space left on the disk %s: **%.1f GB**. If it runs out, sessions and the bot cannot save their work.":
+        "⚠️ На диске %s мало места: **%.1f ГБ**. Если оно кончится, сессии и бот не смогут сохранять работу.",
+    "\n\nThe largest temporary file of Claude Code is %.1f GB: `%s`": "\n\nСамый большой временный файл Claude Code — %.1f ГБ: `%s`",
+    "⚠️ The background service of Claude Code does not answer, so I cannot reach any session. Your message waits in the queue. "
+    "This happens when Claude was started as administrator: close it there, end the service and run `claude agents` in an "
+    "ordinary terminal.":
+        "⚠️ Фоновая служба Claude Code не отвечает, поэтому я не могу связаться с сессиями. Сообщение ждёт в очереди. "
+        "Так бывает, когда Claude запустили от администратора: закрой его там, заверши службу и выполни `claude agents` в "
+        "обычном терминале.",
     "🕓 Still could not deliver it. I will keep trying.": "🕓 Снова не вышло передать. Буду пробовать дальше.",
     "⚠️ While I was preparing the message, the session was disconnected. The message is not delivered.":
         "⚠️ Пока я готовил сообщение, сессию отвязали. Сообщение не передано.",

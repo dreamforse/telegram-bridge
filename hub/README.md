@@ -19,7 +19,7 @@ see the [main page](../README.md).
 | `/diff`, `/diff git` | Changes made by the session, or changes in the Git working tree |
 | `/rewind` (or `/undo`) | Return the conversation, the files or both to the moment before a message |
 | `/btw question` | Side question. The session does not stop and does not remember it |
-| `/usage` (or `/cost`) | Plan limits. Warnings at 80% and 95% come by themselves |
+| `/usage` (or `/cost`) | Plan limits. Warnings at 80% and 95% come by themselves, as does a warning when a disk has less than 5 GB left |
 | `/icon` | Topics layout: your own icon of the topic. ⚡ (working) and ❓ (waiting for you) appear automatically |
 | `/groups` | Groups and their settings |
 | `/stop` | Stop the current turn, like Esc, and clear the queue of the session |

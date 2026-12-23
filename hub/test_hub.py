@@ -689,6 +689,35 @@ class T(unittest.TestCase):
     def msg(n=5, thread=7, **k):
         return dict({"message_id": n, "chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "message_thread_id": thread, "date": 1}, **k)
 
+    def test_unreachable_service_is_reported_once(self):
+        for state, want in (("reachable", 0), ("unreachable (connect EPERM)", 1)):
+            h = self.owner_hub()
+            h.launch, h.ok = lambda *a, **k: "  control.sock: " + state, False
+            h.send(text="do it")
+            for _ in range(4):
+                h.st["links"]["s"]["retry"]["at"] = 0
+                h.sync()
+            self.assertEqual(h.told().count("service of Claude Code does not answer"), want)
+
+    def test_disk_warning(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        h, gb, seen = self.owner_hub(), 2 ** 30, []
+        with tempfile.TemporaryDirectory() as tmp:
+            h.base = tmp
+            os.makedirs(os.path.join(tmp, "claude", "x"))
+            open(os.path.join(tmp, "claude", "x", "big.output"), "w").close()
+            with mock.patch.object(hub.tempfile, "gettempdir", lambda: tmp), mock.patch.object(hub, "size_of", lambda p: 35 * gb):
+                for free in (50, 4.9, 4, 5.5, 4.5, 0.5, 0.4, 3, 0.6, 20, 4):
+                    n = len(h.st["outbox"])
+                    with mock.patch.object(hub.shutil, "disk_usage", lambda p: SimpleNamespace(free=free * gb)):
+                        h.disk()
+                    seen.append(len(h.st["outbox"]) - n)
+        self.assertEqual(seen, [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+        self.assertIn("4.9 GB", h.st["outbox"][-3]["md"])
+        self.assertIn("big.output", h.told())
+
     def test_failed_delivery_stays_in_queue(self):
         h = self.owner_hub()
         ln = h.st["links"]["s"]

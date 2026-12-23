@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -58,6 +59,7 @@ KEEP_DAYS = 30            # downloaded files and copies made before a rewind
 LOG_BYTES = 2_000_000
 GROUP_SESSION = N("⚠️ This is a session of a group: the members see its answers. I do not connect it to the private chat.")
 FORK = N(" · fork")        # at the end of a session name
+DISK_GB = (1, 5)          # warn when less is free
 RETRIES = 8               # attempts to deliver a queued text, about 15 minutes in all
 UNSURE = "unsure"         # result of a delivery: the text may be running already, the owner is told and it is not sent again
 JOIN_S = 1.5              # parts of an album or of a long text arrive one after another
@@ -627,6 +629,13 @@ class Console:
         return True
 
 
+def size_of(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def spawned_id(out):
     m = re.search(r"backgrounded\s+\S+\s+([0-9a-f]{8})", out)
     return m.group(1) if m else None
@@ -694,6 +703,7 @@ class Hub(Groups):
         self.agents = {}                     # sessionId -> running_agents()
         self.asides = set()                  # sessions with an open /btw window
         self.usage_at = 0
+        self.disk_at, self.disk_low = 0, {}     # drive -> the last limit (GB) the owner was told about
         self.username = None
         self.said = None                     # the last line in the console
         self.metas = {}         # sessionId -> (transcript size, parsed details)
@@ -2275,6 +2285,11 @@ class Hub(Groups):
                 ln["queue"] = q
                 tries = (ln.get("retry") or {}).get("n", 0) + 1
                 ln["retry"] = {"n": tries, "at": time.time() + min(300, 5 * 2 ** tries)}
+                if tries == 2 and re.search(r"control\S*:\s*unreachable", self.launch("daemon", "status", timeout=20)):
+                    self.say(None if g else ln["topic"], self.t(
+                        "⚠️ The background service of Claude Code does not answer, so I cannot reach any session. Your message waits in the queue. "
+                        "This happens when Claude was started as administrator: close it there, end the service and run `claude agents` in an "
+                        "ordinary terminal."))
                 if tries == RETRIES:
                     self.give_up(sid, ln)
                 self.save()
@@ -3055,12 +3070,35 @@ class Hub(Groups):
                 if self is HUBS[0] and time.time() - self.usage_at > 1800:
                     self.usage_at = time.time()
                     self.spawn(self.usage, alert=True)
+                if self is HUBS[0] and time.time() - self.disk_at > 300:
+                    self.disk_at = time.time()
+                    self.spawn(self.disk)
                 if time.time() - self.clean_at > 86400:
                     self.clean_at = time.time()
                     self.clean()
             except Exception as e:
                 self.log("sync", type(e).__name__, str(e)[:200])
             time.sleep(SYNC_S)
+
+    def disk(self):
+        """Warn once below each limit: on a full disk neither the hub nor the sessions can save anything."""
+        temp = os.path.join(tempfile.gettempdir(), "claude")         # output of background commands
+        for path in {os.path.splitdrive(os.path.abspath(p))[0] or "/": p for p in (tempfile.gettempdir(), self.base)}.values():
+            drive = os.path.splitdrive(os.path.abspath(path))[0] or "/"
+            free = shutil.disk_usage(path).free / 2 ** 30
+            low = next((x for x in DISK_GB if free < x), None)
+            told = self.disk_low.get(drive)
+            if low is None:
+                if free > DISK_GB[-1] + 1:           # not again and again around the limit
+                    self.disk_low.pop(drive, None)
+                continue
+            if told is not None and low >= told:
+                continue
+            self.disk_low[drive] = low
+            big = max(((size_of(os.path.join(d, f)), os.path.join(d, f)) for d, _, fs in os.walk(temp) for f in fs), default=(0, ""))
+            self.say(None, self.t("⚠️ Little space left on the disk %s: **%.1f GB**. If it runs out, sessions and the bot cannot save their work.") % (
+                drive, free) + (self.t("\n\nThe largest temporary file of Claude Code is %.1f GB: `%s`") % (big[0] / 2 ** 30, big[1])
+                                if big[0] > 2 ** 30 else ""))
 
     def check(self):
         """Tell the owner what will not work, in words. The first bot checks Claude Code for all."""
