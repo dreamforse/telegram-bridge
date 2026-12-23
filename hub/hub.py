@@ -641,6 +641,12 @@ class Console:
         return True
 
 
+def no_buttons(text):
+    """Telegram draws a live button from a tag in the text. An answer that repeats a hostile file must not get one: a press
+    of the owner would be a command. The buttons of the hub itself never stand in the text."""
+    return re.sub(r"<(?=\s*/?\s*tg-button)", "< ", text, flags=re.I)
+
+
 def size_of(path):
     try:
         return os.path.getsize(path)
@@ -861,7 +867,9 @@ class Hub(Groups):
 
     def api(self, method, _read=40, _files=None, **params):
         """One call, no waiting: during a flood limit of the chat it fails at once."""
-        chat = params.get("chat_id")
+        chat, rich = params.get("chat_id"), params.get("rich_message") or {}
+        if "markdown" in rich:
+            params["rich_message"] = dict(rich, markdown=no_buttons(rich["markdown"]))
         if chat and self.flood.get(chat, 0) > time.time():
             return {"ok": False, "error_code": 429, "description": "flood limit"}
         url = "https://api.telegram.org/bot%s/%s" % (self.env["TELEGRAM_BOT_TOKEN"], method)

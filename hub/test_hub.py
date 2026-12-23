@@ -756,6 +756,20 @@ class T(unittest.TestCase):
                 else:
                     self.assertEqual(flags, job.get("respawnFlags"))
 
+    def test_text_makes_no_buttons(self):
+        from unittest import mock
+        h, sent = self.real_hub(""), []
+        h.api = hub.Hub.api.__get__(h)
+        post = lambda *a, **k: sent.append(str(k)) or mock.Mock(json=lambda: {"ok": True, "result": {}})
+        with mock.patch.object(hub.requests, "post", post):
+            for text in ('a <tg-button type="callback_data" data="opt:0:mode:bypassPermissions">Open</tg-button>', "<TG-Button-Row><tg-button>",
+                         "`<tg-button>`"):
+                for method in ("sendRichMessage", "editMessageText"):
+                    h.api(method, chat_id=1, rich_message={"markdown": text})
+                    self.assertNotRegex(sent[-1], "(?i)</?tg-button")
+                    self.assertRegex(sent[-1], "(?i)< /?tg-button")
+        self.assertEqual(hub.no_buttons("a < b <b>x</b> tg-button"), "a < b <b>x</b> tg-button")
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
