@@ -13,7 +13,7 @@ see the [main page](../README.md).
 | `/chats`, `/new [text]` | One-chat layout: choose a session, start a new one |
 | `/info` | Card of the session, or a summary of all sessions |
 | `/model`, `/effort`, `/mode` | Settings of this session. Outside topics, or right after `/new` in one chat: settings for new sessions |
-| `/window 250k` | Context size at which Claude Code compacts the talk: from `100k` to `1m`, or `auto`. For this session only. The session restarts in place, without a copy |
+| `/window 250k` | Context size at which Claude Code compacts the talk: from `100k` to `1m`, or `auto`. For this session only |
 | `/bypass`, `/bypass off` | Full access without questions, and back to `HUB_PERMISSION_MODE` |
 | `/rename name` | Rename the session. In the topics layout you can also rename the topic |
 | `/fork [text]` | New session with the same memory |
@@ -145,10 +145,12 @@ What limits a group session:
 - State of the sessions: `claude agents --json --all`. Texts: the transcripts `~/.claude/projects/*/<id>.jsonl`.
 - The hub types a message into the live session through `claude attach` in a Windows pseudo console (ConPTY), so timers and
   background tasks go on. Stop is Esc. A closed session is started again with `--resume`.
-- Claude Code fixes the model, effort and permission mode when a session starts. To change them, the hub continues the
-  conversation in a copy, moves the topic to it and removes the old session from the list. Its transcript stays on disk.
-  `/effort ultracode` is switched on in the live session, without a copy. If the start of the copy is not confirmed, the hub
-  tells you and does not send the message again, because it may already be running.
+- Claude Code fixes the model, effort and permission mode when a session starts. To change them, the hub waits
+  until the session is idle, stops it, writes the new start options into its job file and starts the same session again: the
+  id, memory and working folder stay. The job file is internal to Claude Code. If it cannot be used, and always in groups, the
+  hub continues the conversation in a copy, moves the topic to it and removes the old session from the list. If the start of
+  the copy is not confirmed, the hub tells you and does not send the message again, because it may already be running.
+  `/effort ultracode` is switched on in the live session. `/fork` and a rewind of the conversation always make a new session.
 - Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
   repeats it at most twice. After other server errors it makes up to 6 attempts in about 5 minutes. Then the bot tells you that
   the message may be missing.

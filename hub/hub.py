@@ -2103,27 +2103,25 @@ class Hub(Groups):
                      if on else self.t("⚡ I have sent the ultracode command, it will turn on after the current turn."))
             return True
 
-    def set_window(self, sid, val):
-        """Write the size into the start flags of a stopped session: it keeps its id and folder, no copy is needed.
-        The file belongs to Claude Code. If it looks different one day, a copy is made as for the other settings."""
+    def set_flags(self, sid, flags):
+        """Write new start flags into a stopped session: it keeps its id and folder, no copy is needed.
+        The file belongs to Claude Code. If it looks different one day, a copy is made instead."""
         path = conf.dot("jobs", sid[:8], "state.json")
         try:
             with open(path, encoding="utf-8") as f:
                 job = json.load(f)
-            flags = job.get("respawnFlags")
-            if job.get("sessionId", sid) != sid or not isinstance(flags, list):
+            old = job.get("respawnFlags")
+            if job.get("sessionId", sid) != sid or not isinstance(old, list):
                 return False
-            if "--autocompact" in flags:
-                i = flags.index("--autocompact")
-                del flags[i:i + 2]
-            flags += ["--autocompact", val]
+            name = next((old[i:i + 2] for i, x in enumerate(old[:-1]) if x in ("-n", "--name")), [])
+            job["respawnFlags"] = name + flags
             with open(path + ".hub", "w", encoding="utf-8") as f:
                 json.dump(job, f, ensure_ascii=False, indent=2)
             os.replace(path + ".hub", path)
         except (OSError, ValueError, AttributeError) as e:
-            self.log("window", sid[:8], type(e).__name__)
+            self.log("flags", sid[:8], type(e).__name__)
             return False
-        return self.window_of(sid) == val
+        return self.job(sid).get("respawnFlags") == name + flags
 
     def window_of(self, sid):
         flags = self.job(sid).get("respawnFlags") or []
@@ -2218,16 +2216,20 @@ class Hub(Groups):
     def deliver(self, sid, text):
         """-> True, False (try again) or UNSURE."""
         with self.lock:
-            ln, row = self.st["links"][sid], self.refresh().get(sid) or {}
+            ln, row, ultra = self.st["links"][sid], self.refresh().get(sid) or {}, False
             g = self.group_of(ln["topic"])
             if g and not row.get("cwd"):
                 row = dict(row, name=ln["name"], cwd=self.group_cwd(str(self.st["places"][str(ln["topic"])]["chat"]), g))
             if (ln["opts"] or g and self.group_mislabelled(sid)) and not self.background_tasks(sid) and not is_busy(row):
                 if row.get("pid") and not self.halt(sid):
                     return False
-                if g or set(ln["opts"]) != {"window"} or not self.set_window(sid, ln["opts"]["window"]):
+                if not g:
+                    self.drain(sid)
+                    flags = self.flags_of(sid, ln)
+                    ultra = self.keeps_ultra(sid, ln, flags)
+                if g or not self.set_flags(sid, flags):
                     return self.deliver_to_copy(sid, ln, row, text)
-                ln["opts"] = {}              # the same session wakes up below with the new size
+                ln.update(opts={}, since=stamp())        # the same session wakes up below with the new settings
                 self.save()
                 row = dict(row, pid=None)
             if row.get("pid"):
@@ -2267,6 +2269,7 @@ class Hub(Groups):
                     self.live.pop(sid, None)
                     self.draft(sid, ln, force=True)
                     self.save()
+                    ultra and self.alive(sid) and self.ultra_again(ln)
                     return True
                 self.log("deliver problem", sid[:8], out[:200])
                 if new:                  # a copy was started: remove our copy, try again

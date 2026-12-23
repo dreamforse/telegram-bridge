@@ -712,7 +712,7 @@ class T(unittest.TestCase):
                          ["--model", "opus", "--autocompact", "1m"])
         self.assertEqual(hub.merge_flags(["--autocompact", "250k"], {"model": "opus"}), ["--model", "opus", "--autocompact", "250k"])
 
-    def test_window_changes_in_the_same_session(self):
+    def test_settings_change_in_the_same_session(self):
         import json
         import tempfile
         from unittest import mock
@@ -723,7 +723,9 @@ class T(unittest.TestCase):
             os.makedirs(os.path.dirname(path))
             for job, opts, group, copied in (({"respawnFlags": ["-n", "x", "--autocompact", "1m", "--model", "opus"]}, {"window": "300k"}, None, False),
                                              ({"respawnFlags": []}, {"window": "300k"}, None, False),
-                                             ({"respawnFlags": []}, {"window": "300k", "model": "opus"}, None, True),
+                                             ({"respawnFlags": ["-n", "x", "--dangerously-skip-permissions"]}, {"mode": "auto", "window": "300k"}, None, False),
+                                             ({"respawnFlags": ["--model", "opus", "--effort", "low"]}, {"model": "haiku", "effort": "max", "mode": "plan",
+                                                                                                       "window": "300k"}, None, False),
                                              ({"respawnFlags": []}, {"window": "300k"}, {"on": True}, True),
                                              ({"respawnFlags": [], "sessionId": "other"}, {"window": "300k"}, None, True),
                                              ({}, {"window": "300k"}, None, True)):
@@ -746,7 +748,11 @@ class T(unittest.TestCase):
                     flags = json.load(f).get("respawnFlags")
                 if not copied:
                     self.assertEqual((ln["opts"], flags[-2:], flags.count("--autocompact")), ({}, ["--autocompact", "300k"], 1))
-                    self.assertEqual(flags[:-2], [x for x in job["respawnFlags"] if x not in ("--autocompact", "1m")])
+                    self.assertEqual(flags[:2] == ["-n", "x"], "-n" in job["respawnFlags"])
+                    self.assertNotIn("--dangerously-skip-permissions", flags)
+                    for key, val in opts.items():
+                        self.assertEqual((flags[flags.index(hub.FLAG[key]) + 1], flags.count(hub.FLAG[key])), (val, 1))
+                    self.assertGreater(ln["since"], "2026")
                 else:
                     self.assertEqual(flags, job.get("respawnFlags"))
 
