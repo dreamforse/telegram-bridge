@@ -583,6 +583,20 @@ def typed(screen, text):
     return bool(want) and (want in line or bool(line) and line in want and want in box)
 
 
+def input_text(screen):
+    """What stands in the input box: from the last "❯" of the first column to the rule under it."""
+    lines = screen.split("\n")
+    i = max((i for i, x in enumerate(lines) if x.startswith("❯")), default=None)
+    if not i or not lines[i - 1].startswith("─" * 20):
+        return ""
+    out = [lines[i][1:]]
+    for x in lines[i + 1:]:
+        if x.startswith("─" * 20):
+            break
+        out.append(x)
+    return "\n".join(x.strip() for x in out).strip()
+
+
 class Console:
     """`claude attach` on a virtual screen: read what is shown, press keys."""
 
@@ -632,10 +646,26 @@ class Console:
         self.p.write(key)
         time.sleep(1)
 
+    def clear(self):
+        """Empty the input box. Nothing is pressed when it is empty, so an open request stays as it is."""
+        for _ in range(60):
+            was = input_text(self.text())
+            if not was:
+                return True
+            for key in "\x15\x7f":           # Ctrl+U clears a line, Backspace joins it with the previous one
+                if input_text(self.text()):
+                    self.p.write(key)
+                    time.sleep(0.25)
+            if input_text(self.text()) == was:
+                return False
+        return False
+
     def type(self, text, free):
         """Paste and press Enter, but only if the text is visible in the input box and free() finds no open dialog."""
+        draft = input_text(self.text())
         self.p.write("\x1b[200~" + text.replace("\x1b", "") + "\x1b[201~")
         if not self.wait(lambda t: typed(t, text), 5) or not free() or not typed(self.text(), text):
+            draft or self.clear()            # our text would hide the request that has just appeared
             return False
         self.press("\r")
         return True
@@ -1668,6 +1698,9 @@ class Hub(Groups):
         """Press "1. Yes" in the open prompt."""
         key = ln["perm"]["key"]
         with self.console(sid, 60) as c:
+            c.wait(lambda t: "❯" in t, 10)
+            if input_text(c.text()).startswith("/"):         # the list of commands covers the answers
+                c.clear()
             ok = c.wait(lambda t: re.search(r"❯ 1\. Yes\s*$", t, re.M), 10) and self.need(sid, self.refresh().get(sid) or {})[1] == key
             if ok:
                 c.press("\r")

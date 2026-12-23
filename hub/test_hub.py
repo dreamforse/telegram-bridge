@@ -913,6 +913,25 @@ class T(unittest.TestCase):
         h.sync()
         self.assertEqual((h.got, ln["queue"]), (["more"], []))
 
+    def test_text_that_was_not_sent_is_removed(self):
+        rule = "─" * 40
+        box = lambda s: "answer\n" + rule + "\n❯ " + s + "\n" + rule + "\n  hints"
+        self.assertEqual(hub.input_text(box("/status")), "/status")
+        self.assertEqual(hub.input_text(box("one\n  two")), "one\ntwo")
+        for screen in (box(""), "  ❯ 1. Yes\n    2. No", "❯ my question\n\nanswer", self.PLAN):
+            self.assertEqual(hub.input_text(screen), "", screen)
+        for draft, left in (("", ""), ("draft of a person ", "draft of a person hello")):
+            c = hub.Console.__new__(hub.Console)
+            c.now = draft
+
+            def write(p, s, c=c):
+                c.now = c.now + s[6:-6] if s.startswith("\x1b[200~") else "" if s == "\x15" else c.now
+                c.enter = s == "\r"
+            c.p = type("P", (), {"write": write})()
+            c.text, c.wait = lambda: box(c.now), lambda test, sec: test(box(c.now))
+            self.assertFalse(c.type("hello", lambda: False))
+            self.assertEqual((c.now, c.enter), (left, False))
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
@@ -1693,7 +1712,7 @@ class T(unittest.TestCase):
         h.rows["s"].update(pid=1, status="waiting", waitingFor="permission prompt")
         h.job_, h.lines_, h.pressed = {"needs": "Bash: git status"}, [], []
         h.job, h.tail = lambda sid: h.job_, lambda sid, size=0: h.lines_
-        screen = type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None,
+        screen = type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c: "",
                                 "wait": lambda c, test, sec: bool(test("❯ 1. Yes\n  2. No")), "press": lambda c, k: h.pressed.append(k)})
         h.console = lambda *a: screen()
         h.buttons = lambda: [b[0]["callback_data"] for b in next(x["kb"] for x in reversed(h.st["outbox"]) if x.get("perm"))]
