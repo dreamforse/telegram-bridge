@@ -641,6 +641,31 @@ class Console:
         return True
 
 
+SECRET_FILE = re.compile(r"(?i)^(\.env(\..*)?|.*\.(env|pem|key|pfx|p12|kdbx?|ppk|jks|ovpn|rdp)|id_(rsa|dsa|ecdsa|ed25519)|\.?(credentials|secrets?|tokens?)"
+                         r"(\.\w+)?|\.(netrc|npmrc|pypirc|pgpass|git-credentials)|auth\.json)$")
+SECRET_DIR = {".ssh", ".aws", ".gnupg", ".kube", "secrets"}
+
+
+def why_not_send(path):
+    """The reason to refuse a file of a session. -> (its real path, None) or (None, reason in English for the session).
+    This stops mistakes. A hostile program with a shell can rename the file."""
+    try:
+        real = os.path.realpath(path, strict=True)
+        size = os.path.getsize(real)
+    except OSError:
+        return None, "there is no such file"
+    parts = [x.lower() for x in real.replace("\\", "/").split("/")]
+    if not os.path.isfile(real):
+        return None, "it is not a file, pack the folder into a zip first"
+    if ":" in os.path.splitdrive(real)[1] or SECRET_FILE.match(parts[-1]) or SECRET_FILE.match(os.path.basename(path)) or SECRET_DIR & set(parts[:-1]):
+        return None, "the name looks like a file with secrets"
+    if not size:
+        return None, "the file is empty"
+    if size > 50 * 10 ** 6:
+        return None, "%.0f MB, the limit of Telegram is 50 MB" % (size / 10 ** 6)
+    return real, None
+
+
 def no_buttons(text):
     """Telegram draws a live button from a tag in the text. An answer that repeats a hostile file must not get one: a press
     of the owner would be a command. The buttons of the hub itself never stand in the text."""
@@ -1687,6 +1712,52 @@ class Hub(Groups):
                      disable_notification=True, **self.where(topic))
         if not r.get("ok"):
             self.say(topic, self.t("⚠️ Could not send the file."))
+
+    @staticmethod
+    def file_requests():
+        """Files that sessions want to give to the owner: requests of send.py. Each is taken once, before it is sent."""
+        for path in sorted(glob.glob(os.path.join(glob.escape(BASE), "send", "*.json"))):
+            taken = path[:-5] + ".busy"
+            try:
+                os.replace(path, taken)
+                with open(taken, encoding="utf-8") as f:
+                    x = json.load(f)
+                hub = next((h for h in HUBS if x["session"] in h.st["links"]), HUBS[0])
+                hub.spawn(hub.give_file, taken, str(x["session"]), str(x["path"]), str(x.get("caption") or ""))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                HUBS[0].log("send", type(e).__name__)
+
+    def give_file(self, taken, sid, path, caption):
+        state, text = "unknown", ""
+        try:
+            state, text = self.send_file(sid, path, caption)
+        finally:
+            with open(taken + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"state": state, "text": text}, f)
+            os.replace(taken + ".tmp", taken[:-5] + ".done")
+            os.remove(taken)
+
+    def send_file(self, sid, path, caption):
+        """-> state and reason, both for the session."""
+        ln = self.st["links"].get(sid)
+        if ln and self.group_of(ln["topic"]) or self.is_group(sid):
+            return "not sent", "sessions of a group cannot send files"
+        real, why = why_not_send(path)
+        if why:
+            return "not sent", why
+        topic = ln["topic"] if ln else None
+        if not ln:                           # a session without a topic: the general chat, with its name
+            caption = "%s\n%s" % ((self.sessions.get(sid) or {}).get("name") or sid[:8], caption)
+        with open(real, "rb") as f:
+            data = f.read()
+        r = self.insist("sendDocument", _read=300, _files={"document": (os.path.basename(real), data)},
+                        caption="📎 " + redact(caption.strip())[:1000], disable_notification=self.sound_of(topic) != "all", **self.where(topic))
+        self.log("file", sid[:8], os.path.splitext(real)[1], len(data), "ok" if r.get("ok") else r.get("description"))
+        if r.get("ok"):
+            return "sent", ""
+        if r.get("error_code") or r.get("unsent"):
+            return "not sent", str(r.get("description"))
+        return "unknown", "Telegram has not confirmed the file"
 
     # ---- rewind ------------------------------------------------------------------
     def rewind_menu(self, sid, ln):
@@ -3152,7 +3223,8 @@ class Hub(Groups):
             used = {os.path.dirname(f["copy"]) for o in HUBS for ln in o.st["links"].values()
                     for u in undos(ln) for f in u.get("files", []) if f.get("copy")}
             here = os.path.join(glob.escape(os.path.dirname(self.state)), "rewind", "*")
-            for p in glob.glob(os.path.join(glob.escape(INBOX), "*")) + glob.glob(here):
+            asked = os.path.join(glob.escape(BASE), "send", "*")
+            for p in glob.glob(os.path.join(glob.escape(INBOX), "*")) + glob.glob(asked) + glob.glob(here):
                 if p in used or time.time() - os.path.getmtime(p) < KEEP_DAYS * 86400:
                     continue
                 shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
@@ -3165,6 +3237,7 @@ class Hub(Groups):
     def sync_loop(self):
         while True:
             try:
+                self is HUBS[0] and self.file_requests()
                 self.sync()
                 if self is HUBS[0] and time.time() - self.usage_at > 1800:
                     self.usage_at = time.time()

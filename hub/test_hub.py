@@ -784,6 +784,52 @@ class T(unittest.TestCase):
             self.assertTrue(groups.trusted(here, {"projects": {"//far/x": yes, here: yes}}))
             self.assertFalse(groups.trusted(here, {"projects": {"//far/x": yes}}))
 
+    def test_files_from_sessions(self):
+        import json
+        import send
+        import tempfile
+        import threading
+        from unittest import mock
+        h, sent = self.owner_hub(), []
+        reply = {"ok": True}
+        h.insist = lambda method, **k: sent.append((method, k)) or reply
+        h.spawn = lambda f, *a: f(*a)
+        h.is_group = lambda sid: sid == "guest"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hub, "BASE", tmp), mock.patch.object(send, "BASE", tmp), \
+                mock.patch.object(hub, "HUBS", [h]):
+            def give(name, sid="s", data=b"x", caption="done"):
+                path = os.path.join(tmp, *name.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+                stop = threading.Event()
+
+                def serve():
+                    while not stop.wait(0.05):
+                        h.file_requests()
+                t = threading.Thread(target=serve)
+                t.start()
+                got = send.send(path, caption, sid, 10)
+                stop.set()
+                t.join()
+                return got[0]
+            self.assertEqual(give("Отчёт.csv"), "sent")
+            method, k = sent.pop()
+            self.assertEqual((method, k["_files"]["document"], k["message_thread_id"]), ("sendDocument", ("Отчёт.csv", b"x"), 7))
+            self.assertIn("done", k["caption"])
+            self.assertEqual(give("a.csv", "unknown-session"), "sent")
+            self.assertNotIn("message_thread_id", sent.pop()[1])
+            for name in (".env", "bot.env", "x.kdbx", "id_rsa", ".ssh/config", "secrets/a.txt", "credentials.json", "Token.txt"):
+                self.assertEqual(give(name), "not sent", name)
+            self.assertEqual((give("empty.txt", data=b""), give("a.csv", "guest"), sent), ("not sent", "not sent", []))
+            reply = {"ok": False, "description": "ReadTimeout"}
+            self.assertEqual(give("a.csv"), "unknown")
+            reply = {"ok": False, "error_code": 400, "description": "bad"}
+            self.assertEqual(give("a.csv"), "not sent")
+            self.assertEqual(os.listdir(os.path.join(tmp, "send")), [])
+            self.assertEqual(send.send("a.csv", "", "s", 1)[0], "not sent")          # no hub
+            self.assertIn("folder", hub.why_not_send(tmp)[1])
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]

@@ -141,6 +141,19 @@ What limits a group session:
   Windows user and the paths of the home folder, the hub and the open project. A short or common user name (`max`, `admin`) is
   hidden only inside paths. This filter is not a guarantee: it misses other paths and unusual encodings.
 
+## Files from sessions
+
+A session can send you a finished file: "send me the report in Telegram". Teach all sessions the command once:
+
+```
+python hub/send.py --install-skill
+```
+
+This writes the skill `telegram-file` into the skills folder of Claude Code. Run it again after moving the hub. The file arrives in
+the topic of the session, or in the general chat with the name of the session if it has no topic. The limit of Telegram is 50 MB.
+Folders, empty files, and names that look like secrets (`.env`, keys, password databases) are refused. This stops mistakes, not a
+hostile program. Sessions of groups cannot send files. You can also run the command yourself: `python hub/send.py file.pdf`.
+
 ## How it works
 
 - State of the sessions: `claude agents --json --all`. Texts: the transcripts `~/.claude/projects/*/<id>.jsonl`.
@@ -167,6 +180,7 @@ Files in `~/.claude/channels/session-hub/`:
 | `state.json`, `state.json.bak` | State and its previous version. A damaged file is set aside as `state.json.bad-<time>` |
 | `hub.log`, `hub.log.1` | Log, up to 2 MB, and its previous part |
 | `inbox/` | Received files, kept for 30 days |
+| `send/` | Requests of `send.py`, deleted after the answer |
 | `rewind/` | Copies of files made before a rewind, kept for 30 days or while an undo needs them |
 | `groups/` | Empty working folders of group sessions |
 | `bots/<name>/` | The same for an extra bot. Received files of all bots are in the main `inbox/` |
