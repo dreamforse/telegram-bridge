@@ -90,8 +90,13 @@ def inside(path, folder):
 def trusted(path, claude_json):
     """Claude Code starts background sessions only in folders that the owner has trusted, or inside them. Trust of the
     home folder is never saved."""
-    return any(isinstance(v, dict) and v.get("hasTrustDialogAccepted") and same(p) != same(HOME) and inside(path, p)
-               for p, v in (claude_json.get("projects") or {}).items())
+    for p, v in (claude_json.get("projects") or {}).items():
+        try:
+            if isinstance(v, dict) and v.get("hasTrustDialogAccepted") and same(p) != same(HOME) and inside(path, p):
+                return True
+        except OSError:                      # a folder on a network or in WSL that cannot be reached now
+            pass
+    return False
 
 
 def project_id(path):

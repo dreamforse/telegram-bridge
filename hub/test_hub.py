@@ -770,6 +770,20 @@ class T(unittest.TestCase):
                     self.assertRegex(sent[-1], "(?i)< /?tg-button")
         self.assertEqual(hub.no_buttons("a < b <b>x</b> tg-button"), "a < b <b>x</b> tg-button")
 
+    def test_unreachable_folder_does_not_break_trust(self):
+        from unittest import mock
+        real = os.path.realpath
+
+        def realpath(p, **k):
+            if "far" in p:
+                raise OSError(1326, "The user name or password is incorrect")
+            return real(p, **k)
+        here = os.path.dirname(os.path.abspath(hub.__file__))
+        yes = {"hasTrustDialogAccepted": True}
+        with mock.patch.object(groups.os.path, "realpath", realpath):
+            self.assertTrue(groups.trusted(here, {"projects": {"//far/x": yes, here: yes}}))
+            self.assertFalse(groups.trusted(here, {"projects": {"//far/x": yes}}))
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
