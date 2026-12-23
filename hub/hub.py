@@ -786,6 +786,7 @@ class Hub(Groups):
         self.mode = self.env.get("HUB_PERMISSION_MODE") or "auto"
         self.lock = LOCK
         self.single = self.env.get("HUB_LAYOUT", "").lower() == "single"     # one chat instead of topics
+        self.talk = {}          # sessionId -> id of its transcript, see refresh()
         self.sessions = {}      # sessionId -> last `claude agents` row
         self.hide = self.env.get("HUB_HIDE_PREFIX")      # sessions with such names get no topics
         self.tidy = False
@@ -1039,9 +1040,44 @@ class Hub(Groups):
         if "[" not in out:
             raise ValueError("no session list: " + out[:150])
         rows = json.JSONDecoder().raw_decode(out, out.index("["))[0]     # warnings may follow the list
-        self.sessions = {r["sessionId"]: r for r in rows
-                         if r.get("kind") == "background" and r.get("sessionId")}
+        rows = [r for r in rows if r.get("kind") == "background" and r.get("sessionId")]
+        ids, self.sessions = {r.get("id") for r in rows}, {}
+        for r in rows:
+            sid, talk = r["sessionId"], r["sessionId"]
+            if r.get("id") and r["id"] != sid[:8]:           # after /clear or a resume the talk has an id of its own,
+                own = str(self.job(r["id"]).get("sessionId") or "")          # and only a live session shows it
+                if own.startswith(r["id"]) and sid[:8] not in ids:
+                    sid, r = own, dict(r, sessionId=own)
+            elif not r.get("pid"):
+                talk = self.talk.get(sid) or str(self.job(sid).get("resumeSessionId") or sid)
+                talk = sid if talk[:8] in ids else talk
+            self.talk[sid], self.sessions[sid] = talk, r
         return self.sessions
+
+    def talk_id(self, sid):
+        """Id of the transcript. The session itself, its job file and the commands of the CLI keep the id of the job."""
+        return self.talk.get(sid, sid)
+
+    def session_of(self, talk):
+        return next((s for s, t in list(self.talk.items()) if t == talk), talk)
+
+    def merge_twins(self, rows):
+        """Links made under the id of the talk, when the same session was taken for two."""
+        for old in [s for s in self.st["links"] if s not in rows]:
+            sid = self.session_of(old)
+            if sid == old or sid not in rows:
+                continue
+            ln, twin = self.st["links"].pop(old), self.st["links"].pop(sid, None)
+            ln["talk"] = old
+            self.st["links"][sid] = ln
+            self.st["known"] = sorted(set(self.st["known"] or []) | {sid})
+            self.live.pop(old, None)
+            self.log("one session", old[:8], "=", sid[:8])
+            if twin:
+                ln["queue"] += twin["queue"]
+                ln["aliases"] = ln.get("aliases", []) + [twin["topic"]]
+                self.say(twin["topic"], self.t("This is the same session as in the topic %s. The answers come there. You can delete this topic.") %
+                         self.session_ref(ln["name"]))
 
     def hidden(self, row):
         return bool(self.hide and str(row.get("name")).startswith(self.hide))
@@ -1342,7 +1378,7 @@ class Hub(Groups):
 
     def by_topic(self, topic):
         for sid, ln in list(self.st["links"].items()):       # a copy: it is called without the lock too
-            if ln["topic"] == topic:
+            if ln["topic"] == topic or topic in ln.get("aliases", ()):
                 return sid, ln
         return None, None
 
@@ -1356,9 +1392,12 @@ class Hub(Groups):
                 self.log("unlinked", sid[:8])
 
     @staticmethod
-    def transcript(sid):
+    def file_of(sid):
         f = glob.glob(conf.dot("projects", "*", sid + ".jsonl"))
         return max(f, key=os.path.getmtime) if f else None
+
+    def transcript(self, sid):
+        return self.file_of(self.talk_id(sid))
 
     def tail(self, sid, size=2_000_000):
         path = self.transcript(sid)
@@ -1510,7 +1549,7 @@ class Hub(Groups):
             name = next(n for n in (base + self.t(FORK) + (" %d" % i if i > 1 else "") for i in range(1, 99)) if n not in names)
             since = stamp()
             before = set(self.sessions)
-            out = self.launch("--resume", sid, "--bg", "--fork-session", "-n", name, *flags,
+            out = self.launch("--resume", self.talk_id(sid), "--bg", "--fork-session", "-n", name, *flags,
                               *(["--", text] if text else []), cwd=row.get("cwd"))
             new = self.started(out, name, before)
             if not new or new == sid:
@@ -1848,6 +1887,7 @@ class Hub(Groups):
                 os.replace(path, taken)
                 with open(taken, encoding="utf-8") as f:
                     x = json.load(f)
+                x["session"] = HUBS[0].session_of(x["session"])      # a program knows the id of the talk
                 hub = next((h for h in HUBS if x["session"] in h.st["links"]), HUBS[0])
                 hub.spawn(hub.give_file, taken, str(x["session"]), str(x["path"]), str(x.get("caption") or ""))
             except (OSError, ValueError, KeyError, TypeError) as e:
@@ -1984,7 +2024,7 @@ class Hub(Groups):
             ln["undo"] = undos(ln)[-9:] + [undo]             # stored before anything changes
             self.save()
             if undo["files"]:
-                out = self.launch("-p", "--resume", sid, "--rewind-files", p["uuid"], cwd=cwd,
+                out = self.launch("-p", "--resume", self.talk_id(sid), "--rewind-files", p["uuid"], cwd=cwd,
                                   extra={"CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1"})
                 for f in undo["files"]:
                     f["now"] = digest(f["path"])
@@ -2040,9 +2080,9 @@ class Hub(Groups):
         name, before, got = row.get("name") or ln["name"], set(self.sessions), None
         try:
             with open(path, "wb") as f:
-                f.write(b"".join(lines).replace(sid.encode(), new.encode()))
-            if os.path.isdir(os.path.join(history, sid)):
-                shutil.copytree(os.path.join(history, sid), os.path.join(history, new))
+                f.write(b"".join(lines).replace(self.talk_id(sid).encode(), new.encode()))
+            if os.path.isdir(os.path.join(history, self.talk_id(sid))):
+                shutil.copytree(os.path.join(history, self.talk_id(sid)), os.path.join(history, new))
             out = self.launch("--resume", new, "--bg", "-n", name, *flags, cwd=cwd)
             got = self.started(out, name, before) or (new if out == "TimeoutExpired" and self.alive(new) else None)
         except OSError as e:
@@ -2651,7 +2691,7 @@ class Hub(Groups):
         since = stamp()
         name = row.get("name") or ln["name"] or sid[:8]
         before = set(self.sessions)
-        out = self.launch("--resume", sid, "--bg", "-n", name, *flags, "--", text, cwd=row.get("cwd"))
+        out = self.launch("--resume", self.talk_id(sid), "--bg", "-n", name, *flags, "--", text, cwd=row.get("cwd"))
         new = self.started(out, name, before)
         if not new or new == sid:
             self.log("copy failed", sid[:8], out[:300])
@@ -3224,6 +3264,10 @@ class Hub(Groups):
     # ---- loops ----------------------------------------------------------------
     def pump(self, sid, ln):
         """Send everything new in the transcript to the topic."""
+        talk = self.talk_id(sid)
+        if ln.get("talk", talk) != talk:     # /clear on the computer: another file, without the old history
+            ln.update(offset=0, since=stamp(time.time() - 60))
+        ln["talk"] = talk
         path = self.transcript(sid)
         if not path or os.path.getsize(path) <= ln["offset"]:
             return
@@ -3280,6 +3324,7 @@ class Hub(Groups):
     def sync(self):
         with self.lock:
             rows = self.refresh()
+            self.merge_twins(rows)
             if not self.tidy:                    # originals left by an earlier version
                 self.tidy = True
                 for sid in self.st["replaced"]:

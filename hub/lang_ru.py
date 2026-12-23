@@ -575,6 +575,8 @@ TEXTS = {
     "ultracode off": "выключить ultracode",
     "Ultracode will turn off with the next message.": "Ultracode выключится со следующего сообщения.",
     "⚡ Ultracode will turn on with the next message.": "⚡ Ultracode включится со следующего сообщения.",
+    "This is the same session as in the topic %s. The answers come there. You can delete this topic.":
+        "Это та же сессия, что в теме %s. Ответы приходят туда. Эту тему можно удалить.",
     "Context size": "Размер контекста",
     "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
     "Any size: `/window 250k`":

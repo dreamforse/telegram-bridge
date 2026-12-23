@@ -973,6 +973,30 @@ class T(unittest.TestCase):
         h.send(text="/effort ultracode-off")
         self.assertEqual(ln["opts"], {"effort": "max", "ultra": "off"})
 
+    def test_one_session_with_two_ids(self):
+        import json
+        h = self.owner_hub()
+        h.refresh = hub.Hub.refresh.__get__(h)
+        row = {"id": "aaaaaaaa", "sessionId": "aaaaaaaa-1", "kind": "background", "name": "cards"}
+        other = {"id": "cccccccc", "sessionId": "cccccccc-1", "kind": "background", "name": "other"}
+        h.job = lambda sid: {"sessionId": "aaaaaaaa-1", "resumeSessionId": "bbbbbbbb-2"} if sid[:8] == "aaaaaaaa" else {}
+        rows = [dict(row, sessionId="bbbbbbbb-2", pid=4, status="busy"), other]
+        h.claude = lambda *a, **k: json.dumps(rows)
+        for live in (True, False, True):
+            rows[0] = dict(row, sessionId="bbbbbbbb-2", pid=4, status="busy") if live else row
+            self.assertEqual((list(h.refresh()), h.talk_id("aaaaaaaa-1")), (["aaaaaaaa-1", "cccccccc-1"], "bbbbbbbb-2"))
+        self.assertEqual((h.talk_id("cccccccc-1"), h.session_of("bbbbbbbb-2"), h.session_of("x")), ("cccccccc-1", "aaaaaaaa-1", "x"))
+        link = h.st["links"].pop("s")
+        h.st["links"] = {"bbbbbbbb-2": dict(link, topic=7, name="cards", queue=[], offset=5),
+                         "aaaaaaaa-1": dict(link, topic=8, name="cards", queue=["late"], offset=0)}
+        h.merge_twins(h.refresh())
+        ln = h.st["links"]["aaaaaaaa-1"]
+        self.assertEqual((list(h.st["links"]), ln["topic"], ln["offset"], ln["queue"]), (["aaaaaaaa-1"], 7, 5, ["late"]))
+        self.assertEqual((h.by_topic(8)[0], h.by_topic(7)[0]), ("aaaaaaaa-1", "aaaaaaaa-1"))
+        self.assertIn("same session", h.told())
+        h.merge_twins(h.refresh())
+        self.assertEqual(h.told().count("same session"), 1)
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
