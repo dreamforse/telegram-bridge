@@ -422,10 +422,21 @@ def is_busy(s):
 MODELS = ["fable", "opus", "sonnet", "haiku"]
 EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultracode"]
 MODES = ["auto", "bypassPermissions", "acceptEdits", "plan", "manual"]
-OPTIONS = {"model": MODELS, "effort": EFFORTS, "mode": MODES}
-FLAG = {"model": "--model", "effort": "--effort", "mode": "--permission-mode"}
-TITLE = {"model": N("Model"), "effort": N("Effort"), "mode": N("Permissions")}
-DROP = {"-n", "--name", "--model", "--effort", "--permission-mode"}
+WINDOWS = ["250k", "500k", "1m", "auto"]        # when Claude Code compacts the talk
+OPTIONS = {"model": MODELS, "effort": EFFORTS, "mode": MODES, "window": WINDOWS}
+FLAG = {"model": "--model", "effort": "--effort", "mode": "--permission-mode", "window": "--autocompact"}
+TITLE = {"model": N("Model"), "effort": N("Effort"), "mode": N("Permissions"), "window": N("Context size")}
+DROP = {"-n", "--name", "--model", "--effort", "--permission-mode", "--autocompact"}
+
+
+def window_size(s):
+    """300, 300k, 1kk or 1m (also in Russian letters) as Claude Code writes it; None if it is not a size from 100k to 1m."""
+    m = re.fullmatch(r"(\d{1,7})(?:([kк]{2}|[mм])|[kк])?", s.lower())
+    if not m:
+        return None
+    n = int(m[1]) * (1000 if m[2] else 1)
+    n = n // 1000 if s.isdigit() and n > 1000 else n
+    return None if not 100 <= n <= 1000 else "1m" if n == 1000 else "%dk" % n
 
 
 def merge_flags(saved, opts):
@@ -1312,7 +1323,7 @@ class Hub(Groups):
 
     def card_text(self, sid, ln):
         r, m, pend = self.sessions.get(sid) or {}, self.meta(sid), ln["opts"]
-        cwd = r.get("cwd") or "?"
+        cwd, start = r.get("cwd") or "?", self.job(sid).get("respawnFlags") or []
 
         def opt(key, now):
             now = str(now or "?")
@@ -1323,6 +1334,7 @@ class Hub(Groups):
                 (self.t("Effort"), opt("effort", (m.get("effort") or "?") + (" + ultracode" if m.get("ultra") else ""))),
                 (self.t("Permissions"), opt("mode", m.get("mode"))),
                 (self.t("Context"), self.t("%dk tokens") % round(m.get("context", 0) / 1000)),
+                (self.t(TITLE["window"]), opt("window", dict(zip(start, start[1:])).get("--autocompact") or "auto")),
                 ("ID", "`%s`" % sid[:8])]
         head = "**%s**" % (r.get("name") or ln["name"] or sid[:8])
         doing = redact(" ".join(str(self.job(sid).get("detail") or "").split()))[:200].replace("|", "/")
@@ -2108,7 +2120,9 @@ class Hub(Groups):
                 self.save()
                 return self.say(topic, self.t("Permissions: **%s** — for new sessions.") % val)
         val = {"bypass": "bypassPermissions", "default": "manual"}.get(val, val)
-        if val not in OPTIONS[key] and not (key == "model" and re.fullmatch(r"claude-[\w.-]+", val)):
+        if key == "window":
+            val = window_size(val) or val.lower()
+        if val not in OPTIONS[key] and not (key == "window" and window_size(val)) and not (key == "model" and re.fullmatch(r"claude-[\w.-]+", val)):
             return self.say(topic, self.t("I do not know \"%s\". Possible values: %s.") % (val, ", ".join(OPTIONS[key])))
         if val == "ultracode" and ln and self.ultracode_live(topic):
             return None
@@ -2547,11 +2561,11 @@ class Hub(Groups):
                 self.t("- /new text — start a new session.\n- /chats — choose a session. Ordinary messages go to the chosen one.\n"
                        "- A reply to a message of the bot goes to the session that the message came from.\n"
                        "- /info — session details, or a summary of all sessions if none is selected.\n"
-                       "- /model, /effort, /mode — settings of this session; right after /new, for new ones.\n") if self.single else
+                       "- /model, /effort, /mode, /window — settings of this session; right after /new, for new ones.\n") if self.single else
                 self.t("- Topic = session: write in the topic, and the answer comes to the same place.\n- New topic = new session.\n"
                        "- /sessions — connect sessions that are already running.\n"
                        "- /info — session details; outside topics, a summary of all sessions.\n"
-                       "- /model, /effort, /mode — settings of this session; outside topics, for new ones.\n"))
+                       "- /model, /effort, /mode, /window — settings of this session; outside topics, for new ones.\n"))
                 + self.t("- /bypass and /bypass off — give full access and go back to normal.\n")
                 + (self.t("- /rename name — rename it.\n- /fork [text] — a new session with the same memory.\n") if self.single else
                    self.t("- /rename name — rename it (or just rename the topic).\n- /fork [text] — a new topic with the same memory.\n"))
@@ -3143,6 +3157,7 @@ class Hub(Groups):
             {"command": "model", "description": self.t("Model")},
             {"command": "effort", "description": self.t("Reasoning effort")},
             {"command": "mode", "description": self.t("Permission mode")},
+            {"command": "window", "description": self.t("Context size: 250k, 1m…")},
             {"command": "rename", "description": self.t("Rename the session") if self.single else self.t("Rename the session and the topic")},
             {"command": "fork", "description": self.t("Continue with the same memory in a new session") if self.single else
              self.t("Continue with the same memory in a new topic")},

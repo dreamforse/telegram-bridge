@@ -13,6 +13,7 @@ see the [main page](../README.md).
 | `/chats`, `/new [text]` | One-chat layout: choose a session, start a new one |
 | `/info` | Card of the session, or a summary of all sessions |
 | `/model`, `/effort`, `/mode` | Settings of this session. Outside topics, or right after `/new` in one chat: settings for new sessions |
+| `/window 250k` | Context size at which Claude Code compacts the talk: from `100k` to `1m`, or `auto`. For this session only, like `/model` |
 | `/bypass`, `/bypass off` | Full access without questions, and back to `HUB_PERMISSION_MODE` |
 | `/rename name` | Rename the session. In the topics layout you can also rename the topic |
 | `/fork [text]` | New session with the same memory |

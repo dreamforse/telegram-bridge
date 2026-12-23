@@ -481,15 +481,15 @@ TEXTS = {
     "- /new text — start a new session.\n- /chats — choose a session. Ordinary messages go to the chosen one.\n"
     "- A reply to a message of the bot goes to the session that the message came from.\n"
     "- /info — session details, or a summary of all sessions if none is selected.\n"
-    "- /model, /effort, /mode — settings of this session; right after /new, for new ones.\n":
+    "- /model, /effort, /mode, /window — settings of this session; right after /new, for new ones.\n":
         "- /new текст — начать новую сессию.\n- /chats — выбрать сессию. Обычные сообщения идут в выбранную.\n"
         "- Ответ на сообщение бота уходит в ту сессию, от которой оно пришло.\n- /info — карточка сессии; если она не выбрана — сводка по всем.\n"
-        "- /model, /effort, /mode — настройки этой сессии; сразу после /new — для новых.\n",
+        "- /model, /effort, /mode, /window — настройки этой сессии; сразу после /new — для новых.\n",
     "- Topic = session: write in the topic, and the answer comes to the same place.\n- New topic = new session.\n"
     "- /sessions — connect sessions that are already running.\n- /info — session details; outside topics, a summary of all sessions.\n"
-    "- /model, /effort, /mode — settings of this session; outside topics, for new ones.\n":
+    "- /model, /effort, /mode, /window — settings of this session; outside topics, for new ones.\n":
         "- Тема = сессия: пиши в тему, ответ придёт сюда же.\n- Новая тема = новая сессия.\n- /sessions — подключить уже идущие сессии.\n"
-        "- /info — карточка сессии; вне темы — сводка по всем.\n- /model, /effort, /mode — настройки этой сессии; вне темы — для новых.\n",
+        "- /info — карточка сессии; вне темы — сводка по всем.\n- /model, /effort, /mode, /window — настройки этой сессии; вне темы — для новых.\n",
     "- /bypass and /bypass off — give full access and go back to normal.\n":
         "- /bypass и /bypass off — дать полный доступ и вернуть обычный.\n",
     "- /rename name — rename it.\n- /fork [text] — a new session with the same memory.\n":
@@ -555,6 +555,8 @@ TEXTS = {
     "Connect running sessions": "Подключить идущие сессии",
     "Groups and their settings": "Группы и их настройки",
     "Card of the session or a summary of all": "Карточка сессии или сводка по всем",
+    "Context size": "Размер контекста",
+    "Context size: 250k, 1m…": "Размер контекста: 250k, 1m…",
     "Reasoning effort": "Усилие рассуждений",
     "Permission mode": "Режим прав",
     "Rename the session": "Переименовать сессию",

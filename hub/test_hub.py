@@ -689,6 +689,20 @@ class T(unittest.TestCase):
     def msg(n=5, thread=7, **k):
         return dict({"message_id": n, "chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "message_thread_id": thread, "date": 1}, **k)
 
+    def test_window(self):
+        for s, want in (("250k", "250k"), ("250к", "250k"), ("300", "300k"), ("250000", "250k"), ("1m", "1m"), ("1кк", "1m"), ("1М", "1m"),
+                        ("1000000", "1m"), ("99k", None), ("2m", None), ("0", None), ("", None), ("big", None)):
+            self.assertEqual(hub.window_size(s), want, s)
+        h = self.owner_hub()
+        ln = h.st["links"]["s"]
+        for val, want in (("300к", "300k"), ("AUTO", "auto"), ("5", "auto"), ("huge", "auto")):
+            h.send(text="/window " + val)
+            self.assertEqual(ln["opts"].get("window"), want)
+        self.assertEqual(h.told().count("I do not know"), 2)
+        self.assertEqual(hub.merge_flags(["-n", "x", "--autocompact", "250k", "--model", "opus"], {"window": "1m"}),
+                         ["--model", "opus", "--autocompact", "1m"])
+        self.assertEqual(hub.merge_flags(["--autocompact", "250k"], {"model": "opus"}), ["--model", "opus", "--autocompact", "250k"])
+
     def test_unreachable_service_is_reported_once(self):
         for state, want in (("reachable", 0), ("unreachable (connect EPERM)", 1)):
             h = self.owner_hub()
