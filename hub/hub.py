@@ -59,6 +59,7 @@ KEEP_DAYS = 30            # downloaded files and copies made before a rewind
 LOG_BYTES = 2_000_000
 GROUP_SESSION = N("⚠️ This is a session of a group: the members see its answers. I do not connect it to the private chat.")
 FORK = N(" · fork")        # at the end of a session name
+SOUNDS = {"all": N("🔔 Everything as usual"), "need": N("🔕 Only when I am needed"), "off": N("🔇 No sound at all")}
 DISK_GB = (1, 5)          # warn when less is free
 RETRIES = 8               # attempts to deliver a queued text, about 15 minutes in all
 UNSURE = "unsure"         # result of a delivery: the text may be running already, the owner is told and it is not sent again
@@ -731,7 +732,8 @@ class Hub(Groups):
         self.topic_error, self.topic_lost, self.topic_told = "", False, False        # why there is no topic; it may pass by itself
         self.st, damaged = self.load()
         for key, val in (("offset", 0), ("known", None), ("links", {}), ("topic_names", {}), ("outbox", []), ("work", []),
-                         ("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {})):
+                         ("defaults", {}), ("replaced", []), ("peers", {}), ("alerts", {}), ("places", {}), ("cur", None), ("msgs", {}),
+                         ("sound", "all")):
             self.st.setdefault(key, val)
         for ln in self.st["links"].values():
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
@@ -984,7 +986,8 @@ class Hub(Groups):
         if g:
             text = guest_safe(self.t, text, self.private + ([g["project"]] if g["project"] else []))
             reply_to = reply_to or self.st["places"][str(thread)].pop("reply", None)
-        elif self.single and thread and thread != self.st["cur"]:
+        silent = silent or not g and not to and self.sound_of(thread) == "off"
+        if not g and self.single and thread and thread != self.st["cur"]:
             text = "▫️ **%s**\n\n%s" % ((self.by_topic(thread)[1] or {}).get("name"), text)
         parts = split_md(redact(text).encode("utf-8", "replace").decode("utf-8"))
         for i, part in enumerate(parts):
@@ -996,6 +999,35 @@ class Hub(Groups):
             self.st["outbox"].append(x)
         self.calls.pop(("draft", thread), None)          # an old draft must not appear after the message
         self.wake.set()
+
+    def sound_of(self, topic):
+        """all; need: only questions, permissions and warnings; off."""
+        return ((self.by_topic(topic)[1] if topic else None) or {}).get("sound") or self.st["sound"]
+
+    def choose_sound(self, topic, val=""):
+        """/sound: for the session of the topic, or for all sessions that have no setting of their own."""
+        _, ln = self.by_topic(topic) if topic else (None, None)
+        if val == "same" and ln:
+            ln.pop("sound", None)
+        elif val in SOUNDS:
+            if ln:
+                ln["sound"] = val
+            else:
+                self.st["sound"] = val
+        elif val:
+            return self.say(topic, self.t("I do not know \"%s\". Possible values: %s.") % (val, ", ".join(SOUNDS)))
+        now, own = self.sound_of(topic), bool(ln and ln.get("sound"))
+        if val:
+            self.save()
+            return self.say(topic, "%s — %s." % (self.t(SOUNDS[now]), self.t("for this session") if own else self.t("for all sessions")), silent=True)
+        kb = [[{"text": ("✓ " if k == now and (own or not ln) else "") + self.t(v), "callback_data": "snd:%d:%s" % (topic if ln else 0, k)}]
+              for k, v in SOUNDS.items()]
+        if ln:
+            kb += [[{"text": ("" if own else "✓ ") + self.t("As for all sessions"), "callback_data": "snd:%d:same" % topic}],
+                   [{"text": self.t("Set for all sessions…"), "callback_data": "snd:0:menu"}]]
+        return self.say(topic, self.t("**Sound** %s\n\nNow: %s\n\n\"Only when I am needed\" leaves the sound for questions, permission requests and "
+                                      "warnings. Finished answers come silently.") % (
+            self.t("for this session") if ln else self.t("for all sessions"), self.t(SOUNDS[now])), buttons=kb, silent=True)
 
     def later(self, key, method, done=None, **params):
         """A call whose latest version is enough: drafts, edits, topic names. done(result) after success."""
@@ -2632,6 +2664,8 @@ class Hub(Groups):
         arg = ((m.get("text") or "").split() + ["", ""])[1]
         if cmd[1:] in OPTIONS:
             return self.choose(topic, cmd[1:], arg)
+        if cmd == "/sound":
+            return self.choose_sound(topic, arg.lower())
         if cmd in ("/rename", "/fork"):
             if not sid:
                 return self.say(topic, self.no_session())
@@ -2764,6 +2798,9 @@ class Hub(Groups):
         if act == "que":
             what, topic = rest.split(":")
             return self.on_queue_button(what, int(topic))
+        if act == "snd":
+            topic, val = rest.split(":", 1)
+            return self.choose_sound(int(topic) or None, "" if val == "menu" else val)
         if act == "opt":
             topic, key, val = rest.split(":", 2)
             return self.choose(int(topic) or None, key, val)
@@ -2997,7 +3034,7 @@ class Hub(Groups):
                     else:
                         self.say(ln["topic"], quote("💻 " + e[1], 600), silent=True)
                 else:
-                    self.say(ln["topic"], e[1], silent=not e[2])
+                    self.say(ln["topic"], e[1], silent=not e[2] or not self.group_of(ln["topic"]) and self.sound_of(ln["topic"]) != "all")
                     if ln.get("turn"):
                         ln["turn"] = None    # a group: the next question may go
                     lv["draft"] = 0          # the message replaced the draft on the screen
@@ -3198,6 +3235,7 @@ class Hub(Groups):
             {"command": "effort", "description": self.t("Reasoning effort")},
             {"command": "mode", "description": self.t("Permission mode")},
             {"command": "window", "description": self.t("Context size: 250k, 1m…")},
+            {"command": "sound", "description": self.t("Sound of notifications")},
             {"command": "rename", "description": self.t("Rename the session") if self.single else self.t("Rename the session and the topic")},
             {"command": "fork", "description": self.t("Continue with the same memory in a new session") if self.single else
              self.t("Continue with the same memory in a new topic")},

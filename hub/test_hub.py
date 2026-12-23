@@ -756,6 +756,25 @@ class T(unittest.TestCase):
                 else:
                     self.assertEqual(flags, job.get("respawnFlags"))
 
+    def test_sound(self):
+        h = self.owner_hub()
+        ln, out = h.st["links"]["s"], h.st["outbox"]
+        loud = lambda *a, **k: (h.say(*a, **k), not out[-1]["silent"])[1]
+        for val, answer, question in (("all", True, True), ("need", False, True), ("off", False, False)):
+            h.send(text="/sound " + val)
+            self.assertEqual((ln["sound"], h.sound_of(7) == "all", loud(7, "question"), loud(None, "warning")), (val, answer, question, True))
+        h.choose_sound(7, "same")
+        self.assertNotIn("sound", ln)
+        h.choose_sound(None, "off")
+        self.assertEqual((h.st["sound"], loud(7, "x"), loud(None, "x")), ("off", False, False))
+        h.choose_sound(7, "need")
+        self.assertEqual((loud(7, "x"), loud(None, "x")), (True, False))
+        h.choose_sound(7)
+        self.assertEqual([b["text"][:1] for row in out[-1]["kb"] for b in row].count("✓"), 1)
+        h.send(text="/sound loud")
+        self.assertIn("I do not know", h.told())
+        self.assertEqual(ln["sound"], "need")
+
     def test_unreachable_service_is_reported_once(self):
         for state, want in (("reachable", 0), ("unreachable (connect EPERM)", 1)):
             h = self.owner_hub()

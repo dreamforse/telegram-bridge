@@ -555,6 +555,18 @@ TEXTS = {
     "Connect running sessions": "Подключить идущие сессии",
     "Groups and their settings": "Группы и их настройки",
     "Card of the session or a summary of all": "Карточка сессии или сводка по всем",
+    "🔔 Everything as usual": "🔔 Всё как обычно",
+    "🔕 Only when I am needed": "🔕 Только когда нужен я",
+    "🔇 No sound at all": "🔇 Полная тишина",
+    "for this session": "для этой сессии",
+    "for all sessions": "для всех сессий",
+    "As for all sessions": "Как у всех",
+    "Set for all sessions…": "Настроить для всех…",
+    "Sound of notifications": "Звук уведомлений",
+    "**Sound** %s\n\nNow: %s\n\n\"Only when I am needed\" leaves the sound for questions, permission requests and "
+    "warnings. Finished answers come silently.":
+        "**Звук** %s\n\nСейчас: %s\n\n«Только когда нужен я» — звук остаётся у вопросов, запросов разрешения и предупреждений. "
+        "Готовые ответы приходят тихо.",
     "Context size": "Размер контекста",
     "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
     "Any size: `/window 250k`":
