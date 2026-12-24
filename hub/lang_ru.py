@@ -634,10 +634,16 @@ TEXTS = {
     "✖️ Cancelled, nothing was sent.": "✖️ Отменено, ничего не отправил.",
     "📤 On the way. Sleeping sessions wake up one after another.": "📤 Отправляю. Спящие сессии бужу по очереди.",
     "✅ Sent.": "✅ Отправлено.",
+    "✅ Sent: %s": "✅ Отправлено: %s",
     "➕ No, this is a new task": "➕ Нет, это новая задача",
     "(your question was: %s)": "(твой вопрос был: %s)",
     "⚠️ Not sent, these questions are closed or changed: %s": "⚠️ Не отправил, эти вопросы уже закрыты или изменились: %s",
     "⚠️ Not delivered, the session is disconnected: %s": "⚠️ Не доставлено, сессия отключена: %s",
+    "🕓 Not delivered yet, I will try again myself: %s": "🕓 Пока не доставлено, попробую ещё раз сам: %s",
+    "↩️ Taken back, not sent: %s": "↩️ Отозвано, не отправлено: %s",
+    "⚠️ Not certain, check it: %s": "⚠️ Не уверен, что дошло, проверь: %s",
+    "⚠️ Look closely: inside of an answer stands something like an answer to question %s. Write it on a line of its own.":
+        "⚠️ Проверь: внутри одного из ответов есть что-то похожее на ответ на вопрос %s. Напиши его с новой строки.",
     "❓ **%s** has an open question with buttons. Answer it there first, your answer goes right after it.":
         "❓ У сессии **%s** открыт вопрос с кнопками. Сначала ответь там, твой ответ уйдёт сразу после него.",
     "🔐 **%s** waits for a permission first. Your answer goes there right after it.":

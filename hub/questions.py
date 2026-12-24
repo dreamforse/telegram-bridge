@@ -4,6 +4,7 @@ A model without tools reads the new part of every talk and returns the open ques
 number that stays with it, and a message of its own in the topic of its session, the card. The digest is a list of links to the
 cards. The owner answers with "1 yes, 2 no" (parse_answers()), and the hub sends the answers to the sessions.
 """
+import json
 import re
 import time
 
@@ -155,39 +156,50 @@ def next_number(last, used):
 # ---- the answers of the owner ----------------------------------------------------
 # parse_answers() leaves single spaces and at most two line breaks, so that these expressions stay fast on any text
 WORDS = re.compile(r"(?:да|нет|ок|ага|yes|no|ok)(?!\w)").pattern
-SIGN = r"(?:[+✅❌👍👎?]\ufe0f?|[-–—](?!\d))"
-ONE = r"\d{1,3}(?:[-–—]\d{1,3})?(?!\d)(?![.:]\d)"           # 5 or 5-7; not 24.12, 10:07 or 316960
+FACE = r"[+✅❌👍👎👌]\ufe0f?[\U0001F3FB-\U0001F3FF]?"
+SIGN = "(?:" + FACE + r"|\?|[-–—](?!\d))"
+# 5 or 5-7; not 24.12, 10:07, 316960, and never the beginning of 2-3 days, 15-th or 8-917-123
+ONE = r"\d{1,3}(?:[-–—]\d{1,3})?(?!\d)(?![.:]\d)(?![-–—](?!" + WORDS + r")\w)"
 JOIN = re.compile(r" ?(?:,|&|\bи\b|\band\b) ?").pattern
 LIST = ONE + "(?:" + JOIN + ONE + "){0,40}(?!" + JOIN + r"\d)"         # 1, 2 and 5-7, never a part of it
 MARK = re.compile(r"(?:[-*•>] )?[(\[*]{0,3}(?:(?:по|на|п\.|пункт|вопрос|question) ?)?(?:№|\#)? ?[(\[*]{0,3}").pattern
-UNIT = re.compile(r"(?:шт|штук[аи]?|день|дня|дней|недел[яиью]|недель|месяц(?:а|ев)?|лет|года?|годов|часа?|часов|мин|минут[аы]?|сек|секунд[аы]?|раза?|млн|млрд|тыс|руб|"
-                  r"рублей|р|кг|гр?|км|м|к|k|гб|мб|тб|gb|mb|tb|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|days?|weeks?|"
-                  r"months?|years?|hours?|minutes?|times?|pcs)(?!\w)|[%₽$€]").pattern
+ALSO = re.compile(r"(?:и|а|но|and|but) ").pattern
+UNIT = re.compile(r"(?:шт|штук[аи]?|раза?|чел|человека?|день|дн|дня|дней|нед|недел[яиью]|недель|мес|месяц(?:а|ев)?|лет|года?|годов|ч|часа?|часов|мин|минут[аы]?|сек|"
+                  r"секунд[аы]?|утра|вечера|ночи|числа|тыс|тысяч[аиу]?|млн|миллион\w*|млрд|миллиард\w*|процент\w*|руб|рубл\w+|р|доллар\w*|евро|кг|гр?|км|м|к|k|гб|мб|тб|gb|"
+                  r"mb|tb|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|янв|фев|мар|апр|июн|июл|авг|сен|сент|окт|ноя|нояб|дек|days?|"
+                  r"weeks?|months?|years?|hours?|minutes?|times?|pcs|am|pm|percent|thousand|million|dollars?|euros?|(?:jan|febr)(?:uary)?|feb|mar(?:ch)?|apr(?:il)?|may|june?|"
+                  r"july?|aug(?:ust)?|(?:sept?|octo?|nov|dec)(?:em)?(?:ber)?)(?!\w)|[%₽$€]").pattern
 # short answers one after another: "1 + 2 - 3 yes"
-PAIR = re.compile(r"\s*" + MARK + "(" + LIST + r")[)\]*]{0,3} ?(?:[).:=]{1,3} ?)?(" + SIGN + "|" + WORDS + r")(?:\s*[,;.]\s*|\s+|\Z)", re.I)
+PAIR = re.compile(r"\s*(?:" + ALSO + ")?" + MARK + "(" + LIST + r")[)\]*]{0,3} ?(?:[).:=]{1,3} ?)?(" + SIGN + "|" + WORDS + r")(?:\s*[,;.]\s*|\s+|\Z)", re.I)
 HEAD = re.compile(
-    r"(?:\A|(?<=\n)|(?<=[,;.!?])(?=\s)|(?<=[+✅❌👍👎\ufe0f])(?=\s)|(?<=(?<![^\W\d_])(?:да|ок|no|ok))(?=\s)|(?<=(?<![^\W\d_])(?:нет|ага|yes))(?=\s)|"
-    r"\A[^\d\n]{1,60}:(?=\s))\s*" + MARK + "(" + LIST + r")[)\]*]{0,3}"
+    r"(?:\A|(?<=\n)|(?<=[,;.!?])(?=\s)|(?<=[+✅❌👍👎👌\ufe0f\U0001F3FB-\U0001F3FF])(?=\s)|(?<=(?<![^\W\d_])(?:да|ок|no|ok))(?=\s)|"
+    r"(?<=(?<![^\W\d_])(?:нет|ага|yes))(?=\s))\s*(?:" + ALSO + r"(?=\d{1,3} ?(?:" + SIGN + "|" + WORDS + ")))?" + MARK + "(" + LIST + r")[)\]*]{0,3}"
     r"(?: ?(?=" + SIGN + r" ?(?:[,;.!?\n]|\Z))"                        # the sign is the whole answer
     r"| ?[).:=–—-]{1,3}\s*(?=\S)"                                     # "5: 2 disks"
-    r"|(?: |\n+)(?!" + UNIT + r")(?=[^\s\d,;])|(?=" + SIGN + "|" + WORDS + r")|(?=\s*(?:[,;.]|\Z|\n)))", re.I)
+    r"|(?: |\n+)(?!" + UNIT + r")(?=[^\s\d,;])|(?=" + SIGN + "|" + WORDS + r")|(?P<none>(?=\s*(?:[,;.]|\Z|\n))))", re.I)
 SPACED = re.compile(r"\d [-–—] \d{1,3} ?[).:=]{0,3} ?" + WORDS, re.I)          # "1 - 4 yes": a range or two answers?
+INTRO = re.compile(r"\A(?:мои )?(?:ответы?|answers?):\s*", re.I)
+FIRST = re.compile(r"(?:(?:^|[\s,;.])" + WORDS + "|" + FACE + r")\s*\Z", re.I)                         # "yes 1, no 2"
+HEADING = re.compile(r"(?:\A|[.;,\n] ?)[^\d\n:.;,]{1,60}:(?: ?|\n(?=" + ONE + JOIN + "))" + LIST + r" ?(?:[;.\n]|\Z|, ?(?!\d))", re.I)      # "Yes: 1, 2. No: 3"
+INSIDE = re.compile(r"(?<![\w.,:№#-])(\d{1,3}) (?:не |not )?(?:" + FACE + "|" + WORDS + r"|(?:согласен|согласна|разрешаю|запрещаю|agree|approve|allow)(?!\w))", re.I)
 
 
 def parse_answers(text, known):
     """What the owner has written in the topic of the digest: "1 yes, 2 no; 3-5 later". known: the numbers of all questions, also closed ones.
     -> {got: [(number, answer)], rest: the text before the first number, unknown: numbers in a list that do not exist, empty: numbers without
-    an answer, twice: numbers whose answers were joined, unclear: more than one reading is possible, nothing may be sent}.
+    an answer, twice: numbers whose answers were joined, inside: numbers in an answer that look like the next answer, unclear: more than one
+    reading is possible, nothing may be sent}.
     The owner sees all of it before anything is sent."""
     text = re.sub(r"\n{3,}", "\n\n", re.sub(r" ?\n ?", "\n", re.sub(r"[^\S\n]+", " ", text))).strip()
-    out = {"got": [], "rest": text, "unknown": [], "empty": [], "twice": [], "unclear": False}
+    text = INTRO.sub("", text)
+    out = {"got": [], "rest": text, "unknown": [], "empty": [], "twice": [], "inside": [], "unclear": False}
     heads, end, pairs = [], 0, list(PAIR.finditer(text))
     for m in pairs:
         if m.start() != end:
             break
         end = m.end()
     signs = bool(pairs) and end == len(text)
-    if SPACED.search(text) and not (signs and all(re.fullmatch(SIGN, m[2]) for m in pairs)):
+    if HEADING.search(text) or SPACED.search(text) and not (signs and all(re.fullmatch(SIGN, m[2]) for m in pairs)):
         return dict(out, unclear=True)
     for m in pairs if signs else HEAD.finditer(text):
         ranges = [[int(x) for x in re.split("[-–—]", part)] for part in re.findall(ONE, m[1])]
@@ -201,14 +213,18 @@ def parse_answers(text, known):
             heads.append((m, numbers, [str(n) for r in ranges for n in {r[0], r[-1]} if str(n) not in known]))
     if not heads:
         return out
-    out["rest"] = text[:heads[0][0].start()].strip(" \t\r\n,;:")
-    if re.search(r"(?:^|[\s,;.])" + WORDS + r"\s*$", text[:heads[0][0].start()], re.I):        # "yes 1, no 2"
+    before = text[:heads[0][0].start()]
+    out["rest"] = before.strip(" \n,;:")
+    if FIRST.search(before):
         return dict(out, unclear=True)
     single, wide = {}, {}
     for i, (m, numbers, unknown) in enumerate(heads):
-        answer = (m[2] if signs else text[m.end():heads[i + 1][0].start() if i + 1 < len(heads) else len(text)]).strip().rstrip(",; \t\r\n")
+        answer = m[2] if signs else "" if m["none"] is not None else text[m.end():heads[i + 1][0].start() if i + 1 < len(heads) else len(text)].strip(" \n,;")
         answer = re.sub(r"(?i)^(" + WORDS + r")\.$", r"\1", answer)
         out["unknown"] += unknown
+        if answer.endswith(":"):             # a heading: "Yes:\n1\n2\nNo:\n3"
+            return dict(out, unclear=True)
+        out["inside"] += [n for n in INSIDE.findall(answer) if n in known and n not in [i for i, _ in numbers]]
         for n, by_range in numbers:
             if n not in known:
                 continue
@@ -221,6 +237,20 @@ def parse_answers(text, known):
     out["got"] = list({**wide, **single}.items())            # "5 no, 1-10 yes": the number itself is more exact than a range
     out["empty"] = [n for n in dict.fromkeys(out["empty"]) if n not in single and n not in wide]
     return out
+
+
+def covers(window, answers, mask):
+    """Do these answers leave nothing open in the window? window: {id, qs, i}, the questions before i were answered with the buttons.
+    answers: [{msg, parts}] with the words of the questions, which were copied from the JSON text of the window. mask hides secrets as there."""
+    mine = [a["parts"] for a in answers if a["msg"] == window["id"]]
+    if len(window["qs"]) == 1:
+        return bool(mine)
+    code = lambda x: flat(mask(json.dumps(x, ensure_ascii=False)))
+    whole, short, found = [code(q) for q in window["qs"]], [code(q.get("question") or "")[1:-1] for q in window["qs"]], set()
+    for parts in mine:
+        hits = {i for i in range(len(whole)) for p in parts if p in whole[i] or short[i] and short[i] in p}
+        found |= hits if len(hits) == 1 else set()       # an answer that fits to several questions proves nothing
+    return all(i in found for i in range(window["i"], len(whole)))
 
 
 # ---- what the owner sees ---------------------------------------------------------
