@@ -1015,6 +1015,12 @@ class T(unittest.TestCase):
         write()
         self.assertEqual((ln.get("lost"), "old answer" in h.told()), (None, False))          # an ordinary session, a fresh call
         write(use("b"))
+        write(use("d"), call("d", 99))                       # the other order
+        write(use("e"))
+        h.live.clear()                                       # the hub has restarted between the two
+        write(call("e", 99))
+        write()
+        self.assertIsNone(ln.get("lost"))
         h.rows["s"].update(status="busy", pid=5)
         h.refresh()
         write(call("c", 99), blob("first"), blob("second"))

@@ -731,9 +731,10 @@ def screen_answer(screen):
 def watch_journal(lv, d):
     """Claude Code writes a service record of every call and request. If the messages themselves stop coming (seen after
     /rewind on the computer), the records are all there is. -> texts of the assistant that no message has brought"""
-    j = lv.setdefault("journal", {"calls": {}, "texts": []})
+    j = lv.setdefault("journal", {"calls": {}, "texts": [], "used": []})
     if d.get("type") == "call-started":
-        j["calls"][d.get("toolUseId")] = unix(d.get("timestamp"))
+        if d.get("toolUseId") not in j["used"]:              # the record comes before or after the message
+            j["calls"][d.get("toolUseId")] = unix(d.get("timestamp"))
     elif d.get("type") == "api-request-blob" and (d.get("message") or {}).get("role") == "assistant":
         c = d["message"].get("content")
         j["texts"] += [b["text"].strip() for b in c if isinstance(b, dict) and b.get("type") == "text" and (b.get("text") or "").strip()] \
@@ -743,6 +744,7 @@ def watch_journal(lv, d):
         for b in c if isinstance(c, list) else []:
             if isinstance(b, dict) and b.get("type") == "tool_use":
                 j["calls"].pop(b.get("id"), None)
+                j["used"] = j["used"][-300:] + [b.get("id")]
         j["texts"] = []
         return True
     return False
@@ -3306,7 +3308,12 @@ class Hub(Groups):
         if not j or self.group_of(ln["topic"]):
             return
         if not ln.get("lost"):
-            if not any(time.time() - t > 30 for t in j["calls"].values()):
+            late = [i for i, t in j["calls"].items() if time.time() - t > 30]
+            written = [x for x in self.tail(sid) if b'"tool_use"' in x and b'"assistant"' in x] if late else []
+            for i in late:                   # the message may stand before the place where this hub has started to read
+                if any(str(i).encode() in x for x in written):
+                    j["calls"].pop(i)
+            if not any(i in j["calls"] for i in late):
                 return
             ln["lost"] = {"at": time.time(), "shown": ""}
             self.log("the journal has stopped", sid[:8])
