@@ -154,13 +154,19 @@ Many sessions ask you something, and the questions drown in their topics. `/dige
   session, its advice, and the whole answer under a collapsed line. The number stays until you answer.
 - The digest comes to its own topic. Every line is a link to such a message. On the phone open the digest from the list of topics, not
   from the common list: then "Back" returns to it.
-- Answer in the topic of the digest in one message: `1 yes, 2 no, 5-7 later`. The hub shows what goes where and sends it after you
-  press the button. If your message has more than one reading, it asks. You can also reply to the message with the question.
+- The list goes by number, a session stands above its questions. "🔄 Update" does not move or delete anything: the list stays in its place,
+  answered and closed questions get a ✅, new ones come below with the next numbers. `/digest` or "📋 Send the list again" sends the whole
+  list anew, the older one stays for reading.
+- Answer in the topic of the digest in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave
+  out the numbers that you do not want to answer now; a dash (`5. -`) among other answers also skips a question. The hub shows what goes
+  where and sends it after you press the button. If your message has more than one reading, it asks. You can also reply to the message
+  with the question.
+- No agent reads the topic of the digest, only the hub: it understands numbers and buttons. To talk to a session, write in its topic.
 - Each session gets your answers together with its questions. Sleeping sessions wake up one after another. If a session waits for a
   permission, your answer waits too: a text would refuse the request.
 
 Any session can start it too. `python hub/send.py --install-skill` teaches them: tell a session "send me the digest". `python
-hub/send.py --digest --print` prints it with the links.
+hub/send.py --digest --print` prints it with the links, `--digest --refresh` does the same as the button "🔄 Update".
 
 What it does not see: sessions without a topic, sessions of groups, and sessions that are silent for more than 14 days (these are named
 at the end). A model can miss a question or misjudge it, so important things are worth a look in the topic.

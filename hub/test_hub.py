@@ -1195,7 +1195,7 @@ class T(unittest.TestCase):
         h.write = lambda text, n=70, thread=0, **k: h.on_message({k: v for k, v in self.msg(
             n, thread or h.st["digest"]["topic"], text=text, **k).items() if thread is not None or k != "message_thread_id"})
         h.press = lambda data, msg=9: h.on_callback({"from": {"id": 1}, "data": data, "message": {"message_id": msg, "chat": {"id": 1}}})
-        h.pages = lambda: "\n".join(h.box[p["msg"]][2] for p in h.st["digest"]["pages"])
+        h.pages = lambda: "\n".join(h.box[p["msg"]][2] for p in h.st["digest"]["pages"] + [h.st["digest"]["foot"]])
         return h
 
     def test_digest_links_to_the_exact_messages(self):
@@ -1278,11 +1278,78 @@ class T(unittest.TestCase):
         self.assertTrue(h.box[cards[beta]][2].startswith("✅"))
         self.assertEqual({n: x["card"] for n, x in h.items.items()}, cards)       # the other cards stay
         self.assertNotIn("beta", h.pages())
-        self.assertFalse(set(old) & set(h.box))              # the old digest is deleted
+        self.assertIn("⬇️ There is a newer list below", h.box[old[0]][2])           # the old list stays, he may be reading it
         h.talks["beta"] += [("beta-4", hub.time.time(), "final", "One more thing")]
         h.found["beta"], h.settled["beta"] = [("Tidy up", "Shall I go on?")], []
         h.run()
         self.assertEqual(sorted(h.items), ["1", "2", "3", "4"])                   # a new question gets a new number
+
+    def test_refresh_keeps_the_list_in_its_place(self):
+        h = self.digest_hub()
+        h.run()
+        d = h.st["digest"]
+        pages, foot, before = [p["msg"] for p in d["pages"]], d["foot"]["msg"], set(h.box)
+        h.write("1 yes", 70)
+        h.press("dg:go:70")
+        for _ in range(9):
+            h.flush()
+        for name, title in (("alpha", "Tidy up"), ("gamma", "Buy disks")):
+            h.talks[name] += [(name + "-2", hub.time.time(), "final", "Done. Shall I go on?")]
+            h.found[name] = [(title, "Shall I go on?")]
+        h.settled["gamma"] = [{"n": 3, "by": "m2"}]
+        h.press("dg:new:")
+        for _ in range(60):
+            h.flush()
+        self.assertEqual([p["msg"] for p in d["pages"]][:len(pages)], pages)
+        self.assertEqual(before - set(h.box), {foot})        # only the message with the button has moved to the end
+        first, new = h.box[pages[0]][2], h.box[d["pages"][-1]["msg"]][2]
+        self.assertIn("✅ 1\\. Allow alpha to go on → **yes**", first)
+        self.assertIn("✅ 3\\. Allow gamma to go on", first)
+        self.assertIn("**📋 Waiting for your answer: 3**", first)
+        self.assertNotIn("Tidy up", first)
+        self.assertTrue(new.startswith("**🆕 New questions**"))
+        self.assertIn("Tidy up", new)
+        self.assertIn("Buy disks", new)
+        self.assertEqual(max(h.box), d["foot"]["msg"])
+        self.assertRegex(h.box[d["foot"]["msg"]][2], r"^🔄 Up to date .*: 2 new, 2 closed since the last time\.")
+        count = len(h.box)
+        self.assertEqual(h.digest_request("alpha", "refresh"), ("started", ""))    # nothing new: no message is added
+        for _ in range(60):
+            h.flush()
+        self.assertEqual((len(h.box), len(d["pages"])), (count, len(pages) + 1))
+        self.assertIn(": 0 new, 0 closed", h.box[d["foot"]["msg"]][2])
+        h.press("dg:all:")                   # the whole list again, only with what is open
+        for _ in range(60):
+            h.flush()
+        self.assertTrue(set(pages) < set(h.box))
+        self.assertIn("⬇️ There is a newer list below", h.box[pages[0]][2])
+        self.assertEqual(re.findall(r"\*\*(\d+)\\\.", h.pages()), ["2", "4", "5"])
+        self.assertNotIn("New questions", h.pages())
+        d["foot"]["at"] -= 3 * 86400         # too old to be deleted
+        old = d["foot"]["msg"]
+        h.press("dg:new:")
+        for _ in range(60):
+            h.flush()
+        self.assertEqual(h.box[old][2], "⬇️")
+
+    def test_dash_means_no_answer(self):
+        h = self.digest_hub()
+        h.run()
+        h.write("1. yes; 2. I pay myself. It is on me. 3. -")
+        box = h.st["outbox"][-1]["md"]
+        self.assertIn("1\\. Allow alpha to go on  \n→ **yes**", box)
+        self.assertIn("→ **I pay myself. It is on me.**", box)
+        self.assertIn("Skipped because of the dash, still open: 3", box)
+        self.assertNotIn("Allow gamma", box)
+        h.write("1 +, 2 -, 3 👍", 71)        # among signs it is a refusal
+        box = h.st["outbox"][-1]["md"]
+        self.assertEqual(re.findall(r"→ \*\*(.+?)\*\*", box), ["yes", "no", "👍"])
+        h.write("2 -", 72)
+        self.assertEqual(re.findall(r"→ \*\*(.+?)\*\*", h.st["outbox"][-1]["md"]), ["no"])
+        h.press("dg:go:71")
+        for _ in range(4):
+            h.digest_mail()
+        self.assertIn("Allow beta to go on\": no", "".join(h.got))
 
     def test_digest_leaves_out_equal_and_settled_questions(self):
         h = self.digest_hub()
@@ -1290,10 +1357,11 @@ class T(unittest.TestCase):
         h.run()
         first, second = h.items["1"], h.items["2"]
         self.assertNotIn(second["title"], h.pages().split("<details>")[0])
-        self.assertIn("for example `3 yes, 1 no`.", h.pages())
+        self.assertIn("for example `1. yes; 3. no`, or", h.pages())
         self.assertIsNone(second["card"])
         self.assertIn("**📋 Waiting for your answer: 2**", h.pages())
-        self.assertLess(h.pages().index(h.items["3"]["title"]), h.pages().index(first["title"]))       # the urgent one is the first
+        self.assertIn("🔥 **First of all:** [3](", h.pages())
+        self.assertLess(h.pages().index(first["title"]), h.pages().index(h.items["3"]["title"]))        # the list itself goes by number
         self.assertIn("<details><summary>Left out as settled or repeated: 1</summary>", h.pages())
         self.assertIn("2\\. Allow beta to go on (beta) — the same as 1", h.pages())
         first.update(state="closed")
@@ -1659,7 +1727,13 @@ class T(unittest.TestCase):
         self.assertEqual([len(hub.split_md(p)) for p in pages], [1] * len(pages))
         self.assertEqual([h.box[p["msg"]][2] for p in h.st["digest"]["pages"]], pages)
         self.assertEqual(sum(p.count("post=") for p in pages) - 59, 210)
-        self.assertIn("Left out as settled or repeated: 60", pages[-1])
+        foot = h.box[h.st["digest"]["foot"]["msg"]][2]
+        self.assertIn("Left out as settled or repeated: 60", foot)
+        short = questions.left_out(h.t, hub.md, h.items, [], h.topic_name, 3000)
+        self.assertEqual(len(re.findall(r"(?m)^\d+\\\.", short)) + len(short.split("And also: ")[1].split(",")), 60)              # the rest as numbers
+        self.assertLess(len(short.encode()), 3500)
+        self.assertLess(len(foot.encode()), hub.RICH_BYTES)
+        self.assertEqual(re.findall(r"\*\*(\d+)\\\.", "".join(pages)), [n for n in sorted(h.items, key=int) if n in h.digest_shown()])        # 1 ... x
         x = {"state": "open", "title": "Ж" * 140, "parts": ["Ж" * 900] * 5, "advice": "Ж" * 90, "due": "Ж" * 50, "at": 1}
         for full in ("Ж" * 30000, "```\n" + "ж\n" * 9000, "</details>" * 3000):
             text = questions.card(h.t, hub.md, "1", x, full)
@@ -1791,22 +1865,22 @@ class T(unittest.TestCase):
 
     def test_a_session_asks_for_the_digest(self):
         h = self.digest_hub()
-        self.assertEqual(h.digest_request("alpha", False), ("started", ""))
-        state, text = h.digest_request("alpha", True)
-        self.assertEqual((state, text.split("**To answer:**")[0]), ("sent", h.pages().split("**To answer:**")[0]))
+        self.assertEqual(h.digest_request("alpha", "send"), ("started", ""))
+        state, text = h.digest_request("alpha", "text")
+        self.assertEqual((state, text.split("**To answer:**")[0].strip()), ("sent", h.pages().split("**To answer:**")[0].strip()))
         self.assertIn("tg://resolve", text)
         self.assertIn("open [the topic of the digest](https://t.me/bot/%d)" % h.st["digest"]["topic"], text)       # not "write here"
         self.assertEqual([1 for _, topic, _ in h.box.values() if topic is None], [])             # no notes in the common list
         self.assertTrue(h.digesting.acquire(blocking=False))                       # one is being made: it is enough
         hub.threading.Timer(0.2, h.digesting.release).start()
         h.read.clear()
-        self.assertEqual((h.digest_request("beta", True)[0], h.read), ("sent", []))
+        self.assertEqual((h.digest_request("beta", "text")[0], h.read), ("sent", []))
         h.digest_error = "limit"
         self.assertTrue(h.digesting.acquire(blocking=False))
         hub.threading.Timer(0.2, h.digesting.release).start()
-        self.assertEqual(h.digest_request("beta", True), ("not sent", "limit"))
+        self.assertEqual(h.digest_request("beta", "text"), ("not sent", "limit"))
         h.is_group = lambda sid: True
-        self.assertEqual(h.digest_request("guest", True)[0], "not sent")
+        self.assertEqual(h.digest_request("guest", "text")[0], "not sent")
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_scheduled_hub_is_not_a_background_program(self):

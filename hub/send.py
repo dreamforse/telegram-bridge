@@ -4,6 +4,7 @@ The hub must be running; only the standard library is used.
 
     python hub/send.py report.pdf table.csv --caption "What it is"
     python hub/send.py --digest            the digest comes to its topic in Telegram in a few minutes
+    python hub/send.py --digest --refresh  only bring the list that is there up to date
     python hub/send.py --digest --print    wait for it and print it here, with the links
     python hub/send.py --install-skill     tell all sessions of Claude Code about these commands
 
@@ -101,12 +102,13 @@ def main():
     p.add_argument("--wait", type=int, default=100, help="seconds to wait for the result of each file")
     p.add_argument("--digest", action="store_true", help="make a digest of the open questions of all sessions")
     p.add_argument("--print", action="store_true", dest="full", help="with --digest: wait for it and print it")
+    p.add_argument("--refresh", action="store_true", help="with --digest: bring the list that is there up to date, new questions come below it")
     p.add_argument("--install-skill", action="store_true")
     a = p.parse_args()
     if a.install_skill:
         return install()
     if a.digest:
-        state, text = ask(a.session, 570 if a.full else 60, digest="text" if a.full else "send")
+        state, text = ask(a.session, 570 if a.full else 60, digest="text" if a.full else "refresh" if a.refresh else "send")
         print("%s\n%s" % (state, text) if text else state)
         sys.exit({"started": 0, "sent": 0, "not sent": 1}.get(state, 2))
     if not a.files:

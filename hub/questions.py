@@ -311,13 +311,17 @@ def page(t, md, groups, items, names, url):
     return "\n\n".join(out)
 
 
-def left_out(t, md, items, settled, names):
-    """What the digest does not show although nobody has answered it there, so that a mistake of the model can be seen."""
+def left_out(t, md, items, settled, names, room):
+    """What the digest does not show although nobody has answered it there, so that a mistake of the model can be seen. room: bytes"""
     out = [(n, "%s\\. %s — %s" % (n, md(items[n]["title"]), md(items[n]["by"]))) for n in settled if n in items]
     out += [(n, "%s\\. %s (%s) — %s" % (n, md(x["title"]), md(names(x["topic"])), t("the same as %s") % x["same"])) for n, x in items.items()
             if x["state"] == "open" and x.get("same") in items and items[x["same"]]["state"] != "closed"]
-    more = [t("And also: %s") % ", ".join(n for n, _ in out[40:])] if out[40:] else []
-    return "<details><summary>%s</summary>\n\n%s\n\n</details>" % (t("Left out as settled or repeated: %d") % len(out), "\n\n".join([x for _, x in out[:40]] + more)) if out else ""
+    lines, rest = [], []
+    for n, line in out:
+        room -= len(line.encode("utf-8")) + 2
+        lines, rest = (lines + [line], rest) if room > 0 else (lines, rest + [n])
+    lines += [t("And also: %s") % ", ".join(rest)] if rest else []
+    return "<details><summary>%s</summary>\n\n%s\n\n</details>" % (t("Left out as settled or repeated: %d") % len(out), "\n\n".join(lines)) if out else ""
 
 
 def head(t, pages, items, url, clock, stopped):

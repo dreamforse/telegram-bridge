@@ -610,12 +610,18 @@ TEXTS = {
     "Telegram does not take messages now, try again later.": "Telegram сейчас не принимает сообщения, попробуй позже.",
     "⚡ At work without questions to you: %s": "⚡ Работают без вопросов к тебе: %s",
     "⚠️ Not read, try again later: %s": "⚠️ Не прочитаны, попробуй позже: %s",
-    "**To answer:** write here in one message, for example `%s`. I show what goes where and send it after you confirm.":
-        "**Как ответить:** напиши здесь одним сообщением, например `%s`. Я покажу, что кому уйдёт, и отправлю после твоего подтверждения.",
+    "**To answer:** write here in one message, for example `%s`, or every answer on a line of its own. Leave out the numbers that you do "
+    "not want to answer now. I show what goes where and send it after you press the button.":
+        "**Как ответить:** напиши здесь одним сообщением, например `%s`, или каждый ответ с новой строки. Номера, на которые сейчас не "
+        "отвечаешь, просто пропусти. Я покажу, что кому уйдёт, и отправлю после твоей кнопки.",
     "yes": "да",
     "no": "нет",
     "your words": "свой ответ",
-    "📋 This digest is out of date, the new one is below.": "📋 Эта сводка устарела, новая ниже.",
+    "⬇️ There is a newer list below, the numbers are the same.": "⬇️ Ниже есть список новее, номера те же.",
+    "**🆕 New questions** · %s": "**🆕 Новые вопросы** · %s",
+    "🔄 Up to date %s: %d new, %d closed since the last time.": "🔄 Обновил %s: новых %d, закрыто с прошлого раза %d.",
+    "📋 Send the list again": "📋 Весь список заново",
+    "Skipped because of the dash, still open: %s": "Прочерк, поэтому пропускаю и оставляю открытыми: %s",
     "🔄 Update": "🔄 Обновить",
     "I see no answer with the number of an open question, so I have sent nothing. Write it like this: `%s: yes`.":
         "Не вижу ответа с номером открытого вопроса, поэтому ничего не отправил. Напиши так: `%s: да`.",
