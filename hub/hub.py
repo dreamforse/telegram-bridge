@@ -3309,9 +3309,9 @@ class Hub(Groups):
             return
         if not ln.get("lost"):
             late = [i for i, t in j["calls"].items() if time.time() - t > 30]
-            written = [x for x in self.tail(sid) if b'"tool_use"' in x and b'"assistant"' in x] if late else []
             for i in late:                   # the message may stand before the place where this hub has started to read
-                if any(str(i).encode() in x for x in written):
+                quoted = ('"%s"' % i).encode()
+                if any(quoted in x and json.loads(x).get("type") == "assistant" for x in self.tail(sid) if b'"tool_use"' in x):
                     j["calls"].pop(i)
             if not any(i in j["calls"] for i in late):
                 return

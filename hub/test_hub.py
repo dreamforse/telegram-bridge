@@ -1023,7 +1023,8 @@ class T(unittest.TestCase):
         self.assertIsNone(ln.get("lost"))
         h.rows["s"].update(status="busy", pid=5)
         h.refresh()
-        write(call("c", 99), blob("first"), blob("second"))
+        write(call("c", 99), blob("first"), blob("second"),
+              {"type": "api-request-blob", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c"}]}})
         write()
         self.assertEqual([h.told().count(x) for x in ("stopped writing", "first", "second", "old answer")], [1, 1, 1, 0])
         screen = "● Ran it\n\n● Done:\n  - all is well\n\n✻ Worked for 3s · done\n" + "─" * 30 + "\n❯ "
