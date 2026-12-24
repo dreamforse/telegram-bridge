@@ -713,6 +713,41 @@ def dialog(screen):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(body)).strip("\n"), options, cursor
 
 
+def unix(stamp_):
+    try:
+        return datetime.fromisoformat(str(stamp_).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+
+
+def screen_answer(screen):
+    """The last answer on the screen of an idle session: from the last "●" to the line with the time of the turn."""
+    lines = screen.split("\n")
+    end = max((i for i, x in enumerate(lines) if re.match(r"✻ .* for ", x)), default=None)
+    start = max((i for i, x in enumerate(lines[:end]) if x.startswith("● ")), default=None) if end else None
+    return "\n".join(x[2:].rstrip() for x in lines[start:end]).strip() if start is not None else ""
+
+
+def watch_journal(lv, d):
+    """Claude Code writes a service record of every call and request. If the messages themselves stop coming (seen after
+    /rewind on the computer), the records are all there is. -> texts of the assistant that no message has brought"""
+    j = lv.setdefault("journal", {"calls": {}, "texts": []})
+    if d.get("type") == "call-started":
+        j["calls"][d.get("toolUseId")] = unix(d.get("timestamp"))
+    elif d.get("type") == "api-request-blob" and (d.get("message") or {}).get("role") == "assistant":
+        c = d["message"].get("content")
+        j["texts"] += [b["text"].strip() for b in c if isinstance(b, dict) and b.get("type") == "text" and (b.get("text") or "").strip()] \
+            if isinstance(c, list) else []
+    elif d.get("type") in ("user", "assistant") and not d.get("isSidechain"):
+        c = (d.get("message") or {}).get("content")
+        for b in c if isinstance(c, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                j["calls"].pop(b.get("id"), None)
+        j["texts"] = []
+        return True
+    return False
+
+
 def no_buttons(text):
     """Telegram draws a live button from a tag in the text. An answer that repeats a hostile file must not get one: a press
     of the owner would be a command. The buttons of the hub itself never stand in the text."""
@@ -1998,6 +2033,8 @@ class Hub(Groups):
         return n
 
     def rewind(self, sid, ln, key, what, force=False):
+        if ln.get("lost"):
+            return self.say(ln["topic"], self.t("⚠️ Not possible now: the journal of this session is not written, and a rewind would lose the talk."))
         with self.lock:
             sid = self.by_topic(ln["topic"])[0] or sid       # it could move while we waited for the lock
             row = self.refresh().get(sid) or {}
@@ -2510,7 +2547,8 @@ class Hub(Groups):
             g = self.group_of(ln["topic"])
             if g and not row.get("cwd"):
                 row = dict(row, name=ln["name"], cwd=self.group_cwd(str(self.st["places"][str(ln["topic"])]["chat"]), g))
-            if (ln["opts"] or g and self.group_mislabelled(sid)) and not self.background_tasks(sid) and not is_busy(row):
+            if (ln["opts"] or g and self.group_mislabelled(sid)) and not self.background_tasks(sid) and not is_busy(row) and not (
+                    ln.get("lost") and row.get("pid")):      # a restart would lose the talk
                 if row.get("pid") and not self.halt(sid):
                     return False
                 if not g:
@@ -3262,6 +3300,38 @@ class Hub(Groups):
                 self.stop(self.topic_of(g), g.get("dropped", 0))
 
     # ---- loops ----------------------------------------------------------------
+    def lost_journal(self, sid, ln):
+        """The session works, but its messages are not in the transcript: show what the service records and the screen have."""
+        j, row = self.live.setdefault(sid, new_live()).get("journal"), self.sessions.get(sid) or {}
+        if not j or self.group_of(ln["topic"]):
+            return
+        if not ln.get("lost"):
+            if not any(time.time() - t > 30 for t in j["calls"].values()):
+                return
+            ln["lost"] = {"at": time.time(), "shown": ""}
+            self.log("the journal has stopped", sid[:8])
+            self.say(ln["topic"], self.t(
+                "⚠️ Claude Code has stopped writing the journal of this session. This can happen after `/rewind` on the computer. The session works, "
+                "and I show its answers from the service records and from the screen.\n\n**Do not restart or close it:** everything after the "
+                "rewind may be lost. New settings will wait. To be safe, ask it to save the state of its work to a file."))
+        texts, j["texts"] = j["texts"], []
+        for x in texts:
+            if x != ln["lost"]["shown"]:
+                self.say(ln["topic"], x, silent=True)
+                ln["lost"]["shown"] = x
+        if is_busy(row):
+            ln["lost"]["wait"] = True
+        elif row.get("status") == "idle" and ln["lost"].get("wait"):         # the last answer comes with no further request
+            ln["lost"]["wait"] = False
+            with self.console(sid) as c:
+                c.wait(lambda t: screen_answer(t), 8)
+                x = screen_answer(c.text())
+            if x and x != ln["lost"]["shown"]:
+                ln["lost"]["shown"] = x
+                self.say(ln["topic"], x, silent=self.sound_of(ln["topic"]) != "all")
+        if texts:
+            self.live[sid]["draft"] = 0      # the messages have replaced the draft on the screen
+
     def pump(self, sid, ln):
         """Send everything new in the transcript to the topic."""
         talk = self.talk_id(sid)
@@ -3269,6 +3339,7 @@ class Hub(Groups):
             ln.update(offset=0, since=stamp(time.time() - 60))
         ln["talk"] = talk
         path = self.transcript(sid)
+        self.lost_journal(sid, ln)
         if not path or os.path.getsize(path) <= ln["offset"]:
             return
         with open(path, "rb") as f:
@@ -3280,6 +3351,9 @@ class Hub(Groups):
             ln["offset"] += len(raw)
             try:
                 entry = json.loads(raw)
+                if watch_journal(lv, entry) and ln.get("lost") and unix(entry.get("timestamp")) > ln["lost"]["at"]:
+                    ln["lost"] = None
+                    self.say(ln["topic"], self.t("✅ The journal of the session works again."), silent=True)
                 if ln["since"] and str(entry.get("timestamp") or "") < ln["since"]:
                     continue                 # history that was copied from the previous session
                 events = parse_entry(entry)

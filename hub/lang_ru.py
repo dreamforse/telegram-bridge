@@ -577,6 +577,15 @@ TEXTS = {
     "⚡ Ultracode will turn on with the next message.": "⚡ Ultracode включится со следующего сообщения.",
     "This is the same session as in the topic %s. The answers come there. You can delete this topic.":
         "Это та же сессия, что в теме %s. Ответы приходят туда. Эту тему можно удалить.",
+    "✅ The journal of the session works again.": "✅ Журнал сессии снова пишется.",
+    "⚠️ Claude Code has stopped writing the journal of this session. This can happen after `/rewind` on the computer. The session works, "
+    "and I show its answers from the service records and from the screen.\n\n**Do not restart or close it:** everything after the "
+    "rewind may be lost. New settings will wait. To be safe, ask it to save the state of its work to a file.":
+        "⚠️ Claude Code перестал записывать журнал этой сессии. Так бывает после `/rewind` на компьютере. Сессия работает, а её ответы я "
+        "беру из служебных записей и с экрана.\n\n**Не перезапускай и не закрывай её:** всё, что было после отката, может пропасть. Новые "
+        "настройки подождут. Для надёжности попроси её сохранить состояние работы в файл.",
+    "⚠️ Not possible now: the journal of this session is not written, and a rewind would lose the talk.":
+        "⚠️ Сейчас нельзя: журнал этой сессии не пишется, и откат потеряет разговор.",
     "Context size": "Размер контекста",
     "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
     "Any size: `/window 250k`":

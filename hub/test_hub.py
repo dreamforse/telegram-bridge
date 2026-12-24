@@ -997,6 +997,45 @@ class T(unittest.TestCase):
         h.merge_twins(h.refresh())
         self.assertEqual(h.told().count("same session"), 1)
 
+    def test_answers_without_a_journal(self):
+        import json
+        h = self.owner_hub()
+        ln, path = h.st["links"]["s"], os.path.join(h.base, "t.jsonl")
+        h.transcript, now = lambda sid: path, hub.time.time()
+
+        def write(*rows):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            h.pump("s", ln)
+        call = lambda i, ago: {"type": "call-started", "toolUseId": i, "timestamp": hub.stamp(now - ago)}
+        use = lambda i: {"type": "assistant", "timestamp": hub.stamp(now), "message": {"content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {}}]}}
+        blob = lambda text: {"type": "api-request-blob", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+        ln.update(offset=0, since=hub.stamp(now - 9999))
+        write(call("a", 99), use("a"), blob("old answer"), call("b", 5))
+        write()
+        self.assertEqual((ln.get("lost"), "old answer" in h.told()), (None, False))          # an ordinary session, a fresh call
+        write(use("b"))
+        h.rows["s"].update(status="busy", pid=5)
+        h.refresh()
+        write(call("c", 99), blob("first"), blob("second"))
+        write()
+        self.assertEqual([h.told().count(x) for x in ("stopped writing", "first", "second", "old answer")], [1, 1, 1, 0])
+        screen = "● Ran it\n\n● Done:\n  - all is well\n\n✻ Worked for 3s · done\n" + "─" * 30 + "\n❯ "
+        h.console = lambda sid, rows=200: type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c: screen,
+                                                         "wait": lambda c, test, sec: test(screen)})()
+        h.rows["s"].update(status="idle")
+        write()
+        write()
+        self.assertEqual(h.st["outbox"][-1]["md"], "Done:\n- all is well")
+        self.assertEqual(h.told().count("all is well"), 1)
+        h.halt = lambda sid: self.fail("a restart loses the talk")
+        h.keys, h.after_typing = lambda sid, text=None, esc=False: True, lambda *a: None
+        ln["opts"] = {"mode": "plan"}
+        self.assertTrue(hub.Hub.deliver(h, "s", "go on"))
+        self.assertEqual(ln["opts"], {"mode": "plan"})
+        write({"type": "user", "timestamp": hub.stamp(now + 60), "message": {"content": "hi"}})
+        self.assertIsNone(ln["lost"])
+
     def test_sound(self):
         h = self.owner_hub()
         ln, out = h.st["links"]["s"], h.st["outbox"]
