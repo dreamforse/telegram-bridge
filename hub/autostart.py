@@ -28,6 +28,7 @@ XML = """<?xml version="1.0" encoding="UTF-16"?>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
   </Settings>
   <Actions Context="Author"><Exec><Command>{python}</Command><Arguments>"{hub}"</Arguments><WorkingDirectory>{folder}</WorkingDirectory></Exec></Actions>
 </Task>

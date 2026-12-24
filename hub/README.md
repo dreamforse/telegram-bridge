@@ -10,6 +10,7 @@ see the [main page](../README.md).
 | Command | What it does |
 |---|---|
 | `/sessions` | Topics layout: connect sessions that already run |
+| `/digest` | Topics layout: everything that waits for your answer in all sessions, with a link to every question. See [Digest](#digest) |
 | `/chats`, `/new [text]` | One-chat layout: choose a session, start a new one |
 | `/info` | Card of the session, or a summary of all sessions |
 | `/model`, `/effort`, `/mode` | Settings of this session. Outside topics, or right after `/new` in one chat: settings for new sessions |
@@ -83,6 +84,7 @@ A value may be in quotes. A comment after a value starts with ` # `, with spaces
 | `TELEGRAM_PROXY` | none | Proxy for Telegram: `http://host:port` or `socks5h://host:port` |
 | `ADMIN_IDS` | none | Numeric ids of more group administrators, separated by commas. Anything but numbers makes the whole list invalid |
 | `HUB_HIDE_PREFIX` | none | Sessions whose names start with this text are not listed and get no topics |
+| `HUB_DIGEST_MODEL` | `sonnet` | Model that finds the open questions for `/digest` |
 | `HUB_STT` | see [Voice messages](#voice-messages) | Speech recognition function: `<file.py>:<function>` |
 
 **Environment variables of Windows**
@@ -141,6 +143,36 @@ What limits a group session:
   Windows user and the paths of the home folder, the hub and the open project. A short or common user name (`max`, `admin`) is
   hidden only inside paths. This filter is not a guarantee: it misses other paths and unusual encodings.
 
+## Digest
+
+Many sessions ask you something, and the questions drown in their topics. `/digest` collects them:
+
+- A model reads the sessions that have news and finds the questions that you have not answered. The same question from several sessions
+  stands there once. Questions that you or another session have settled elsewhere are left out; a collapsed block at the end names them
+  with the reason, so that you can see a mistake.
+- Every question gets a number and a message of its own in the topic of its session: the question, the explanation in the words of the
+  session, its advice, and the whole answer under a collapsed line. The number stays until you answer.
+- The digest comes to its own topic. Every line is a link to such a message. On the phone open the digest from the list of topics, not
+  from the common list: then "Back" returns to it.
+- Answer in the topic of the digest in one message: `1 yes, 2 no, 5-7 later`. The hub shows what goes where and sends it after you
+  press the button. If your message has more than one reading, it asks. You can also reply to the message with the question.
+- Each session gets your answers together with its questions. Sleeping sessions wake up one after another. If a session waits for a
+  permission, your answer waits too: a text would refuse the request.
+
+Any session can start it too. `python hub/send.py --install-skill` teaches them: tell a session "send me the digest". `python
+hub/send.py --digest --print` prints it with the links.
+
+What it does not see: sessions without a topic, sessions of groups, and sessions that are silent for more than 14 days (these are named
+at the end). A model can miss a question or misjudge it, so important things are worth a look in the topic.
+
+The first digest takes some minutes, later ones skip the sessions without news. The reading counts towards the limits of your plan, about
+15,000 tokens for each session with news and 40,000 for the comparison. The model has no tools and gets no project files. The talks are
+read by Claude Code under your account, as in the sessions themselves; passwords and keys are masked before.
+
+How the links work: Telegram opens a message of a private chat by its number in **your** account, and the Bot API tells only the
+number in the account of the bot. A new topic shows a number of your account, so the hub creates a topic, writes one message into it
+and deletes it, before and after the questions. If you get another message in between, the hub sends these questions again.
+
 ## Files from sessions
 
 A session can send you a finished file: "send me the report in Telegram". Teach all sessions the command once:
@@ -149,7 +181,7 @@ A session can send you a finished file: "send me the report in Telegram". Teach 
 python hub/send.py --install-skill
 ```
 
-This writes the skill `telegram-file` into the skills folder of Claude Code. Run it again after moving the hub. The file arrives in
+This writes the skills `telegram-file` and `telegram-digest` into the skills folder of Claude Code. Run it again after moving the hub. The file arrives in
 the topic of the session, or in the general chat with the name of the session if it has no topic. The limit of Telegram is 50 MB.
 Folders, empty files, and names that look like secrets (`.env`, keys, password databases) are refused. This stops mistakes, not a
 hostile program. Sessions of groups cannot send files. You can also run the command yourself: `python hub/send.py file.pdf`.
@@ -178,7 +210,7 @@ Files in `~/.claude/channels/session-hub/`:
 | File | Contents |
 |---|---|
 | `.env` | Settings and the token |
-| `state.json`, `state.json.bak` | State and its previous version. A damaged file is set aside as `state.json.bad-<time>` |
+| `state.json`, `state.json.bak` | Connected sessions, messages on their way, questions of the digest with your answers; and the previous version. A damaged file is set aside as `state.json.bad-<time>` |
 | `hub.log`, `hub.log.1` | Log, up to 2 MB, and its previous part |
 | `inbox/` | Received files, kept for 30 days |
 | `send/` | Requests of `send.py`, deleted after the answer |

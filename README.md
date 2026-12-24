@@ -21,7 +21,7 @@ What the private chat looks like, as a schematic:
 
 ```
 Chat with the bot
-├─ General                      /sessions, /usage, /groups, settings for new sessions
+├─ General                      /sessions, /digest, /usage, /groups, settings for new sessions
 ├─ ⚡ Fix the login form        this session is working
 │     you   The form loses the password after an error
 │     bot   live status with a Stop button, then the answer
@@ -39,6 +39,8 @@ Chat with the bot
 - **Review.** `/diff` shows changed files page by page or as one HTML file, `/diff git` shows the Git working tree.
 - **Undo.** `/rewind` returns the conversation, the files or both to the moment before a message. A rewind can be undone.
 - **Settings per session.** Model, reasoning effort and permission mode.
+- **Digest.** `/digest` collects the questions of all sessions that wait for you, with a link to each of them. Answer them in one
+  message: `1 yes, 2 no`.
 - **Side questions** with `/btw`, plan limits with `/usage`, and warnings at 80% and 95% of a limit.
 - **Files and context.** Photos, documents, albums, replies, quotes and forwarded messages reach the session. Voice messages
   need a speech recognition function of your own.
@@ -131,8 +133,8 @@ The hub gives a Telegram chat control over a program that can run commands on yo
 - **The owner of an extra bot has the same power as you.** All bots of the hub work with the same sessions.
 - **Groups are open to their members.** Guests can write to a restricted session and see its answers. `ADMIN_IDS` are
   trusted people: they can turn the bot on in groups and manage it there.
-- **Local copies.** `state.json` holds undelivered messages, `inbox/` received files, `rewind/` copies of files before a
-  rewind. Files in the two folders are deleted after 30 days, except copies that an undo still needs.
+- **Local copies.** `state.json` holds undelivered messages, the questions of the digest and your answers to them, `inbox/` received
+  files, `rewind/` copies of files before a rewind. Files in the two folders are deleted after 30 days, except copies that an undo still needs.
 
 Other limits:
 

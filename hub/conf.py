@@ -42,6 +42,23 @@ def lock():
         return None
 
 
+def normal_priority():
+    """Windows starts a scheduled task as a background program: the disk serves it last, and its memory is the first to be moved out. On a
+    busy computer such a hub stands still for minutes, and what it starts inherits this. -> True if nothing has failed"""
+    if os.name != "nt":
+        return True
+    import ctypes
+    kernel, nt = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass.argtypes = ctypes.c_void_p, ctypes.c_ulong
+    nt.NtSetInformationProcess.argtypes = ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong
+    me, done = kernel.GetCurrentProcess(), []
+    done.append(kernel.SetPriorityClass(me, 0x20) != 0)          # NORMAL_PRIORITY_CLASS
+    for what, normal in ((33, 2), (39, 5)):  # ProcessIoPriority, ProcessPagePriority
+        done.append(nt.NtSetInformationProcess(me, what, ctypes.byref(ctypes.c_ulong(normal)), 4) == 0)
+    return all(done)
+
+
 def missing(t):
     """Why the hub cannot work in this Python, or None."""
     if os.name != "nt":
