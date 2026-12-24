@@ -736,7 +736,9 @@ def screen_answer(screen):
 def watch_journal(lv, d):
     """Claude Code writes a service record of every call and request. If the messages themselves stop coming (seen after
     /rewind on the computer), the records are all there is. -> texts of the assistant that no message has brought"""
-    j = lv.setdefault("journal", {"calls": {}, "texts": [], "used": []})
+    j = lv.setdefault("journal", {"calls": {}, "texts": [], "used": [], "over": []})
+    if d.get("type") in ("api-request", "api-request-blob"):     # the next request has gone: the answer with these calls was complete
+        j["over"] = list(j["calls"])
     if d.get("type") == "call-started":
         if d.get("toolUseId") not in j["used"]:              # the record comes before or after the message
             j["calls"][d.get("toolUseId")] = unix(d.get("timestamp"))
@@ -4015,7 +4017,7 @@ class Hub(Groups):
         if not j or self.group_of(ln["topic"]):
             return
         if not ln.get("lost"):
-            late = [i for i, t in j["calls"].items() if time.time() - t > 30]
+            late = [i for i, t in j["calls"].items() if i in j["over"] and time.time() - t > 30]          # a long answer is written at its end
             for i in late:                   # the message may stand before the place where this hub has started to read
                 quoted = ('"%s"' % i).encode()
                 if any(quoted in x and json.loads(x).get("type") == "assistant" for x in self.tail(sid) if b'"tool_use"' in x):

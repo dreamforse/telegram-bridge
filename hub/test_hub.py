@@ -1021,6 +1021,10 @@ class T(unittest.TestCase):
         write(call("e", 99))
         write()
         self.assertIsNone(ln.get("lost"))
+        write(call("long", 99))              # the answer is still being written, its messages come at its end
+        write()
+        self.assertIsNone(ln.get("lost"))
+        write(use("long"))
         h.rows["s"].update(status="busy", pid=5)
         h.refresh()
         write(call("c", 99), blob("first"), blob("second"),
