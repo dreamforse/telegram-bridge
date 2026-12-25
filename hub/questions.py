@@ -23,6 +23,7 @@ What belongs to the list:
 - Not what the session has done or withdrawn since, and not what waits for other people, for timers or for the session itself.
 - Not what the talk has left behind: the question is older, both sides went on with other things, and the session neither repeats it nor still waits for it. Such a question belongs to the list only if money, safety or a deadline that has not passed depends on it.
 - Not a task that the owner has only been advised to give to somebody else some day, unless the session waits for the result.
+- Only what THIS session itself needs. When it reports about other sessions, chats or agents ("the chat Sales waits for your yes", a list of their questions or deadlines, numbers of questions in a digest), these questions belong to their talks, not to this one: leave them out.
 - Not a reference such as "four more questions in the file X": list the questions themselves if the talk names them, otherwise leave it out.
 - A letter of the SESSION to another session counts too, if it says that something waits for the owner ("starts only after the director's yes") and he has not been asked elsewhere in the talk.
 - A closing offer ("if you want, I can also...") has the kind "offer".
