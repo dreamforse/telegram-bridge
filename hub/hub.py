@@ -54,7 +54,7 @@ STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 SYNC_S = 3
-PACE_S = 0.5              # between two calls of sender(): Telegram slows down a chat that gets too many
+PACE_S, DRAFT_S = 0.4, 1.0      # between two calls of sender() and between two status lines: Telegram slows down a chat that gets too many
 OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
@@ -850,7 +850,7 @@ class Hub(Groups):
         self.saved, self.clean_at = None, 0
         self.got_at = 0         # when the last private message of the owner came
         self.texts = {}         # message id -> its text, to tell a real edit from a changed preview
-        self.drafts = {}        # draft id -> topic
+        self.drafts, self.drafted = {}, 0       # draft id -> topic; when the last one was sent
         self.topics_at, self.topic_pause = 0, 0          # no automatic topics before this time
         self.topic_error, self.topic_lost, self.topic_told = "", False, False        # why there is no topic; it may pass by itself
         self.st, damaged = self.load()
@@ -1223,9 +1223,11 @@ class Hub(Groups):
                 return True
             if x.get("at", 0) > now:
                 held.add(x["topic"])         # the order inside a topic stays, the other topics do not wait
-        key, call = next(((k, c) for k, c in list(self.calls.items()) if c[4] <= now and free(c[1])), (None, None))
+        key, call = next(((k, c) for k, c in list(self.calls.items()) if c[4] <= now and free(c[1]) and (
+            k[0] != "draft" or now - self.drafted >= DRAFT_S)), (None, None))
         if not call:
             return False
+        self.drafted = now if key[0] == "draft" else self.drafted
         r = self.api(call[0], **call[1])
         if (r.get("ok") or unchanged(r)) and call[2]:
             call[2](r)
@@ -2106,16 +2108,21 @@ class Hub(Groups):
         if (job.get("tempo") == "active" or unix(job.get("updatedAt")) < f["at"]) and now - f["at"] < 60:
             return                           # it writes this some seconds after the answer
         new = questions.ask(f.pop("text"), job.get("needs"), job.get("detail"), (job.get("state") or row.get("state")) == "blocked")
+        again, whole = (new.pop("again"), new.pop("whole")) if new else (False, False)
+        if again and not whole and any(not x["id"].startswith("w:") for x in self.digest_open(ln["topic"])):
+            return                           # only a reminder: the question itself stays in the list
         if new and not questions.alike(ln.get("dropped"), new["needs"]):     # dropped: the owner has removed this question
-            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], **new})
+            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], **new}, whole)
 
-    def digest_add(self, ln, new):
+    def digest_add(self, ln, new, whole=False):
         """A new question: {id, at, msg, num: its message, needs: the question as Claude Code gives it, words: as the session asks it, note: the
-        state of the work, yes: the short answer that fits, hot}. If the session repeats a question, the buttons move to the newer message."""
+        state of the work, yes: the short answer that fits, hot}. If the session repeats a question, the buttons move to the newer message.
+        whole: it has put all its open questions together, so the older messages are not needed any more."""
         d, x = self.st["asks"], dict({"topic": ln["topic"], "state": "open", "n": None, "until": 0, "answer": "", "done": 0}, **new)
         for y in self.digest_open(ln["topic"]):
-            if not new["id"].startswith("w:") and not y["id"].startswith("w:") and questions.alike(y["needs"], new["needs"]):
-                x.update(n=x["n"] or y["n"], until=max(x["until"], y["until"]))
+            same = questions.alike(y["needs"], new["needs"])
+            if not new["id"].startswith("w:") and not y["id"].startswith("w:") and (same or whole):
+                x.update({"n": x["n"] or y["n"], "until": max(x["until"], y["until"])} if same else {})
                 self.digest_close(y)
                 d["items"].remove(y)
         if not x["n"]:

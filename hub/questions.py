@@ -14,9 +14,13 @@ IDLE = re.compile(r"\W*(?:чем (?:займ|могу|помочь)|что (?:д
 WAITS = re.compile(r"needs input|\bжд(?:у|ём|ут|ёт|ет) (?:от )?(?:ваш|вас|тво|теб)|\bнуж(?:ен|на|но|ны) (?:от (?:вас|тебя)|ваш|тво)|\bза (?:вами|тобой)\b|"
                    r"(?:^|[.!?:*] ?)от (?:вас|тебя)\b|\bбез (?:вашего|твоего) |\bвопрос\w* к (?:вам|тебе)\b|\b(?:напишите?|скажите?|ответ[ьи]т?е?) мне\b|"
                    r"(?:^|[.!?:*] ?)(?:решите?|подтвердите?|выберите?|разрешите)\b|waiting for you|\bi need (?:your|you to)|\blet me know\b|\btell me\b|"
-                   r"\bplease (?:confirm|decide|choose|approve)|\byour (?:decision|approval|call)\b", re.I | re.M)
+                   r"\b(?:совету|рекоменду)\w+ [«\"]?да\b|\bi (?:recommend|suggest|advise) [\"“]?yes\b|\bplease (?:confirm|decide|choose|approve)|\byour (?:decision|approval|call)\b", re.I | re.M)
 TITLE = re.compile(r"\W*(?:[^\n]{0,40}\bвопрос|(?:что )?нужн\w+ (?:от )?(?:вас|тебя|ваш|тво)|(?:от )?(?:вас|тебя)[^\n.:]{0,30} нужн|жд[уёеа]\w* (?:от )?(?:ваш|вас|тво|теб)|"
                    r"(?:что )?(?:остал\w+ )?за (?:вами|тобой)|[^\n]{0,40}\bquestions?\b|(?:needed|what i need) from you|i need (?:your|you to)|waiting for you)", re.I)
+AGAIN = re.compile(r"\bвыше\b|\bв силе\b|\bне (?:изменил|поменял)|\bнов\w+ вопрос\w* (?:к \w+ )?нет\b|\b(?:из|в) прошл\w+ (?:отч[её]т|сообщени|ответ)|"
+                   r"\babove\b|\bstill stand|\bunchanged\b|\bno new question|\bhave not changed\b", re.I)
+WHOLE = re.compile(r"\b(?:все|всё) (?:\w+ ){0,3}(?:вопрос\w*|решени\w*)\b[^.!?]{0,60}\b(?:списк\w*|список|вместе|ниже|здесь)\b|\ball (?:\w+ ){0,2}questions\b[^.!?]{0,60}\b(?:list|below|here|together)\b|"
+                   r"\bэтот список заменяет\b|\bthis list replaces\b", re.I)
 ITEM = re.compile(r"\s*(?:[-*+]|\d{1,3}[.)])\s")
 
 
@@ -114,7 +118,7 @@ def ask(text, needs, note, waits):
     Claude Code gives them; waits: Claude Code says that the session waits. Otherwise only a question with an advice next to it counts
     ("Shall I …? I recommend yes"): the session has ended with the result of its work, but the owner still has to answer."""
     part = text[place(text) or 0:] if asking(text) else ""
-    rows = [bare(x) for x in part.splitlines() if x.strip() and x.lstrip()[0] not in "|>"]
+    rows = [x for x in (bare(x) for x in part.splitlines() if x.strip() and x.lstrip()[0] not in "|>") if x]
     if not waits and not any(ADVICE.search(x) or ADVICE.search(y) and "?" not in y for x, y in zip(rows, rows[1:] + [""]) if "?" in x):
         return None
     needs, note = bare(needs), bare(note)
@@ -124,13 +128,15 @@ def ask(text, needs, note, waits):
     words = re.sub(r"\s*(?:result|needs input|failed): .*", "", line) or needs or note or bare(text)[-300:]
     if not waits or not needs or needs.startswith("<"):
         needs = words
-    if IDLE.match(needs):
+    if not words or not needs or IDLE.match(needs):
         return None
     if len(words) > 120 and not needs[:40] in words[:120] and SOON.search(note) and not SOON.search(words[:200]):          # the deadline stands above the question
         words, note = note, ""
     news = stems(note) - stems(words)
     return {"needs": needs[:600], "words": words[:600], "note": note[:200] if len(news) > max(2, len(stems(note)) / 3) and not note.startswith("<") else "",
-            "yes": button(needs, part), "hot": bool(SOON.search(short(words, 250) + " " + note))}
+            "yes": button(needs, part), "hot": bool(SOON.search(short(words, 250) + " " + note)),
+            "again": "?" not in part and bool(AGAIN.search(words)),          # "my questions above still stand": it asks nothing new
+            "whole": bool(WHOLE.search(bare(part) or words))}                # "all open questions in one list": the older ones stand there too
 
 
 def button(needs, part):

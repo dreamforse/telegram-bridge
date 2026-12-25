@@ -570,6 +570,18 @@ class T(unittest.TestCase):
         h.api("getMe")                       # nor after a failure
         self.assertEqual(len(self.opened), 3)
 
+    def test_status_lines_keep_their_pace(self):
+        h = self.real_hub()
+        for i in range(5):
+            h.later(("draft", i), "sendMessageDraft", chat_id=1, draft_id=i, text="x")
+        h.later(("msg", 1, 5), "editMessageText", chat_id=1, message_id=5, text="y")
+        for _ in range(6):
+            h.flush()
+        self.assertEqual([m for m, _ in self.calls], ["sendMessageDraft", "editMessageText"])       # the others wait, an edit does not
+        h.drafted -= 2
+        h.flush()
+        self.assertEqual(len(self.calls), 3)
+
     def test_flood_limit(self):
         import time
         h = self.real_hub()
@@ -1199,7 +1211,7 @@ class T(unittest.TestCase):
                            ("Shall I start?\n\n" + report, True), (report + "\n\n<details><summary>x</summary>\n\nWhy?\n\n</details>", True)):
             self.assertEqual(questions.split(text), ("", text, asks))
         for tail in ("**Осталось за вами:**\n1. Оплатить счёт.", "Без вашего «да» не отправляю.", "От вас по-прежнему главное: счёт.", "Мои три вопроса к вам в силе.", "Please confirm the date.",
-                     "After the call tell me the date."):
+                     "After the call tell me the date.", "**Собрал все открытые вопросы в один список.** По всем я советую «да».\n\n1. Первое.\n2. Второе."):
             self.assertEqual(questions.split(report + "\n\n" + tail), (report, tail, True))
         for tail in ("Отправил от вашего имени.", "I told him about your decisions list.", "Решили вчера, всё за вчера сделано."):
             self.assertEqual(questions.split(report + "\n\n" + tail)[2], False, tail)
@@ -1220,6 +1232,11 @@ class T(unittest.TestCase):
                             ("Start? And pay?", None)):
             self.assertEqual(ask(needs, needs, "", True)["yes"], want, needs)
         self.assertTrue(ask("Разрешаете до 22:00?", "Разрешаете до 22:00?", "", True)["hot"])
+        for text in ("**What I need:**\n**\n- \n1. \nStart?", "?", "**?**", "- ?\n\n\n", "> a?\n\n| b? |", "```\nx?\n", "", "…?\n**"):        # lines without a word
+            for needs in (None, "", "?", "**", "Start?"):
+                for waits in (True, False):
+                    got = ask(text, needs, None, waits)
+                    self.assertTrue(got is None or got["words"] and got["needs"], (text, needs, got))
         self.assertEqual(ask("**Нужно:** `a_b` *x*?", "`a_b`?", "", True)["words"], "Нужно: a_b *x*?")
         self.assertEqual(ask("## What I need from you\n1. Start?\n2. Pay the bill\n3. Call Bob", "Start?", "", True)["words"], "What I need from you: Start? Pay the bill. Call Bob")
         self.assertTrue(questions.alike("I still wait: send Bob the text about the cable and the router?", "Send Bob the text about the cable?"))
@@ -1381,6 +1398,25 @@ class T(unittest.TestCase):
         h.final("alpha", "Now all of it. The color for the logo: which one do you want?", "The color for the logo: which one do you want?")
         self.assertEqual([x["n"] for x in h.digest_open()], ["2"])       # repeated: the number stays, the buttons are under the newer message
         self.assertEqual(h.box[second["msg"]][3], [])
+
+    def test_reminder_does_not_replace_the_question(self):
+        h = self.digest_hub(("alpha",))
+        h.final("alpha", "No new question, all is above.", "No new question, all is above.")
+        self.assertIn("No new question", h.page())           # nothing else is known: better this than nothing
+        h.digest_close(h.item(1))
+        h.final("alpha", "Shall I update the shop tonight? I recommend yes.", "Shall I update the shop tonight?")
+        first = h.item(2)["msg"]
+        for text in ("Решения, которые жду от вас, не изменились. Они в `a.md`.", "Нового вопроса к вам нет, жду ответа по списку выше.", "My question about the shop still stands."):
+            h.final("alpha", text, text)
+            self.assertEqual([(x["n"], x["msg"]) for x in h.digest_open()], [("2", first)], text)
+        self.assertEqual(h.keys(2)[0], "✅ As you advise")
+        h.final("alpha", "The two decisions above are still open. And one more: which color?", "Which color?")
+        self.assertEqual(len(h.digest_open()), 2)            # this one asks something
+        h.final("alpha", "The report. " * 90 + "\n\n**I have put all open questions into one list.** I recommend yes to all three, one line is enough.\n\n1. The shop.\n2. The color.\n3. The logo.", "answer the three points")
+        x, = h.digest_open()                 # the older ones stand there too
+        self.assertTrue(h.box[x["msg"]][2].startswith("**I have put all"))
+        self.assertEqual((x["yes"], [b["text"] for b in h.box[first][3] for b in b]), ("advice", []))
+        self.assertNotIn("Earlier", h.page())
 
     def test_claude_code_judges_after_the_answer(self):
         h = self.digest_hub(("alpha",))
