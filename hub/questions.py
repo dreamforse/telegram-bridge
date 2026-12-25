@@ -185,6 +185,14 @@ HEADING = re.compile(r"(?:\A|[.;,\n] ?)[^\d\n:.;,]{1,60}:(?: ?|\n(?=" + ONE + JO
 INSIDE = re.compile(r"(?<![\w.,:№#-])(\d{1,3}) (?:не |not )?(?:" + FACE + "|" + WORDS + r"|(?:согласен|согласна|разрешаю|запрещаю|agree|approve|allow)(?!\w))", re.I)
 
 
+BACK = re.compile(r"\?[\s)\U0001F300-\U0001FAFF]*\Z|\A\W*(?:я )?(?:не ?поня(?:л|ла|тно)|уточни|поясни|объясни|explain|i (?:do not|don.t) understand)", re.I)
+
+
+def asks_back(text):
+    """"Is the text ready?", "I do not understand": the owner needs an answer himself, his decision is still open."""
+    return bool(BACK.search(text.strip()))
+
+
 def parse_answers(text, known):
     """What the owner has written in the topic of the digest: "1 yes, 2 no; 3-5 later". known: the numbers of all questions, also closed ones.
     -> {got: [(number, answer)], rest: the text before the first number, unknown: numbers in a list that do not exist, empty: numbers without
@@ -260,22 +268,49 @@ def link(bot, topic, number):
     return "tg://resolve?domain=%s&post=%d&thread=%d" % (bot, number, topic) if number else "https://t.me/%s/%d" % (bot, topic)
 
 
+def waits(x, now):
+    """Does this question wait for the owner? Not what he has postponed, and not what he has asked back until the session has explained it."""
+    asked = x.get("asked") or {}
+    return x["state"] == "open" and (x.get("until") or 0) <= now and not (asked and not asked.get("reply"))
+
+
+def whole(t, x, full, used):
+    """The answer in which the question stands, under a collapsed line. used: the bytes above it."""
+    full, room = re.sub(r"(?i)<(?=/?(details|summary))", "&lt;", full), CARD_BYTES - 300 - used
+    full = full.encode("utf-8")[:room].decode("utf-8", "ignore") + ("\n\n[…]" if len(full.encode("utf-8")) > room else "")
+    full += "\n```" if len(re.findall(r"(?m)^\s*```", full)) % 2 else ""
+    return "<details><summary>%s</summary>\n\n%s\n\n</details>" % (
+        t("The whole answer of the session, %s") % time.strftime("%d.%m %H:%M", time.localtime((x.get("asked") or {}).get("at") or x["at"])), full)
+
+
+def explained(t, md, x):
+    """What stands under the title: the words of the session, its explanation, its advice."""
+    asked = x.get("asked") or {}
+    if asked.get("reply"):
+        text = asked["reply"].strip()
+        out = [t("💬 You asked: **%s**") % md(flat(asked["text"])[:300]), "> " + (text if len(text) < 1200 else text[:1100].rsplit("\n", 1)[0] + "\n\n[…]").replace("\n", "\n> ")]
+    else:
+        out = ["> " + "\n>\n> ".join(x["parts"])] if x["parts"] else []
+    note = [t("Advice: %s") % md(x["advice"])] * bool(x["advice"]) + [t("Deadline: %s") % md(x["due"])] * bool(x["due"])
+    return out + (["*%s*" % " · ".join(note)] if note else [])
+
+
 def card(t, md, n, x, full):
     """The message with one question in the topic of its session. full: the whole answer in which the question stands."""
     if x["state"] != "open":
-        return "✅ **%s\\.** %s%s" % (n, md(x["title"]), " → **%s**" % md(flat(x["answer"])[:300]) if x.get("answer") else "")
-    out = ["❓ **%s\\. %s**" % (n, md(x["title"]))]
-    out += ["> " + "\n>\n> ".join(x["parts"])] if x["parts"] else []
-    note = [t("Advice: %s") % md(x["advice"])] * bool(x["advice"]) + [t("Deadline: %s") % md(x["due"])] * bool(x["due"])
-    out += ["*%s*" % " · ".join(note)] if note else []
+        return "%s **%s\\.** %s%s" % ("🗑" if x.get("gone") else "✅", n, md(x["title"]), " → **%s**" % md(flat(x["answer"])[:300]) if x.get("answer") else "")
+    out = ["❓ **%s\\. %s**" % (n, md(x["title"]))] + explained(t, md, x)
     out.append(t("*To answer, swipe this message to reply, or write the number in the digest.*"))
-    if full:
-        full, room = re.sub(r"(?i)<(?=/?(details|summary))", "&lt;", full), CARD_BYTES - 300 - len("\n\n".join(out).encode("utf-8"))
-        full = full.encode("utf-8")[:room].decode("utf-8", "ignore") + ("\n\n[…]" if len(full.encode("utf-8")) > room else "")
-        full += "\n```" if len(re.findall(r"(?m)^\s*```", full)) % 2 else ""
-        out.append("<details><summary>%s</summary>\n\n%s\n\n</details>" % (
-            t("The whole answer of the session, %s") % time.strftime("%d.%m %H:%M", time.localtime(x["at"])), full))
-    return "\n\n".join(out)
+    return "\n\n".join(out + ([whole(t, x, full, len("\n\n".join(out).encode("utf-8")))] if full else []))
+
+
+def turn(t, md, n, x, full, top, made, menu):
+    """One question on the whole screen. top: the line above it, made: what the owner has decided already, menu: an open choice."""
+    out = [top, "%s **%s\\. %s**" % ("🔥" if x.get("urgent") else "❓", n, md(x["title"]))] + explained(t, md, x)
+    out += [t("You have decided: **%s**") % md(flat(made)[:300])] if made else []
+    out += [{"ask": t("**What do you want to know?** Write it here or choose:"), "late": t("**When shall I show it again?**")}.get(menu) or
+            t("*You can also write your answer here in your own words.*")]
+    return "\n\n".join(out + ([whole(t, x, full, len("\n\n".join(out).encode("utf-8")))] if full and not menu else []))
 
 
 def split(groups, room=PAGE_BYTES):
@@ -304,8 +339,13 @@ def page(t, md, groups, items, names, url):
             x = items.get(n)
             if not x:
                 continue
+            asked = x.get("asked") or {}
+            if x["state"] == "open" and not waits(x, time.time()):
+                out.append("%s %s\\. %s → **%s**" % (("💬", n, md(x["title"]), md(flat(asked["text"])[:120])) if asked and not asked.get("reply") else (
+                    "🕓", n, md(x["title"]), time.strftime("%d.%m", time.localtime(x["until"])))))
+                continue
             if x["state"] != "open":
-                out.append("✅ %s\\. %s%s" % (n, md(x["title"]), " → **%s**" % md(flat(x["answer"])[:120]) if x.get("answer") else ""))
+                out.append("%s %s\\. %s%s" % ("🗑" if x.get("gone") else "✅", n, md(x["title"]), " → **%s**" % md(flat(x["answer"])[:120]) if x.get("answer") else ""))
                 continue
             due = " 🔥 " + md(x["due"]) if x.get("urgent") else " · " + md(x["due"]) if x["due"] else ""
             out.append("[**%s\\.** %s](%s)%s%s" % (n, md(x["title"]), url(x), due.rstrip(), "  \n*%s*" % (t("Advice: %s") % md(x["advice"])) if x["advice"] else ""))
@@ -327,9 +367,10 @@ def left_out(t, md, items, settled, names, room):
 
 def head(t, pages, items, url, clock, stopped):
     """The beginning of the digest: how many questions wait and which of them come first. stopped: links to open requests of permission."""
-    waits = [(n, items[n]) for groups in pages for _, ns in groups for n in ns if n in items and items[n]["state"] == "open"]
-    hot = ["[%s](%s)" % (n, url(x)) for n, x in waits if x.get("urgent")]
-    out = [t("**📋 Waiting for your answer: %d** · %s") % (len(waits), clock) if waits else t("**📋 Nothing waits for your answer** · %s") % clock]
+    now = time.time()
+    left = [(n, items[n]) for groups in pages for _, ns in groups for n in ns if n in items and waits(items[n], now)]
+    hot = ["[%s](%s)" % (n, url(x)) for n, x in left if x.get("urgent")]
+    out = [t("**📋 Waiting for your answer: %d** · %s") % (len(left), clock) if left else t("**📋 Nothing waits for your answer** · %s") % clock]
     out += [t("🔐 **Stopped until you allow or choose:** %s") % " · ".join(stopped)] if stopped else []
     out += [t("🔥 **First of all:** %s") % " · ".join(hot)] if hot else []
     return "\n\n".join(out)

@@ -157,7 +157,11 @@ Many sessions ask you something, and the questions drown in their topics. `/dige
 - The list goes by number, a session stands above its questions. "🔄 Update" does not move or delete anything: the list stays in its place,
   answered and closed questions get a ✅, new ones come below with the next numbers. `/digest` or "📋 Send the list again" sends the whole
   list anew, the older one stays for reading.
-- Answer in the topic of the digest in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave
+- **"▶️ One by one"** shows the questions in turn, each with its explanation and the whole answer of the session, the urgent ones first.
+  Buttons: yes or as advised, no, *ask back* (the question comes again when the session has explained it), *later* (tomorrow to a month),
+  *remove* (the session is not disturbed), for things to do also *you do it*. Or write the answer in your own words, without a number.
+  Go back with ◀️ to change a decision. Nothing leaves until you press "📤 Send"; ten minutes after your last action the hub sends it.
+- Or answer in the topic of the digest in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave
   out the numbers that you do not want to answer now; a dash (`5. -`) among other answers also skips a question. The hub shows what goes
   where and sends it after you press the button. If your message has more than one reading, it asks. You can also reply to the message
   with the question.

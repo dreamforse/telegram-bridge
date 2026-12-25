@@ -61,6 +61,7 @@ RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes pe
 READERS = 4               # models that read for the digest at the same time, every one is a process of about 200 MB
 KEEP_DAYS = 30            # downloaded files and copies made before a rewind
 OLD_DAYS = 14             # the digest does not look at sessions that are silent for longer
+ASK_BACK = (N("Explain it in plain words: what is it, why, and what happens if I say no?"), N("Is it still needed? Check it first."), N("Which options are there, and what do you advise?"))
 LOG_BYTES = 2_000_000
 GROUP_SESSION = N("⚠️ This is a session of a group: the members see its answers. I do not connect it to the private chat.")
 FORK = N(" · fork")        # at the end of a session name
@@ -853,6 +854,7 @@ class Hub(Groups):
         self.drafts = {}        # draft id -> topic
         self.digesting, self.digest_error = threading.Lock(), ""      # one digest at a time; why the last one did not work
         self.sending = threading.Lock()         # held while a message is sent, see digest_shift()
+        self.last_talk = {}                     # see deck_talk()
         self.topics_at, self.topic_pause = 0, 0          # no automatic topics before this time
         self.topic_error, self.topic_lost, self.topic_told = "", False, False        # why there is no topic; it may pass by itself
         self.st, damaged = self.load()
@@ -862,9 +864,10 @@ class Hub(Groups):
             self.st.setdefault(key, val)
         # the digest: items {number: question}, seen {topic: the last message that was read}, pages [{msg, groups}], plans {id: answers to
         # be confirmed}, mail [answers on their way to the sessions], going {id: plans whose answers are on their way}, foot {msg, at}: the last
-        # message of the list, with the explanations and the button
+        # message of the list, with the explanations and the button, deck: see new_deck()
         for key, val in (("topic", None), ("last", 0), ("items", {}), ("seen", {}), ("pages", []), ("clock", ""), ("plans", {}), ("mail", []), ("woken", {}),
-                         ("going", {}), ("running", None), ("shift", None), ("foot", {}), ("waits", []), ("news", "")):
+                         ("going", {}), ("running", None), ("shift", None), ("foot", {}), ("waits", []), ("news", ""),
+                         ("deck", self.new_deck())):
             self.st["digest"].setdefault(key, val)
         for ln in self.st["links"].values():
             for key, val in (("opts", {}), ("ask", None), ("since", ""), ("card", None)):
@@ -1314,6 +1317,8 @@ class Hub(Groups):
             d["pages"][x["page"]]["msg"] = msg
         if x.get("foot"):
             d["foot"]["msg"] = msg
+        if x.get("deck"):
+            d["deck"]["msg"] = msg
         _, ln = self.by_topic(topic) if topic else (None, None)
         if ln and x.get("card"):
             ln["card"] = msg
@@ -2199,12 +2204,14 @@ class Hub(Groups):
             for y in d["items"].values():        # another question now: nothing is known about what it repeats or what repeats it
                 if y is d["items"].get(n) or y.get("same") == n:
                     y.update(same=None, urgent=False)
+            if (d["items"].get(n) or {}).get("asked", {}):
+                d["items"][n]["asked"] = None        # the session has explained it
             d["items"][n] = {"topic": topic, "state": "open", "card": None, "num": None, **d["items"].get(n, {}), **x, "fresh": True}
 
     def digest_shown(self):
-        """The open questions that stand in the digest. One of several equal ones is enough."""
-        items = self.st["digest"]["items"]
-        return {n: x for n, x in list(items.items()) if x["state"] == "open" and (items.get(x.get("same")) or {}).get("state", "closed") == "closed"}
+        """The questions that wait for the owner. One of several equal ones is enough; what he has postponed or asked back does not wait for him."""
+        items, now = self.st["digest"]["items"], time.time()
+        return {n: x for n, x in list(items.items()) if questions.waits(x, now) and (items.get(x.get("same")) or {}).get("state", "closed") == "closed"}
 
     def digest_clean(self, talks):
         """One look at all questions together: equal ones of several sessions, those that a later message in another session has settled, the
@@ -2212,7 +2219,8 @@ class Hub(Groups):
         d, shown, now = self.st["digest"], self.digest_shown(), time.time()
         if not shown:
             return []
-        late = {n: x for n, x in list(d["items"].items()) if x["state"] == "sent" and now - x.get("sent", 0) < 86400}
+        late = {n: x for n, x in list(d["items"].items()) if x["state"] == "sent" and now - x.get("sent", 0) < 86400 or
+                x["state"] == "open" and not x.get("same") and not questions.waits(x, now)}
         said = sorted((at, topic, text) for topic, talk in talks.items() for _, at, who, text in talk
                       if who in ("user", "chose") and now - at < 40 * 3600 and not text.startswith("/"))[-250:]
         told = sorted((at, topic, text) for topic, talk in talks.items() for _, at, who, text in [r for r in talk if r[2] == "final"][-2:]
@@ -2348,8 +2356,9 @@ class Hub(Groups):
         """The last message of the list. home: for the topic of the digest; a session gets a link to it, because the answers have to be written there."""
         d = self.st["digest"]
         tail, shown = d.get("tail") or {}, list(self.digest_shown())
-        how = self.t("**To answer:** write here in one message, for example `%s`, or every answer on a line of its own. Leave out the numbers that you do "
-                     "not want to answer now. I show what goes where and send it after you press the button.") % "; ".join(
+        how = self.t("**To answer:** press \"▶️ One by one\": I show the questions in turn, with buttons, the urgent ones first. Or write here in one "
+                     "message, for example `%s`. Leave out the numbers that you do not want to answer now. I show what goes where and send it after you "
+                     "press the button.") % "; ".join(
                          "%s. %s" % i for i in zip(sorted(shown, key=int), (self.t("yes"), self.t("no"), self.t("your words")))) if shown else ""
         if not home:
             how = self.t("**To answer:** open [the topic of the digest](%s).") % questions.link(self.username, d["topic"], None)
@@ -2400,7 +2409,8 @@ class Hub(Groups):
             raise questions.Failed(self.t("The topic of the digest was deleted in the meantime. Repeat /digest."))
 
     def digest_keys(self):
-        return [[{"text": self.t("🔄 Update"), "callback_data": "dg:new:"}, {"text": self.t("📋 Send the list again"), "callback_data": "dg:all:"}]]
+        return [[{"text": self.t("▶️ One by one"), "callback_data": "dk:start:", "style": "primary"}],
+                [{"text": self.t("🔄 Update"), "callback_data": "dg:new:"}, {"text": self.t("📋 Send the list again"), "callback_data": "dg:all:"}]]
 
     def digest_changed(self, numbers):
         """Show the answers in the cards and in the list."""
@@ -2440,6 +2450,9 @@ class Hub(Groups):
         got = [(n, {"+": self.t("yes"), "-": self.t("no")}.get(re.sub("[–—]", "-", answer), answer)) for n, answer in got if n not in dash]
         if not home and (not got or read["rest"] or read["unclear"]):
             return False
+        if home and self.deck_on() and not (got or closed or empty or read["unclear"]):
+            self.deck_text(text)
+            return True
         if not got or read["unclear"]:
             n = next(iter(self.digest_shown()), "1")
             self.say(topic, self.t("I am not sure which answer belongs to which question, so I have sent nothing. Write it like this: `%s: yes`, "
@@ -2453,7 +2466,8 @@ class Hub(Groups):
             if waits[n]["topic"] != last:
                 last = waits[n]["topic"]
                 lines.append("**%s**" % md(self.topic_name(last)))
-            lines.append("%s\\. %s  \n→ **%s**" % (n, md(waits[n]["title"]), md(questions.flat(answer))))        # not a colon: "token: yes" looks like a secret
+            shown = self.t("💬 ask back: %s") % answer if questions.asks_back(answer) else answer
+            lines.append("%s\\. %s  \n→ **%s**" % (n, md(waits[n]["title"]), md(questions.flat(shown))))         # not a colon: "token: yes" looks like a secret
         notes = [self.t("Without a number, so not sent: %s") % md(questions.flat(read["rest"]))] if read["rest"] else []
         notes += [self.t("⚠️ There are no open questions with these numbers: %s") % ", ".join(dict.fromkeys(closed))] if closed else []
         notes += [self.t("⚠️ I see no answer here: %s") % ", ".join(empty)] if empty else []
@@ -2463,10 +2477,11 @@ class Hub(Groups):
         notes += [self.t("⚠️ Look closely: inside of an answer stands something like an answer to question %s. Write it on a line of its own.") % ", ".join(inside)] if inside else []
         body = "\n\n".join(lines)
         d["plans"] = dict(list(d["plans"].items())[-20:], **{key: {"text": body if len(body) < 6000 else "", "said": [text, topic], "answers": [
-            [n, answer, waits[n]["title"], self.digest_words(n), waits[n]["msg"]] for n, answer in got]}})     # a longer text stands in several messages
+            [n, answer, waits[n]["title"], self.digest_words(n), waits[n]["msg"]] + ["ask"] * questions.asks_back(answer) for n, answer in got]}})     # a longer text stands in several messages
         self.say(topic, "\n\n".join([self.t("**I will send these answers:**"), body] + notes), reply_to=m["message_id"], buttons=[
             [{"text": self.t("✅ Send"), "style": "success", "callback_data": "dg:go:" + key}, {"text": self.t("Cancel"), "callback_data": "dg:no:" + key}]]
-            + ([] if home else [[{"text": self.t("➕ No, this is a new task"), "callback_data": "dg:task:" + key}]]))
+            + ([] if home else [[{"text": self.t("➕ No, this is a new task"), "callback_data": "dg:task:" + key}]])
+            + ([[{"text": self.t("💬 No, all of it is the answer to %s") % d["deck"]["n"], "callback_data": "dg:one:" + key}]] if home and self.deck_on() else []))
         self.save()
         return True
 
@@ -2482,6 +2497,8 @@ class Hub(Groups):
             if what == "go":
                 return self.digest_send(plan, key, msg)
             self.edit(self.owner, msg, (plan["text"] + "\n\n" + self.t("✖️ Cancelled, nothing was sent.")).strip())
+        if what == "one" and self.deck_on():
+            self.deck_text(plan["said"][0])
         if what == "task":
             text, topic = plan["said"]
             with self.lock:
@@ -2495,19 +2512,20 @@ class Hub(Groups):
         """The owner has pressed Send: the answers wait for digest_mail(). msg: the message with the button. A new digest can have changed or
         closed a question since the owner saw the plan: such an answer is not sent."""
         d, by, late = self.st["digest"], {}, []
-        for n, answer, title, asked, at in plan["answers"]:
+        for n, answer, title, asked, at, *act in plan["answers"]:
             x = d["items"].get(n)
             if not x or x["state"] != "open" and not self.digest_box(n) or x["msg"] != at and self.digest_words(n) != asked:
                 late.append(n)
             else:
                 self.digest_take_back(n)
-                by.setdefault(x["topic"], []).append((n, title, asked, answer))
+                by.setdefault(x["topic"], []).append((n, title, asked, answer, *act))
         text = plan["text"] + ("\n\n" + self.t("⚠️ Not sent, these questions are closed or changed: %s") % ", ".join(late) if late else "")
         if by:
             d["going"][key] = {"msg": msg, "text": text}
         for topic, xs in by.items():
             self.digest_queue(topic, xs, key)
-        self.edit(self.owner, msg, (text + ("\n\n" + self.t("📤 On the way. Sleeping sessions wake up one after another.") if by else "")).strip())
+        if msg:
+            self.edit(self.owner, msg, (text + ("\n\n" + self.t("📤 On the way. Sleeping sessions wake up one after another.") if by else "")).strip())
         self.digest_changed([n for xs in by.values() for n, *_ in xs])
         self.save()
 
@@ -2521,7 +2539,7 @@ class Hub(Groups):
             words = questions.flat(" ".join(parts))
             changed = x["msg"] != at and self.digest_words(n) != words
             asked = questions.flat(q.get("text") or rich_plain(q.get("rich_texts"))) or words
-            self.digest_queue(x["topic"], [(n, title, asked, text)], None, dict(x, parts=parts, msg=at) if changed else None)
+            self.digest_queue(x["topic"], [(n, title, asked, text) + ("ask",) * questions.asks_back(text)], None, dict(x, parts=parts, msg=at) if changed else None)
             self.digest_changed([n])
             self.save()
 
@@ -2530,18 +2548,21 @@ class Hub(Groups):
         return questions.flat(" ".join((a or self.st["digest"]["items"][n])["parts"]))
 
     def digest_queue(self, topic, answers, plan, old=None):
-        """answers: [(number, question, its words, answer)] for one session; plan: the key of the plan, None after a reply to a card;
-        old: the question as it stood on the card, if there is another one under its number now."""
+        """answers: [(number, question, its words, answer)] for one session, "ask" as the fifth part: the owner asks back, the question stays open;
+        plan: the key of the plan, None after a reply to a card; old: the question as it stood on the card, if there is another one under its
+        number now."""
         d, box = self.st["digest"], []
-        for n, title, asked, answer in answers:
+        for n, title, asked, answer, *act in answers:
             x = old or d["items"][n]
-            box.append({"n": n, "msg": x["msg"], "parts": x["parts"], "title": title, "asked": asked, "answer": answer})
-            if not old:                      # fresh: the next digest looks at the card again
+            box.append({"n": n, "msg": x["msg"], "parts": x["parts"], "title": title, "asked": asked, "answer": answer, "ask": act == ["ask"]})
+            if act == ["ask"]:
+                x["asked"] = {"text": answer}
+            elif not old:                    # fresh: the next digest looks at the card again
                 x.update(state="sent", answer=answer[:300], sent=time.time(), parts=[], fresh=True)
         d["mail"].append({"topic": topic, "plan": plan, "answers": box})
 
     def digest_lines(self, answers):
-        return "\n".join(self.t("- \"%s\": %s") % (a["title"], a["answer"]) + (
+        return "\n".join((self.t("- \"%s\": there is no decision yet, the owner asks back: %s") if a.get("ask") else self.t("- \"%s\": %s")) % (a["title"], a["answer"]) + (
             "\n  " + self.t("(your question was: %s)") % a["asked"][:400] if a["asked"] else "") for a in answers)
 
     def digest_box(self, n):
@@ -2557,7 +2578,9 @@ class Hub(Groups):
         box["answers"].remove(a)
         if not box["answers"]:
             d["mail"].remove(box)
-        if d["items"][n]["state"] == "sent":
+        if a.get("ask"):
+            d["items"][n]["asked"] = None
+        elif d["items"][n]["state"] == "sent":
             d["items"][n].update(state="open", parts=a["parts"], answer=None, fresh=True)
         self.digest_done(dict(box, answers=[a]), "back")
 
@@ -2614,6 +2637,9 @@ class Hub(Groups):
                     self.say(ln["topic"], self.t("🕓 The answer is not delivered yet, I will try again myself."), silent=True)
                 for x in boxes:
                     d["mail"].remove(x)
+                    for a in x["answers"]:
+                        if a.get("ask") and (d["items"].get(a["n"]) or {}).get("asked"):
+                            d["items"][a["n"]]["asked"]["sent"] = time.time()    # see deck_heard()
                 for x in boxes:
                     self.digest_done(x, "sent" if done else "late")
                 return self.save()
@@ -2632,7 +2658,8 @@ class Hub(Groups):
         for key, text in (("sent", N("✅ Sent: %s")), ("late", N("🕓 Not delivered yet, I will try again myself: %s")), ("back", N("↩️ Taken back, not sent: %s")),
                           ("lost", N("⚠️ Not delivered, the session is disconnected: %s")), ("unsure", N("⚠️ Not certain, check it: %s"))):
             lines += [self.t(text) % ", ".join(done[key])] if key in done and len(done) + (key != "sent") > 1 else []
-        self.edit(self.owner, plan["msg"], "\n\n".join(x for x in lines if x))
+        if plan["msg"]:
+            self.edit(self.owner, plan["msg"], "\n\n".join(x for x in lines if x))
         del d["going"][box["plan"]]
 
     def digest_lost(self, topic):
@@ -2679,6 +2706,215 @@ class Hub(Groups):
         if d["running"]:
             self.say(d["running"]["asked"] or d["topic"], self.t("⚠️ I was restarted while I was making the digest. Repeat /digest."))
             d["running"] = None
+
+    # ---- the questions one by one ----------------------------------------------------
+    def deck_left(self):
+        """The questions that still need a decision: the urgent ones first, offers last, those of one session together."""
+        done, waits = self.st["digest"]["deck"]["done"], self.digest_shown()
+        rank = lambda x: (not x.get("urgent"), x["kind"] == "offer")
+        first = {}
+        for n in sorted(waits, key=int):
+            first.setdefault((rank(waits[n]), waits[n]["topic"]), int(n))
+        return sorted((n for n in waits if n not in done), key=lambda n: (rank(waits[n]), first[rank(waits[n]), waits[n]["topic"]], int(n)))
+
+    def deck_start(self):
+        """A new message at the end of the topic, decisions that were not sent yet stay."""
+        d = self.st["digest"]
+        old, d["deck"] = d["deck"], dict(self.new_deck(), done=d["deck"]["done"], at=time.time())
+        if old["msg"]:
+            self.edit(self.owner, old["msg"], "⬇️")
+        self.deck_show()
+
+    @staticmethod
+    def new_deck():
+        """msg: its message, n: the question on the screen, done {number: decision}, skip: passed for now, trail: the way back, menu: an open
+        choice, hot: urgent questions were shown, calm: the owner knows that none is left, at: the last action."""
+        return {"msg": None, "n": None, "done": {}, "skip": [], "trail": [], "menu": None, "hot": False, "calm": False, "at": 0}
+
+    def deck_show(self, n=None):
+        d = self.st["digest"]
+        deck, left = d["deck"], self.deck_left()
+        ahead = [i for i in left if i not in deck["skip"]]
+        hot = [i for i in left if d["items"][i].get("urgent")]
+        chosen, n = n in d["items"], n if n in d["items"] else next(iter(ahead), None)
+        key = lambda text, act, **k: dict({"text": text, "callback_data": "dk:%s:%s" % (act, n or "")}, **k)
+        send = [[key(self.t("📤 Send: %d") % len(deck["done"]), "send", style="primary")]] if deck["done"] else []
+        x = d["items"].get(n)
+        if x and deck["hot"] and not deck["calm"] and not chosen and not x.get("urgent"):
+            deck.update(n=None, menu=None)
+            text = self.t("**🔥 Nothing urgent is left.**\n\n%d more questions can wait. Go on, or stop here: they stay in the list.") % len(ahead)
+            keys = send + [[key(self.t("▶️ Go on"), "calm"), key(self.t("⏹ Enough for now"), "stop")]]
+        elif not x:
+            deck.update(n=None, menu=None)
+            text = self.t("**✅ That was the last question.**") if not left else self.t("**That was the last one.** You have passed %d questions.") % len(left)
+            keys = send + ([[key(self.t("🔁 Show them again"), "again")]] if left else []) + [[key(self.t("⏹ Close"), "stop")]]
+        else:
+            deck["n"] = n
+            if n not in deck["trail"][-1:]:
+                deck["trail"] = deck["trail"][-300:] + [n]
+            deck["hot"] = deck["hot"] or bool(x.get("urgent"))
+            full = (x.get("asked") or {}).get("reply") or next((r[3] for r in self.deck_talk(x["topic"]) if r[0] == x["msg"]), "")
+            made = deck["done"].get(n)
+            top = " · ".join([self.t("Left: %d") % len(left)] + [self.t("🔥 urgent: %d") % len(hot)] * bool(hot) + ["**%s**" % md(self.topic_name(x["topic"]))])
+            text = questions.turn(self.t, md, n, x, full, top, self.deck_words(made) if made else "", deck["menu"])
+            keys = self.deck_keys(n, x, deck, key) + send
+        self.deck_put(text, keys)
+        self.save()
+
+    def deck_talk(self, topic):
+        """The talk of a session. The next question is often of the same one, and a long talk takes a second to read."""
+        if self.last_talk.get(topic, (0,))[0] < time.time() - 300:
+            sid = self.by_topic(topic)[0]
+            self.last_talk = {topic: (time.time(), self.recent(sid) if sid else [])}
+        return self.last_talk[topic][1]
+
+    def deck_put(self, text, keys=None):
+        d = self.st["digest"]
+        if d["deck"]["msg"]:
+            return self.edit(self.owner, d["deck"]["msg"], text, keys)
+        for x in list(self.st["outbox"]):    # an older one that was not sent yet
+            x.update({"void": True} if "deck" in x else {})
+        self.say(d["topic"], text, silent=True, deck=True, buttons=keys)
+
+    def deck_keys(self, n, x, deck, key):
+        if deck["menu"] == "ask":
+            return [[key(self.t(text), "a%d" % i)] for i, text in enumerate(ASK_BACK)] + [[key(self.t("◀️ Back"), "back")]]
+        if deck["menu"] == "late":
+            days = [key(self.t(text), "l%d" % i) for i, text in ((1, N("Tomorrow")), (3, N("In 3 days")), (7, N("In a week")), (30, N("In a month")))]
+            return [days[:2], days[2:], [key(self.t("◀️ Back"), "back")]]
+        if x["kind"] == "action":
+            rows = [[key(self.t("✅ Done"), "yes", style="success"), key(self.t("🤝 You do it"), "you"), key(self.t("❌ I will not"), "no")]]
+        else:
+            rows = [[key(self.t("✅ As advised") if x["advice"] else self.t("✅ Yes"), "yes", style="success"), key(self.t("❌ No"), "no")]]
+            rows = rows if x["kind"] != "information" or x["advice"] else []
+        return rows + [[key(self.t("💬 Ask back"), "ask"), key(self.t("🕓 Later"), "late"), key(self.t("🗑 Remove"), "drop")],
+                       [key("◀️", "prev"), {"text": self.t("Open the topic"), "url": questions.link(self.username, x["topic"], None)}, key("▶️", "next")]]
+
+    def deck_words(self, made):
+        """A decision as the owner reads it."""
+        return {"drop": self.t("🗑 removed from the list"), "late": self.t("🕓 later, %s") % time.strftime("%d.%m", time.localtime(made.get("until", 0))),
+                "ask": self.t("💬 ask back: %s") % made["text"]}.get(made["act"], made["text"])
+
+    def deck_decide(self, n, act, text="", until=0):
+        d = self.st["digest"]
+        x = d["items"][n]
+        d["deck"]["done"][n] = {"act": act, "text": text, "until": until, "title": x["title"], "asked": questions.flat(" ".join(x["parts"])), "msg": x["msg"]}
+        d["deck"]["menu"] = None
+
+    def deck_button(self, rest, msg):
+        act, _, n = rest.partition(":")
+        with self.lock:
+            d = self.st["digest"]
+            deck = d["deck"]
+            if act == "start" or msg != deck["msg"]:         # also a button of an older message
+                if act != "start":
+                    self.edit(self.owner, msg, "⬇️")
+                return self.deck_start()
+            deck["at"], x = time.time(), d["items"].get(n)
+            if act == "send":
+                return self.deck_send()
+            if act == "stop":
+                return self.deck_send(stop=True)
+            if act == "again":
+                deck["skip"] = []
+            elif act == "calm":
+                deck["calm"] = True
+            elif act == "prev":
+                deck["trail"], deck["menu"] = deck["trail"][:-1] if deck["n"] else deck["trail"], None
+                return self.deck_show(next(iter(deck["trail"][-1:]), n))
+            elif not x or x["state"] != "open":              # settled in the meantime
+                return self.deck_show()
+            elif act in ("ask", "late"):
+                deck["menu"] = act
+                return self.deck_show(n)
+            elif act == "back":
+                deck["menu"] = None
+                return self.deck_show(n)
+            elif act == "next":
+                deck["skip"], deck["menu"] = [i for i in deck["skip"] if i != n] + [n], None
+            elif act in ("yes", "no"):
+                done = x["kind"] == "action"
+                self.deck_decide(n, act, (self.t("done") if done else self.t("yes, do as you advise: %s") % x["advice"] if x["advice"] else self.t("yes"))
+                                 if act == "yes" else self.t("no, I will not do it") if done else self.t("no"))
+            elif act == "you":
+                self.deck_decide(n, act, self.t("do it yourself; if you cannot, say what is missing"))
+            elif act == "drop":
+                self.deck_decide(n, act)
+            elif act[:1] == "a" and act[1:].isdigit():
+                self.deck_decide(n, "ask", self.t(ASK_BACK[int(act[1:])]))
+            elif act[:1] == "l" and act[1:].isdigit():
+                self.deck_decide(n, "late", until=time.time() + int(act[1:]) * 86400 - 6 * 3600)       # "tomorrow" is also early in the morning
+            self.deck_show()
+
+    def deck_text(self, text):
+        """A message without numbers, written while a question is on the screen: the answer to it, or what the owner wants to know."""
+        with self.lock:
+            d = self.st["digest"]
+            deck, n = d["deck"], d["deck"]["n"]
+            self.deck_decide(n, "ask" if deck["menu"] == "ask" or questions.asks_back(text) else "own", text)
+            deck["at"] = time.time()
+            self.deck_put("✅ **%s\\.** %s → **%s**" % (n, md(d["items"][n]["title"]), md(questions.flat(self.deck_words(deck["done"][n]))[:300])))
+            deck["msg"] = None               # the next question comes below what he has written
+            self.deck_show()
+
+    def deck_on(self):
+        """Is there a question on the screen that a message without numbers can belong to?"""
+        deck, items = self.st["digest"]["deck"], self.st["digest"]["items"]
+        return deck["msg"] and deck["n"] in items and items[deck["n"]]["state"] == "open" and time.time() - deck["at"] < 12 * 3600
+
+    def deck_send(self, stop=False, auto=False):
+        """Send what was decided: answers go in one packet for each session. The message with the question becomes the report."""
+        d = self.st["digest"]
+        deck, answers, lines, last, quiet = d["deck"], [], [], None, []
+        for n, x in sorted(((n, x) for n, x in deck["done"].items() if n in d["items"]), key=lambda i: int(i[0])):
+            item = d["items"][n]
+            if item["topic"] != last:
+                last = item["topic"]
+                lines.append("**%s**" % md(self.topic_name(last)))
+            lines.append("%s\\. %s  \n→ **%s**" % (n, md(x["title"]), md(questions.flat(self.deck_words(x))[:500])))
+            if x["act"] in ("drop", "late"):
+                if item["state"] == "open":
+                    item.update({"until": x["until"]} if x["act"] == "late" else {"state": "closed", "gone": True, "parts": [], "by": self.t("removed by you")}, fresh=True)
+                    quiet.append(n)
+            else:
+                answers.append([n, x["text"], x["title"], x["asked"], x["msg"], x["act"]])
+        msg, body = deck["msg"], "\n\n".join(lines)
+        deck.update(done={}, msg=None, n=None, menu=None, at=time.time())
+        if not msg and body:                 # the message with the question has not arrived or was deleted: a report of its own
+            self.say(d["topic"], body, silent=True)
+        head = [self.t("⏱ You have been away for 10 minutes, so I have sent it.")] if auto else []
+        if answers:
+            plan = {"text": "\n\n".join(head + [body if len(body) < 6000 else self.t("Answers: %d") % len(answers)]), "answers": answers}
+            self.digest_send(plan, "d%d" % int(time.time() * 1000), msg)
+        elif msg:
+            self.edit(self.owner, msg, "\n\n".join(head + [body, self.t("✅ Done, no session was disturbed.")]) if body else self.t("⏹ Closed. The questions stay in the list."))
+        if quiet:
+            self.digest_changed(quiet)
+        if not stop and not auto and self.deck_left():
+            self.deck_show()
+        self.save()
+
+    def deck_asked(self, topic):
+        return [x["asked"] for x in self.st["digest"]["items"].values() if x.get("asked") and x["topic"] == topic and x["state"] == "open" and not x["asked"].get("reply")]
+
+    def deck_got(self, topic, text):
+        """A message stands in the journal: from now on the session knows what the owner has asked back."""
+        for asked in self.deck_asked(topic):
+            asked["got"] = asked.get("got") or asked["text"].strip()[:200] in text
+
+    def deck_heard(self, topic, text):
+        """A final answer of a session. If it knew the question, this is the explanation, and the question comes again. An answer that was on
+        its way before is not. A long message reaches the session as a file: then the time decides."""
+        for asked in self.deck_asked(topic):
+            if asked.get("got") or time.time() - asked.get("sent", time.time()) > 120:
+                asked.update(reply=text[:12000], at=time.time())
+
+    def deck_tick(self):
+        """Decisions are not forgotten: after ten minutes without an action they go out."""
+        deck = self.st["digest"]["deck"]
+        if deck["done"] and time.time() - deck["at"] > 600:
+            with self.lock:
+                self.deck_send(auto=True)
 
     # ---- rewind ------------------------------------------------------------------
     def rewind_menu(self, sid, ln):
@@ -3895,6 +4131,8 @@ class Hub(Groups):
         if act == "ico":
             topic, val = rest.split(":", 1)
             return self.choose_icon(int(topic), val)
+        if act == "dk":
+            return self.deck_button(rest, (q.get("message") or {}).get("message_id"))
         if act == "dg":
             return self.digest_button(rest, (q.get("message") or {}).get("message_id"))
         if act == "linkall":
@@ -4151,12 +4389,15 @@ class Hub(Groups):
                 if e[0] == "note":
                     self.say(ln["topic"], "*%s*" % e[1].replace("*", ""), silent=True)
                 elif e[0] == "user":
+                    self.deck_got(ln["topic"], e[1])
                     if e[1] in ln["sent"]:
                         ln["sent"].remove(e[1])
                     else:
                         self.say(ln["topic"], quote("💻 " + e[1], 600), silent=True)
                 else:
                     self.say(ln["topic"], e[1], silent=not e[2] or not self.group_of(ln["topic"]) and self.sound_of(ln["topic"]) != "all")
+                    if e[2]:
+                        self.deck_heard(ln["topic"], e[1])
                     if ln.get("turn"):
                         ln["turn"] = None    # a group: the next question may go
                     lv["draft"] = 0          # the message replaced the draft on the screen
@@ -4295,6 +4536,7 @@ class Hub(Groups):
                 self is HUBS[0] and self.file_requests()
                 self.sync()
                 self.digest_mail()
+                self.deck_tick()
                 if self is HUBS[0] and time.time() - self.usage_at > 1800:
                     self.usage_at = time.time()
                     self.spawn(self.usage, alert=True)
