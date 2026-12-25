@@ -854,7 +854,7 @@ class Hub(Groups):
         self.calls = {}         # key -> (method, params, done, attempts, time of the next one): the latest call wins
         self.flood = {}         # (chat, kind of call) -> time before which Telegram accepts no such call
         self.made, self.a_minute = [], dict(A_MINUTE)            # made: [(time, chat, kind)] of the last minute, see may_call()
-        self.ban = 0            # until when Telegram takes no messages for the owner, if it is more than some minutes
+        self.ban, self.calm = 0, 0           # until when Telegram takes no messages for the owner, if it is more than some minutes; then half an hour of half the calls
         self.down = False       # the last call did not reach Telegram
         self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
         self.saved, self.clean_at = None, 0
@@ -1231,13 +1231,14 @@ class Hub(Groups):
     def may_call(self, method, chat, room=0):
         """Telegram limits every kind of call for itself: when it takes no edits, new messages still arrive. room: calls that are kept for others."""
         spot, now = (chat, kind_of(method)), time.time()
-        return self.flood.get(spot, 0) <= now and sum(x[1:] == spot and x[0] > now - 60 for x in self.made) < self.a_minute[spot[1]] - room
+        most = self.a_minute[spot[1]] // (2 if now < self.calm else 1)
+        return self.flood.get(spot, 0) <= now and sum(x[1:] == spot and x[0] > now - 60 for x in self.made) < most - room
 
     def flush(self):
         """Send one message or make one delayed call. False: nothing can be sent now."""
         now, held = time.time(), set()
         if self.ban and self.ban <= now:
-            self.ban = 0
+            self.ban, self.calm = 0, now + 1800
             self.fold()
         for x in list(self.st["outbox"]):
             if x.get("void") or x["topic"] not in held and x.get("at", 0) <= now and self.may_call("sendRichMessage", x["to"].get("chat_id")):
@@ -1246,7 +1247,7 @@ class Hub(Groups):
             if x.get("at", 0) > now and not x.get("folded"):
                 held.add(x["topic"])         # the order inside a topic stays, the other topics do not wait
         key, call = next(((k, c) for k, c in sorted(self.calls.items(), key=lambda i: i[0][0] == "card") if c[4] <= now and self.may_call(
-            c[0], c[1].get("chat_id"), room=6 if k[0] == "card" else 0)), (None, None))         # the summaries take what the others leave
+            c[0], c[1].get("chat_id"), room=5 if k[0] == "card" else 0)), (None, None))         # the summaries take what the others leave
         if not call:
             return False
         r = self.api(call[0], **call[1])

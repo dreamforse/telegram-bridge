@@ -648,7 +648,10 @@ class T(unittest.TestCase):
         self.assertIn("Report 3.", shown)
         self.assertTrue(shown.rstrip().endswith("Shall I go on with 3?"))
         everything = [x["md"] for x in h.st["outbox"]]
-        self.net, h.flood, h.ban = net, {}, 1
+        self.net, h.flood, h.ban, h.made, h.a_minute = net, {}, 1, [], dict(hub.A_MINUTE)
+        h.settle()
+        self.assertEqual(len(sent()), hub.A_MINUTE["send"] // 2)         # carefully at first
+        h.a_minute = dict.fromkeys(h.a_minute, 10 ** 6)
         h.settle()
         first = sent()
         self.assertTrue(first[0].startswith("Report 3."))    # where he has written
