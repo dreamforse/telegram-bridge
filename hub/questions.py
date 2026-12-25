@@ -23,6 +23,7 @@ What belongs to the list:
 - Not what the session has done or withdrawn since, and not what waits for other people, for timers or for the session itself.
 - Not what the talk has left behind: the question is older, both sides went on with other things, and the session neither repeats it nor still waits for it. Such a question belongs to the list only if money, safety or a deadline that has not passed depends on it.
 - Not a task that the owner has only been advised to give to somebody else some day, unless the session waits for the result.
+- Not a reference such as "four more questions in the file X": list the questions themselves if the talk names them, otherwise leave it out.
 - A letter of the SESSION to another session counts too, if it says that something waits for the owner ("starts only after the director's yes") and he has not been asked elsewhere in the talk.
 - A closing offer ("if you want, I can also...") has the kind "offer".
 
@@ -31,7 +32,7 @@ KNOWN ITEMS are in the list already. "closed": the known items that are settled 
 Fields of an item:
 - message: the id of the SESSION message where this question is explained best. If the full list was repeated later, the latest full one.
 - parts: 1 to 4 pieces copied VERBATIM from that message, in its order: the question itself and the sentences that explain it (what is proposed, why, what it costs, what happens otherwise). Whole sentences, up to 700 characters together. Change nothing, mark no omissions.
-- title: up to 90 characters, plain words, clear to a busy person who has not read the talk, begins with a verb. Explain internal codes or leave them out.
+- title: up to 90 characters, plain words, clear to a busy person who has not read the talk, begins with a verb. Name the thing itself and why it matters, say who a person is ("the electrician Smith"). Explain internal codes, packages and numbers or leave them out.
 - advice: what the session recommends, up to 60 characters, or "".
 - due: the deadline as the text gives it, short, or "".
 Write title, advice and due in this language: %s."""

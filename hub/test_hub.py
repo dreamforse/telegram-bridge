@@ -1409,6 +1409,17 @@ class T(unittest.TestCase):
         press("dg:go:78")
         h.digest_mail()
         self.assertEqual(len(h.got), 4)                      # three sleeping sessions are waking up already
+        h.st["digest"]["woken"] = {}
+        for x in h.items.values():
+            x["urgent"] = "omega" in x["title"]
+        h.digest_queue(1001, [(n["Allow beta to go on"], "t", "", "again")], "p", h.items[n["Allow beta to go on"]])
+        h.digest_queue(1004, [(n["Allow omega to go on"], "t", "", "soon")], "p", h.items[n["Allow omega to go on"]])
+        h.st["digest"]["woken"] = {"a": hub.time.time(), "b": hub.time.time()}
+        h.digest_mail()
+        self.assertIn("soon", h.got.pop())                   # one place is free: the urgent one gets it, although it came later
+        h.st["digest"]["mail"].clear()
+        h.write(n["Allow omega to go on"] + " ok", 78)
+        h.press("dg:go:78")
         h.write("ok", 79, thread=None, reply_to_message={"message_id": h.items[n["Allow omega to go on"]]["card"], "text": "q"})
         h.digest_mail()
         self.assertEqual(len(h.got), 5)                      # a direct reply does not wait for the others

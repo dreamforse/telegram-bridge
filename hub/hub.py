@@ -2579,7 +2579,8 @@ class Hub(Groups):
         with self.lock:
             rows, now = self.refresh(), time.time()
             d["woken"] = {s: at for s, at in d["woken"].items() if now - at < 45 or now - at < 1800 and is_busy(rows.get(s))}
-            for topic in dict.fromkeys(x["topic"] for x in d["mail"]):
+            hot = {x["topic"] for x in d["mail"] if any((d["items"].get(a["n"]) or {}).get("urgent") for a in x["answers"])}
+            for topic in sorted(dict.fromkeys(x["topic"] for x in d["mail"]), key=lambda topic: topic not in hot):       # the urgent ones first
                 boxes, (sid, ln) = [x for x in d["mail"] if x["topic"] == topic], self.by_topic(topic)
                 if not sid:
                     return self.digest_lost(topic)
