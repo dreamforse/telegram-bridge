@@ -10,7 +10,7 @@ see the [main page](../README.md).
 | Command | What it does |
 |---|---|
 | `/sessions` | Topics layout: connect sessions that already run |
-| `/digest` | Topics layout: everything that waits for your answer in all sessions, with a link to every question. See [Digest](#digest) |
+| `/digest` | Topics layout: the sessions that wait for your answer, with a link to every question. See [Digest](#digest) |
 | `/chats`, `/new [text]` | One-chat layout: choose a session, start a new one |
 | `/info` | Card of the session, or a summary of all sessions |
 | `/model`, `/effort`, `/mode` | Settings of this session. Outside topics, or right after `/new` in one chat: settings for new sessions |
@@ -84,7 +84,6 @@ A value may be in quotes. A comment after a value starts with ` # `, with spaces
 | `TELEGRAM_PROXY` | none | Proxy for Telegram: `http://host:port` or `socks5h://host:port` |
 | `ADMIN_IDS` | none | Numeric ids of more group administrators, separated by commas. Anything but numbers makes the whole list invalid |
 | `HUB_HIDE_PREFIX` | none | Sessions whose names start with this text are not listed and get no topics |
-| `HUB_DIGEST_MODEL` | `sonnet` | Model that finds the open questions for `/digest` |
 | `HUB_STT` | see [Voice messages](#voice-messages) | Speech recognition function: `<file.py>:<function>` |
 
 **Environment variables of Windows**
@@ -145,43 +144,33 @@ What limits a group session:
 
 ## Digest
 
-Many sessions ask you something, and the questions drown in their topics. `/digest` collects them:
+Many sessions ask you something, and the questions drown in their topics. Two things help:
 
-- A model reads the sessions that have news and finds the questions that you have not answered. The same question from several sessions
-  stands there once. Questions that you or another session have settled elsewhere are left out; a collapsed block at the end names them
-  with the reason, so that you can see a mistake.
-- Every question gets a number and a message of its own in the topic of its session: the question, the explanation in the words of the
-  session, its advice, and the whole answer under a collapsed line. The number stays until you answer.
-- The digest comes to its own topic. Every line is a link to such a message. On the phone open the digest from the list of topics, not
-  from the common list: then "Back" returns to it.
-- The list goes by number, a session stands above its questions. "🔄 Update" does not move or delete anything: the list stays in its place,
-  answered and closed questions get a ✅, new ones come below with the next numbers. `/digest` or "📋 Send the list again" sends the whole
-  list anew, the older one stays for reading.
-- **"▶️ One by one"** shows the questions in turn, each with its explanation and the whole answer of the session, the urgent ones first.
-  Buttons: yes or as advised, no, *ask back* (the question comes again when the session has explained it), *later* (tomorrow to a month),
-  *remove* (the session is not disturbed), for things to do also *you do it*. Or write the answer in your own words, without a number.
-  Go back with ◀️ to change a decision. Nothing leaves until you press "📤 Send"; ten minutes after your last action the hub sends it.
-- Or answer in the topic of the digest in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave
-  out the numbers that you do not want to answer now; a dash (`5. -`) among other answers also skips a question. The hub shows what goes
-  where and sends it after you press the button. If your message has more than one reading, it asks. You can also reply to the message
-  with the question.
-- No agent reads the topic of the digest, only the hub: it understands numbers and buttons. To talk to a session, write in its topic.
-- Each session gets your answers together with its questions. Sleeping sessions wake up one after another. If a session waits for a
-  permission, your answer waits too: a text would refuse the request.
+- **The question stands alone.** If a long answer ends with a question, the hub sends this part as a message of its own, with buttons under it:
+  "✅ Yes" or "✅ As you advise" when such an answer fits, "🕓 Later" (tomorrow, in 3 or 7 days) and "🗑 Remove". An answer given with a button
+  leaves after 10 seconds, until then you can take it back. Or just write in the topic: that closes the question too.
+- **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line shows the question in the words of the session
+  and is a link to that message. The list keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of
+  its topic. Topics of waiting sessions also get the icon ❓.
 
-Any session can start it too. `python hub/send.py --install-skill` teaches them: tell a session "send me the digest". `python
-hub/send.py --digest --print` prints it with the links, `--digest --refresh` does the same as the button "🔄 Update".
+You can answer from the list as well, in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave out
+the numbers that you do not want to answer now. The hub shows what goes where and sends it after you press the button. If your message has more
+than one reading, it asks. No agent reads this topic, only the hub: it understands numbers and buttons.
 
-What it does not see: sessions without a topic, sessions of groups, and sessions that are silent for more than 14 days (these are named
-at the end). A model can miss a question or misjudge it, so important things are worth a look in the topic.
+Sleeping sessions wake up one after another. If a session waits for a permission, your answer waits too: a text would refuse the request.
 
-The first digest takes some minutes, later ones skip the sessions without news. The reading counts towards the limits of your plan, about
-15,000 tokens for each session with news and 40,000 for the comparison. The model has no tools and gets no project files. The talks are
-read by Claude Code under your account, as in the sessions themselves; passwords and keys are masked before.
+On an Android phone a link opens the message in the common list ("All") and not in its topic. The buttons work there. To answer in words, swipe
+the message to reply; a short "yes" without that does not start a new session, the hub asks who it is for.
 
-How the links work: Telegram opens a message of a private chat by its number in **your** account, and the Bot API tells only the
-number in the account of the bot. A new topic shows a number of your account, so the hub creates a topic, writes one message into it
-and deletes it, before and after the questions. If you get another message in between, the hub sends these questions again.
+Which sessions wait is decided by Claude Code itself: the same state that `claude agents` shows. No model reads your talks for the digest, and
+nothing is counted towards your limits. A session that ends with "Shall I …? I recommend yes" is listed too. What the list does not see: sessions
+without a topic, sessions of groups, and questions in the middle of an answer after which a session went on by itself.
+
+Any session can show you the list. `python hub/send.py --install-skill` teaches them: tell a session "send me the digest". `python
+hub/send.py --digest --print` prints it with the links.
+
+How the links work: Telegram opens a message of a private chat by its number in **your** account, and the Bot API tells only the number in the
+account of the bot. A new topic shows a number of your account, so the hub makes a topic right before such a message and deletes it at once.
 
 ## Files from sessions
 

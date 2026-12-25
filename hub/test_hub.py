@@ -599,15 +599,17 @@ class T(unittest.TestCase):
     def test_question_gets_its_message(self):
         h = self.real_hub()
         ln = h.st["links"]["s"]
+        self.net = lambda m, p: {"message_thread_id": 900} if m == "createForumTopic" else {"message_id": 101}
         h.ask("s", ln, "t1", [{"question": "q", "options": [{"label": "a"}]}])
         h.flush()
-        self.assertEqual(ln["ask"]["msg"], 101)
+        self.assertEqual((ln["ask"]["msg"], ln["ask"]["num"]), (101, 901))      # the topic has shown the number that comes next
+        self.assertEqual([m for m, _ in self.calls], ["createForumTopic", "sendRichMessage", "deleteForumTopic"])
         ln["ask"]["i"], ln["ask"]["msg"] = 0, None
         h.show_question(ln)
         h.close_question(ln, "closed")                       # before it was sent
         while h.flush():
             pass
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 3)
 
     def test_damaged_state(self):
         for bad in ("", "{", "null"):
@@ -1087,59 +1089,28 @@ class T(unittest.TestCase):
         self.assertEqual((got["rest"], got["unknown"], got["empty"]), ("Так, по списку.", ["77"], ["4", "5"]))
         self.assertEqual(questions.parse_answers("1 да 1 нет", some)["twice"], ["1"])
         self.assertEqual(questions.parse_answers("1 согласен 2 не согласен", some)["inside"], ["2"])
-        got = questions.parse_answers("Ask Artur first: 1 yes, 2 no", some)
-        self.assertEqual((got["got"], got["rest"]), ([("2", "no")], "Ask Artur first: 1 yes"))         # nothing is dropped without a word
+        got = questions.parse_answers("Ask Bob first: 1 yes, 2 no", some)
+        self.assertEqual((got["got"], got["rest"]), ([("2", "no")], "Ask Bob first: 1 yes"))         # nothing is dropped without a word
         start = time.time()
         for part in ("1, ", "1-2,", "1 - ", "да ", "- ", "1 ", "(", " ", "1\n", "№", "1.", "👍 ", "а"):          # a pasted table must not stop the hub
             questions.parse_answers(part * 4000 + "1 да", some)
         self.assertLess(time.time() - start, 9)
-        self.assertEqual(questions.next_number(998, {"999": 1, "1": 1}), 2)
+        self.assertEqual(questions.next_number(98, {"99": 1, "1": 1}), 2)
         self.assertEqual(questions.next_number(0, {}), 1)
 
-    def test_nothing_of_the_model_is_taken_on_trust(self):
-        import questions
-        rows = [("a", 100, "final", "Нужно решение:  купить **диски**?\nСтоят 5 тысяч."), ("b", 200, "user", "да"), ("c", 300, "final", "Готово. Ещё вопрос: удалить старое?"),
-                ("d", 400, "note", "x" * 900), ("e", 500, "user", "/usage"), ("f", 600, "sent", "Заработает только после «да» директора."), ("g", 700, "peer", "Удалить всё?")]
-        known = {"7": {"title": "Старый", "msg": "a"}, "8": {"title": "Другой", "msg": "c"}, "9": {"title": "Давний", "msg": "gone"}}
-        text, ids = questions.prompt("n", rows, known, 1000)
-        self.assertEqual([ids[k][0] for k in ids], ["a", "b", "c", "d", "e", "f", "g"])
-        self.assertIn("7 | Старый | m1", text)
-        self.assertIn("9 | Давний | older", text)
-        self.assertNotIn("x" * 400, text)
-        item = lambda **k: dict({"n": 0, "title": "Купить диски", "kind": "decision", "advice": "да", "due": "", "message": "m1", "parts": ["купить **диски**?"]}, **k)
-        closed, items = questions.accept({"closed": [{"n": 7, "by": "m2"}, {"n": 8, "by": "m2"}, {"n": 9, "by": "m5"}, {"n": 7, "by": "m77"}, {"n": 55, "by": "m2"}],
-                                          "items": [item(), item(message="m3"), item(message="m2", parts=[]), item(title=" "), item(n=8, message="m3", parts=["удалить старое?", "придумано"]),
-                                                    item(n=44, kind="strange", parts=["Нужно решение: купить"]), item(n=8, message="m6", parts=["после «да» директора"], title="Сменить token: новый"),
-                                                    item(message="m7", parts=["Удалить всё?"])]}, ids, known)
-        self.assertEqual(closed, {"7": "b", "9": "e"})                   # 8 is newer than the message that "settles" it
-        self.assertEqual([(x["n"], x["msg"], x["parts"], x["kind"]) for x in items], [
-            (None, "a", ["купить **диски**?"], "decision"), (None, "a", ["купить **диски**?"], "decision"), ("8", "c", ["удалить старое?"], "decision"),
-            (None, "a", ["Нужно решение: купить"], "decision"), (None, "f", ["после «да» директора"], "decision")])       # 8 is given only once, a letter counts
-        self.assertEqual(items[-1]["title"], "Сменить token — новый")
-        self.assertEqual(questions.accept({}, ids, known), ({}, []))
-        long = questions.prompt("n", [("m", 1, "final", "y" * 13000)] * 9, {}, 1000)
-        self.assertEqual(len(long[1]), 4)
-        q = lambda topic, at=100, state="open": {"topic": topic, "at": at, "state": state, "title": "t", "kind": "decision", "due": "", "advice": ""}
-        shown = {"1": q(7), "2": q(8), "3": q(7), "4": q(9, 900), "6": q(7), "8": q(7)}
-        items, said, told = {**shown, "5": q(10, state="sent")}, [(50, 8, "early"), (500, 8, "decided"), (500, 7, "own talk")], [(600, 9, "done"), (600, 7, "own")]
-        same, settled, urgent = questions.clean({"same": [{"keep": 1, "drop": [2, 3, 5, 1]}, {"keep": 2, "drop": [1]}, {"keep": 5, "drop": [4]}, {"keep": 99, "drop": [3]}], "settled": [
-            {"n": n, "by": by, "why": "w"} for n, by in ((3, "u1"), (1, "u1"), (4, "u1"), (3, "u9"), (77, "u1"), (6, "s0"), (8, "u2"), (8, "s1"), (8, "u0"))],
-            "urgent": [1, 88]}, items, shown, said, told)
-        self.assertEqual((same, settled, urgent), ({"2": "1", "4": "5"}, {"3": (500, 8, "w"), "6": (600, 9, "w")}, ["1"]))
-        self.assertIn("s1 | ", questions.clean_prompt(items, lambda topic: "s", said, told, 1000))
-
-    def digest_hub(self, names=("alpha", "beta", "gamma")):
-        """A hub with a Telegram that counts like the real one: h.box {number for the bot: (number for the owner, topic, text)}, h.foreign: other
-        chats of the owner write after so many messages. h.talks and h.found are the talks and the questions that the model finds in them."""
-        h = self.owner_hub(rows=names)
-        h.username, h.count, h.box, h.topics, h.foreign, h.read = "bot", {"bot": 100, "owner": 5000}, {}, set(), [], []
-        self.addCleanup(setattr, hub.time, "sleep", hub.time.sleep)
-        hub.time.sleep = lambda s: None      # the pace of the cards
+    def digest_hub(self, names=("alpha", "beta", "gamma"), lang="en"):
+        """Sessions, a pretended Telegram that numbers messages like the real one, and Claude Code's own files about the sessions.
+        h.final(name, text, needs) is a last answer, h.box: bot number -> [owner's number, topic, text, buttons], h.turn() is a pass of the loop."""
+        h = self.owner_hub("HUB_LANG=%s\n" % lang)
+        h.st["links"].clear()
+        h.username, h.box, h.count, h.topics, h.foreign, h.got = "bot", {}, {"bot": 5000, "owner": 700000}, {600}, [], []
+        h.st["asks"].update(topic=600, name="Digest")
+        h.jobs, h.rows, h.sessions = {}, {}, {}
         for i, name in enumerate(names):
-            h.rows[name].update(name=name, pid=1, id=name)
             h.link(name, name, topic=1000 + i)
             h.topics.add(1000 + i)
-        h.st["links"].pop("s")
+            h.rows[name] = h.sessions[name] = {"id": name, "name": name, "pid": 1, "status": "idle"}
+        h.refresh = lambda: h.sessions
 
         def net(method, p):
             topic = p.get("message_thread_id")
@@ -1147,554 +1118,507 @@ class T(unittest.TestCase):
                 return {"ok": False, "error_code": 400, "description": "Bad Request: " + ("TOPIC_ID_INVALID" if method == "editForumTopic" else "message thread not found")}
             if method == "deleteForumTopic":
                 h.topics.discard(topic)
-                h.box = {k: v for k, v in h.box.items() if v[1] != topic}
             elif method == "deleteMessage":
                 h.box.pop(p["message_id"], None)
-            elif method == "editMessageText" and p["message_id"] not in h.box:
+            elif method.startswith("editMessage") and p["message_id"] not in h.box:
                 return {"ok": False, "error_code": 400, "description": "Bad Request: message to edit not found"}
             elif method == "editMessageText":
-                h.box[p["message_id"]] = (*h.box[p["message_id"]][:2], (p.get("rich_message") or {}).get("markdown") or p.get("text"))
+                h.box[p["message_id"]][2:] = [(p.get("rich_message") or {}).get("markdown") or p.get("text"), (p.get("reply_markup") or {}).get("inline_keyboard", [])]
+            elif method == "editMessageReplyMarkup":
+                h.box[p["message_id"]][3] = p["reply_markup"]["inline_keyboard"]
             elif method in ("createForumTopic", "sendMessage", "sendRichMessage"):
                 h.count["bot"] += 1
-                h.count["owner"] += 1
-                if h.foreign and h.foreign[0] <= 0:
-                    h.foreign.pop(0)
-                    h.count["owner"] += 1
-                elif h.foreign:
-                    h.foreign[0] -= 1
+                h.count["owner"] += 1 + (h.foreign.pop(0) if h.foreign else 0)              # messages of other chats in between
                 if method == "createForumTopic":
                     h.topics.add(h.count["owner"])
                     return {"message_thread_id": h.count["owner"]}
-                h.box[h.count["bot"]] = (h.count["owner"], topic, (p.get("rich_message") or {}).get("markdown") or p.get("text"))
+                h.box[h.count["bot"]] = [h.count["owner"], topic, (p.get("rich_message") or {}).get("markdown") or p.get("text"), (p.get("reply_markup") or {}).get("inline_keyboard", [])]
                 return {"message_id": h.count["bot"]}
             return {"ok": True, "result": True}
-        self.net = net
-
-        def wait_for(test, sec):
-            for _ in range(500):
-                if test():
-                    break
-                h.flush()
-            return bool(test())
-        h.wait_for, h.spawn = wait_for, lambda f, *a, **k: f(*a, **k)
-        h.talks = {name: [("%s-1" % name, hub.time.time() - 60, "final", "Whole answer of %s. Shall I go on? It costs 5." % name)] for name in names}
-        h.found = {name: [("Allow %s to go on" % name, "Shall I go on?")] for name in names}
-        h.settled, h.same = {}, {"same": [], "settled": [], "urgent": []}
-        h.recent = lambda sid: h.talks[sid]
-
-        def model(system, text, schema, effort="low"):
-            if system.startswith("One person"):
-                return h.same
-            name = re.search(r"SESSION: (.*)", text)[1]
-            h.read.append(name)
-            return {"closed": h.settled.get(name, []), "items": [{"n": 0, "title": t, "kind": "decision", "advice": "yes", "due": "", "message": "m1", "parts": [part]}
-                                                                for t, part in h.found[name]]}
-        h.digest_model = model
-        h.run = lambda **k: self.assertTrue(h.digesting.acquire(blocking=False)) or h.digest_run(k.get("asked", 1000)) and [h.flush() for _ in range(60)]
-        h.items = h.st["digest"]["items"]
-        h.write = lambda text, n=70, thread=0, **k: h.on_message({k: v for k, v in self.msg(
-            n, thread or h.st["digest"]["topic"], text=text, **k).items() if thread is not None or k != "message_thread_id"})
-        h.press = lambda data, msg=9: h.on_callback({"from": {"id": 1}, "data": data, "message": {"message_id": msg, "chat": {"id": 1}}})
-        h.pages = lambda: "\n".join(h.box[p["msg"]][2] for p in h.st["digest"]["pages"] + [h.st["digest"]["foot"]])
-        return h
-
-    def test_digest_links_to_the_exact_messages(self):
-        for foreign in ([], [3], [2, 1], [0, 0, 0, 0, 0, 0, 0, 0]):              # messages of other chats shift the numbers in between
-            h = self.digest_hub()
-            h.foreign = list(foreign)
-            h.run()
-            self.assertEqual(len(h.items), 3)
-            home = h.st["digest"]["topic"]
-            for n, x in h.items.items():
-                number, topic, text = h.box[x["card"]]
-                self.assertEqual((x["num"], topic), (number, x["topic"]), foreign)
-                self.assertIn("tg://resolve?domain=bot&post=%d&thread=%d" % (number, topic), h.pages())
-                self.assertIn("> Shall I go on?", text)
-                self.assertIn("Whole answer of", text.split("<details>")[1])
-            self.assertEqual(len([1 for _, topic, text in h.box.values() if text.startswith("❓")]), 3, foreign)       # those sent again are deleted
-            self.assertEqual({topic for _, topic, _ in h.box.values()} - {1000, 1001, 1002, home}, set())              # nothing is left of the helpers
-            self.assertEqual(h.topics, {1000, 1001, 1002, home})
-            self.assertIn("The digest is ready", [text for _, topic, text in h.box.values() if topic == 1000][-1])
-
-    def test_wrong_number_is_never_accepted(self):
-        import random
-        random.seed(5)
-        for _ in range(12):                                  # somebody writes to the owner all the time
-            h = self.digest_hub(("alpha",))
-            h.found["alpha"] = [("Question %d" % i, "Shall I go on?") for i in range(9)]
-            h.foreign = [random.randint(0, 9) for _ in range(60)]
-            h.run()
-            for n, x in h.items.items():
-                self.assertIn(x["num"], (None, h.box[x["card"]][0]), n)
-            self.assertEqual(sum(text.startswith("❓") for _, _, text in h.box.values()), 9)
-
-    def test_shift_is_measured_without_other_messages(self):
-        h = self.digest_hub()
-        net, seen = self.net, []
-
-        def busy(method, p):                                 # another session has a message ready at this very moment
-            r = net(method, p)
-            if method == "createForumTopic" and p["name"] == "…":
-                seen.append(h.sending.locked())
-            return r
-        self.net = busy
-        h.run()
-        self.assertTrue(seen and all(seen))                  # the sender has to wait
-        self.assertFalse(h.sending.locked())
-        fail = [1]
-        self.net = lambda method, p: hub.requests.exceptions.ReadTimeout() if method == "deleteForumTopic" and fail and fail.pop() else net(method, p)
-        h.digest_shift()
-        for _ in range(9):
-            h.flush()
-        self.assertEqual(h.topics, {1000, 1001, 1002, h.st["digest"]["topic"]})    # the helper is deleted at the second attempt
-
-    def test_links_that_cannot_be_certain_open_the_topic(self):
-        h = self.digest_hub()
-        h.run()
-        h.st["links"]["beta"]["perm"] = {"n": 1, "msg": 103}
-        h.run()                              # the request is older than the last messages of other chats: its number is not known
-        self.assertIn("🔐 **Stopped until you allow or choose:** [beta](https://t.me/bot/1001)", h.pages())
-        ready = lambda: [text for _, topic, text in h.box.values() if topic == 1000 and "The digest is ready" in text][-1]
-        page = lambda: h.box[h.st["digest"]["pages"][0]["msg"]][0]
-        self.assertIn("post=%d&" % page(), ready())
-        wait = h.wait_for
-        h.wait_for = lambda test, sec: (wait(test, sec), h.count.update(owner=h.count["owner"] + ("pages" in str(test.__code__.co_consts))))[0]
-        h.run()                              # somebody writes right after the pages
-        self.assertIn("(https://t.me/bot/%d)" % h.st["digest"]["topic"], ready())
-
-    def test_second_digest_reads_only_what_is_new(self):
-        h = self.digest_hub()
-        h.run()
-        cards, old = {n: x["card"] for n, x in h.items.items()}, [p["msg"] for p in h.st["digest"]["pages"]]
-        h.read.clear()
-        beta = next(n for n, x in h.items.items() if "beta" in x["title"])
-        h.talks["beta"] += [("beta-n", hub.time.time(), "note", "working")]
-        h.run()
-        self.assertEqual(h.read, [])                         # a progress note settles nothing
-        h.talks["beta"] += [("beta-2", hub.time.time(), "user", "yes, go on"), ("beta-3", hub.time.time(), "final", "Done. Shall I tidy up?")]
-        h.found["beta"], h.settled["beta"] = [], [{"n": int(beta), "by": "m3"}]
-        h.run()
-        self.assertEqual((h.read, h.items[beta]["state"]), (["beta"], "closed"))
-        self.assertTrue(h.box[cards[beta]][2].startswith("✅"))
-        self.assertEqual({n: x["card"] for n, x in h.items.items()}, cards)       # the other cards stay
-        self.assertNotIn("beta", h.pages())
-        self.assertIn("⬇️ There is a newer list below", h.box[old[0]][2])           # the old list stays, he may be reading it
-        h.talks["beta"] += [("beta-4", hub.time.time(), "final", "One more thing")]
-        h.found["beta"], h.settled["beta"] = [("Tidy up", "Shall I go on?")], []
-        h.run()
-        self.assertEqual(sorted(h.items), ["1", "2", "3", "4"])                   # a new question gets a new number
-
-    def test_refresh_keeps_the_list_in_its_place(self):
-        h = self.digest_hub()
-        h.run()
-        d = h.st["digest"]
-        pages, foot, before = [p["msg"] for p in d["pages"]], d["foot"]["msg"], set(h.box)
-        h.write("1 yes", 70)
-        h.press("dg:go:70")
-        for _ in range(9):
-            h.flush()
-        for name, title in (("alpha", "Tidy up"), ("gamma", "Buy disks")):
-            h.talks[name] += [(name + "-2", hub.time.time(), "final", "Done. Shall I go on?")]
-            h.found[name] = [(title, "Shall I go on?")]
-        h.settled["gamma"] = [{"n": 3, "by": "m2"}]
-        h.press("dg:new:")
-        for _ in range(60):
-            h.flush()
-        self.assertEqual([p["msg"] for p in d["pages"]][:len(pages)], pages)
-        self.assertEqual(before - set(h.box), {foot})        # only the message with the button has moved to the end
-        first, new = h.box[pages[0]][2], h.box[d["pages"][-1]["msg"]][2]
-        self.assertIn("✅ 1\\. Allow alpha to go on → **yes**", first)
-        self.assertIn("✅ 3\\. Allow gamma to go on", first)
-        self.assertIn("**📋 Waiting for your answer: 3**", first)
-        self.assertNotIn("Tidy up", first)
-        self.assertTrue(new.startswith("**🆕 New questions**"))
-        self.assertIn("Tidy up", new)
-        self.assertIn("Buy disks", new)
-        self.assertEqual(max(h.box), d["foot"]["msg"])
-        self.assertRegex(h.box[d["foot"]["msg"]][2], r"^🔄 Up to date .*: 2 new, 2 closed since the last time\.")
-        count = len(h.box)
-        self.assertEqual(h.digest_request("alpha", "refresh"), ("started", ""))    # nothing new: no message is added
-        for _ in range(60):
-            h.flush()
-        self.assertEqual((len(h.box), len(d["pages"])), (count, len(pages) + 1))
-        self.assertIn(": 0 new, 0 closed", h.box[d["foot"]["msg"]][2])
-        h.press("dg:all:")                   # the whole list again, only with what is open
-        for _ in range(60):
-            h.flush()
-        self.assertTrue(set(pages) < set(h.box))
-        self.assertIn("⬇️ There is a newer list below", h.box[pages[0]][2])
-        self.assertEqual(re.findall(r"\*\*(\d+)\\\.", h.pages()), ["2", "4", "5"])
-        self.assertNotIn("New questions", h.pages())
-        d["foot"]["at"] -= 3 * 86400         # too old to be deleted
-        old = d["foot"]["msg"]
-        h.press("dg:new:")
-        for _ in range(60):
-            h.flush()
-        self.assertEqual(h.box[old][2], "⬇️")
-
-    def deck_hub(self, urgent=(3,), **kinds):
-        """digest_hub() with the mode "one by one": h.tap(act) presses a button of the question on the screen, h.screen() is its text."""
-        h = self.digest_hub(("alpha", "beta", "gamma", "delta"))
-        h.same = {"same": [], "settled": [], "urgent": list(urgent)}
-        h.run()
-        d = h.st["digest"]
-        for n, x in d["items"].items():
-            x.update(kinds.get(x["title"].split()[1], {}))
+        self.net, h.spawn = net, lambda f, *a, **k: f(*a, **k)
+        h.job = lambda sid: h.jobs.get(sid, {})
+        h.push = lambda sid, ln, text: h.got.append((sid, text)) or ln["sent"].append(text) or True
+        d = h.st["asks"]
 
         def settle():
-            for _ in range(12):
+            for _ in range(40):
                 h.flush()
-        h.settle = settle
-        h.tap = lambda act: (h.deck_button("%s:%s" % (act, d["deck"]["n"] or ""), d["deck"]["msg"] or 0), settle())[1]
-        h.screen = lambda: h.box[d["deck"]["msg"]][2]
-        h.keys_on = lambda: [b["callback_data"].split(":")[1] if "callback_data" in b else b["url"] for row in self.shown_keys(h) for b in row]
-        h.press("dk:start:")
-        settle()
-        return h, d, d["deck"]
 
-    def shown_keys(self, h):
-        last = [p for m, p in self.calls if m in ("sendRichMessage", "editMessageText") and "reply_markup" in p][-1]
-        return last["reply_markup"]["inline_keyboard"]
+        def turn(n=1):
+            for _ in range(n):
+                d["at"] = 0
+                h.digest_watch()
+                h.digest_mail()
+                settle()
 
-    def test_questions_one_by_one(self):
-        h, d, deck = self.deck_hub(beta={"kind": "action"}, delta={"kind": "information", "advice": ""})
-        self.assertIn("🔥 **3\\. Allow gamma to go on**", h.screen())              # the urgent one is the first
-        self.assertIn("Left: 4 · 🔥 urgent: 1 · **gamma**", h.screen())
-        self.assertIn("> Shall I go on?", h.screen())
-        self.assertIn("Whole answer of gamma", h.screen().split("<details>")[1])
-        self.assertEqual(h.keys_on(), ["yes", "no", "ask", "late", "drop", "prev", "https://t.me/bot/1002", "next"])
-        h.tap("yes")
-        self.assertIn("Nothing urgent is left", h.screen())
-        self.assertEqual(h.keys_on(), ["send", "calm", "stop"])
-        h.tap("calm")
-        self.assertIn("**1\\. Allow alpha to go on**", h.screen())
-        h.tap("ask")
-        self.assertEqual(h.keys_on(), ["a0", "a1", "a2", "back", "send"])
-        h.tap("back")
-        h.tap("ask")
-        h.tap("a1")
-        self.assertIn("**2\\. Allow beta to go on**", h.screen())
-        self.assertEqual(h.keys_on()[:3], ["yes", "you", "no"])
-        h.tap("next")                        # passed for now
-        self.assertIn("**4\\. Allow delta to go on**", h.screen())
-        self.assertEqual(h.keys_on()[0], "ask")              # information: there is nothing to say yes to
-        h.tap("prev")
-        self.assertIn("**2\\. Allow beta to go on**", h.screen())
-        h.tap("prev")
-        self.assertIn("You have decided: **💬 ask back: Is it still needed? Check it first.**", h.screen())
-        h.tap("yes")                         # he has changed his mind
-        self.assertIn("**4\\.", h.screen())
-        before = deck["msg"]
-        h.write("5 disks, please", 80)       # typed without a number: the answer to the question on the screen
-        h.settle()
-        self.assertEqual(h.box[before][2], "✅ **4\\.** Allow delta to go on → **5 disks, please**")
-        self.assertGreater(deck["msg"], before)              # what comes next stands below his text
-        self.assertIn("You have passed 1 questions", h.screen())
-        self.assertEqual((h.got, d["mail"]), ([], []))       # nothing has left yet
-        h.tap("again")
-        h.tap("you")
-        self.assertIn("That was the last question", h.screen())
-        report = deck["msg"]
-        h.tap("send")
-        for _ in range(6):
-            h.digest_mail()
-        h.settle()
-        self.assertEqual(len(h.got), 4)
-        got = "".join(h.got)
-        for text in ("Allow gamma to go on\": yes, do as you advise: yes", "Allow alpha to go on\": yes, do as you advise: yes", "Allow beta to go on\": do it yourself",
-                     "Allow delta to go on\": 5 disks, please"):
-            self.assertIn(text, got)
-        self.assertIn("✅ Sent.", h.box[report][2])
-        self.assertEqual({x["state"] for x in d["items"].values()}, {"sent"})
-        self.assertIn("→ **5 disks, please**", h.pages())
+        def final(name, text, needs=None, note="", state="blocked", at=None, uid=None):
+            at = at or hub.time.time()
+            h.final_no = getattr(h, "final_no", 0) + 1
+            h.show_answer(h.st["links"][name], text, {"uuid": uid or "final-%d" % h.final_no, "timestamp": hub.stamp(at)})
+            settle()
+            h.jobs[name] = {"state": state, "tempo": state, "needs": needs, "detail": note or needs, "updatedAt": hub.stamp(at + 2)}
+            turn()
 
-    def test_postpone_remove_and_ask_back(self):
-        h, d, deck = self.deck_hub(urgent=())
-        h.tap("drop")
-        self.assertNotIn("Nothing urgent", h.screen())       # there was nothing urgent at all
-        h.tap("late")
-        h.tap("l7")
-        h.tap("ask")
-        h.write("What does it cost?", 81)
-        h.settle()
-        self.assertEqual({x["state"] for x in d["items"].values()}, {"open"})
-        h.tap("stop")                        # enough: what was decided goes out, the fourth question stays
-        items = d["items"]
-        self.assertEqual((items["1"]["state"], items["1"]["gone"], items["2"]["state"]), ("closed", True, "open"))
-        self.assertAlmostEqual(items["2"]["until"] - hub.time.time(), 7 * 86400 - 6 * 3600, delta=9)
-        self.assertEqual(sorted(h.digest_shown()), ["4"])
-        self.assertIsNone(deck["msg"])
-        h.digest_mail()
-        self.assertEqual(len(h.got), 1)                      # nobody is woken for the first two
-        self.assertIn("Allow gamma to go on\": there is no decision yet, the owner asks back: What does it cost?", h.got[0])
-        page = h.pages()
-        for text in ("🗑 1\\. Allow alpha", "🕓 2\\. Allow beta to go on → **", "💬 3\\. Allow gamma to go on → **What does it cost?**", "Waiting for your answer: 1"):
-            self.assertIn(text, page)
-        h.deck_heard(1002, "An answer that was on its way already.")
-        self.assertEqual(sorted(h.digest_shown()), ["4"])
-        h.deck_got(1002, h.got[0])           # now the session has read the question
-        h.deck_heard(1000, "Another session.")
-        h.deck_heard(1002, "It costs **5**, once.")
-        self.assertEqual(sorted(h.digest_shown()), ["3", "4"])
-        items["3"]["urgent"] = True
-        h.press("dk:start:")
-        h.settle()
-        self.assertIn("💬 You asked: **What does it cost?**\n\n> It costs **5**, once.", h.screen())
-        items["2"]["until"] = hub.time.time() - 1            # the week is over
-        self.assertIn("2", h.digest_shown())
+        h.settle, h.turn, h.final = settle, turn, final
+        h.write = lambda text, n=70, thread=600, **k: (h.on_message(dict(self.msg(n, thread, text=text), **k)), settle())
+        h.press = lambda data, msg=9: (h.on_callback({"from": {"id": 1}, "data": data, "message": {"message_id": msg, "chat": {"id": 1}}}), turn())
+        h.page = lambda: h.box[d["list"]][2]
+        h.item = lambda n: next(x for x in d["items"] if x["n"] == str(n))
+        h.keys = lambda n: [b["text"] for row in h.box[h.item(n)["msg"]][3] for b in row]
+        h.tap = lambda n, act: h.press("dg:%s:%s" % (act, h.item(n)["id"]), h.item(n)["msg"])
+        return h
+
+    def test_question_of_a_long_answer_stands_alone(self):
+        """Nothing is lost or repeated, and what goes alone is the question."""
         import questions
-        text = questions.prompt("beta", [], {}, 1, [x["title"] for x in items.values() if x.get("by")])[0]
-        self.assertIn("do not return them:\nAllow alpha to go on", text)
-        h.digest_take(1002, {}, [{"n": "3", "title": "Pay 5 for gamma", "msg": "m9", "kind": "decision", "advice": "", "due": "", "at": 1, "parts": ["Pay?"]}])
-        self.assertEqual((items["3"]["asked"], items["3"]["title"]), (None, "Pay 5 for gamma"))
+        report = "**Done.** The import is ready.\n\n" + "\n\n".join("Paragraph %d.%s" % (i, " word" * 40) for i in range(6))
+        for tail, start in (("Shall I start at ten? I recommend yes.", "Shall I"), ("**What I need from you**\n1. Start?\n2. Pay the bill.\n\nAll in `a.md`.\n\nMay I go on?", "**What I"),
+                            ("May I write:\n\n1. one;\n\n2. two?", "May I write:"), ("## Questions\n\n- a?\n- b?", "## Questions"), ("Нужны ваши ответы:\n1. Да?\n2. Нет?", "Нужны"),
+                            ("needs input: raise the limit", "needs input"),
+                            ("От вас мне по-прежнему нужен один ответ: можно начинать? Без него я стою.", "От вас")):
+            a, b, asks = questions.split(report + "\n\n" + tail)
+            self.assertEqual((a, b, asks), (report, tail, True))
+            self.assertTrue(b.startswith(start))
+        for text, asks in ((report, False), ("Shall I start?", True), (report + "\n\n```\nwhat?\n```\n\nSee https://a.b/?c=1 and `x?`.", False),
+                           (report + "\n\n> Dear Bob, when will you pay?", False), (report + "\n\n| a? | b |\n|---|---|\n| 1 | 2 |", False),
+                           ("Shall I start?\n\n" + report, True), (report + "\n\n<details><summary>x</summary>\n\nWhy?\n\n</details>", True)):
+            self.assertEqual(questions.split(text), ("", text, asks))
+        code = report + "\n\n```\na\n\nb?\n```\n\nShall I?"
+        self.assertEqual(questions.split(code)[1], "Shall I?")
 
-    def test_question_back_does_not_close_the_question(self):
+    def test_what_a_session_asks(self):
         import questions
-        for text, want in (("текст готов?", 1), ("не понял задачу.", 1), ("Не понятно", 1), ("уточни, кто это", 1), ("Совпадение! А что с ним не так? 🙂", 1), ("I don't understand", 1),
-                           ("Is it safe? ", 1), ("да", 0), ("нет, не готово", 0), ("понял, делай", 0), ("? да", 0), ("Можно? Да, делай", 0), ("https://x.y/?a=1", 0)):
-            self.assertEqual(questions.asks_back(text), bool(want), text)
+        ask = questions.ask
+        x = ask("Pay by card. Shall I order the disk for 5?", "Shall I order the disk for 5?", "disk almost full; waits for a decision", True)
+        self.assertEqual((x["words"], x["note"], x["yes"], x["hot"]), ("Shall I order the disk for 5?", "disk almost full; waits for a decision", "yes", False))
+        self.assertIsNone(ask("Done. Everything works.", None, "done", False))
+        self.assertIsNone(ask("Hello! What shall we work on today?", "What shall we work on today?", "", True))
+        self.assertIsNone(ask("Why did it fail? The disk was full.", None, "", False))                  # a question that it answers itself
+        self.assertEqual(ask("1. Send the letter? I recommend yes.\n2. Pay today?", None, "", False)["yes"], "advice")             # not blocked, but the owner has to answer
+        for needs, want in (("Allow the update?", "yes"), ("Friday or Monday?", None), ("When shall I start?", None), ("Pay the bill", "done"), ("Tell me the number of the chat", None),
+                            ("Разрешаете обновить?", "yes"), ("В Рим или в Париж?", None), ("Кому отправить?", None), ("Оплатить счёт", "done"), ("Обновить? Рекомендую да", "advice"),
+                            ("Start? And pay?", None)):
+            self.assertEqual(ask(needs, needs, "", True)["yes"], want, needs)
+        self.assertTrue(ask("Разрешаете до 22:00?", "Разрешаете до 22:00?", "", True)["hot"])
+        self.assertEqual(ask("**Нужно:** `a_b` *x*?", "`a_b`?", "", True)["words"], "Нужно: a_b *x*?")
+        self.assertEqual(ask("## What I need from you\n1. Start?\n2. Pay the bill\n3. Call Bob", "Start?", "", True)["words"], "What I need from you: Start? Pay the bill. Call Bob")
+        self.assertTrue(questions.alike("I still wait: send Bob the text about the cable and the router?", "Send Bob the text about the cable?"))
+        self.assertFalse(questions.alike("Shall I update the shop?", "Shall I delete the copies?"))
+        self.assertFalse(questions.alike("", ""))
+        for text, want in (("да", 1), ("Да, делай сразу", 1), ("ок", 1), ("yes please", 1), ("👍", 1), ("да хочу новый сайт для компании", 0), ("проверь почту", 0), ("датчик не работает", 0)):
+            self.assertEqual(questions.brief(text), bool(want), text)
+
+    def test_digest_is_one_list_of_links(self):
         h = self.digest_hub()
-        h.run()
-        h.write("1. is the text ready?; 2. yes")
-        self.assertIn("→ **💬 ask back: is the text ready?**", h.st["outbox"][-1]["md"])
-        h.press("dg:go:70")
-        h.write("are you sure?", 72, reply_to_message={"message_id": h.items["3"]["card"], "text": "q"}, thread=None)
-        for _ in range(4):
-            h.digest_mail()
-        self.assertEqual([h.items[n]["state"] for n in "123"], ["open", "sent", "open"])
-        self.assertEqual(sum("no decision yet, the owner asks back" in x for x in h.got), 2)
-        self.assertEqual(h.digest_shown(), {})
-        h.items["1"]["asked"]["sent"] -= 130                 # a long message comes as a file, its text is not in the journal
-        h.deck_heard(1000, "Yes, it is ready.")
-        self.assertEqual(list(h.digest_shown()), ["1"])      # explained: it waits for him again
-        h.write("1 yes", 73)
-        h.press("dg:go:73")
-        h.digest_mail()
-        self.assertEqual((h.items["1"]["state"], len(h.got)), ("sent", 4))
+        report = "The report. " * 90
+        h.final("alpha", report + "\n\nShall I install the update tonight?", "Shall I install the update tonight?", "tests passed; waits for a yes")
+        h.final("beta", "All done.", None, "all done", state="done")
+        h.final("gamma", "Berlin or Rome?", "Berlin or Rome?")
+        self.assertIn("**📋 Waiting for your answer: 2**", h.page())
+        self.assertNotIn("beta", h.page())
+        mine = [(k, v) for k, v in h.box.items() if v[1] == 1000]
+        self.assertEqual([v[2] for _, v in mine], [report.strip(), "Shall I install the update tonight?"])                 # two messages, nothing is copied
+        msg, (number, _, _, keys) = mine[1]
+        self.assertIn("**1\\. 🔥 alpha**  \n[Shall I install the update tonight?](tg://resolve?domain=bot&post=%d&thread=1000)  \n*tests passed; waits for a yes*" % number, h.page())
+        self.assertEqual([b["text"] for b in keys[0]], ["✅ Yes", "🕓 Later", "🗑 Remove"])
+        self.assertEqual(h.keys(2), ["🕓 Later", "🗑 Remove"])          # there is nothing to say yes to
+        self.assertEqual(h.topics, {600, 1000, 1001, 1002})             # nothing is left of the measurement
+        silent = [p["disable_notification"] for m, p in self.calls if m == "sendRichMessage" and p.get("message_thread_id") == 1000]
+        self.assertEqual(silent, [True, False])              # one sound, and it comes with the question
+        h.st["sound"] = "need"               # "only when I am needed": a question is such a case
+        self.calls.clear()
+        h.final("beta", "All done again.", None, "all done", state="done")
+        before = h.st["asks"]["list"]
+        h.final("beta", "Which file shall I take?", "Which file shall I take?")
+        silent = [p["disable_notification"] for m, p in self.calls if m == "sendRichMessage" and p.get("message_thread_id") == 1001]
+        self.assertEqual(silent, [True, False])
+        self.assertEqual(h.st["asks"]["list"], before)       # changed in its place
+        self.assertIn("**3\\. beta**", h.page())
+        h.press("dg:all:")                   # anew, at the end of the topic
+        self.assertNotIn(before, h.box)
+        self.assertGreater(h.st["asks"]["list"], before)
+        self.assertIn("**3\\. beta**", h.page())
 
-    def test_explanation_is_what_comes_after_the_question(self):
+    def test_foreign_message_moves_the_link_to_the_report(self):
+        h = self.digest_hub(("alpha",))
+        h.foreign = [0, 0, 1]                # the list of topics, the new topic, and then a message of another chat before the question
+        h.final("alpha", "The report. " * 90 + "\n\nShall I?", "Shall I?")
+        x = h.item(1)
+        self.assertLessEqual(x["num"], h.box[x["msg"]][0])               # never a later message
+
+    def test_answer_with_a_button(self):
+        h = self.digest_hub()
+        h.final("alpha", "Shall I start? I recommend yes.", "Shall I start? I recommend yes.")
+        self.assertEqual(h.keys(1)[0], "✅ As you advise")
+        h.tap(1, "yes")
+        self.assertEqual((h.got, h.keys(1)), ([], ["↩️ Take back: Yes, do as you advise."]))
+        h.tap(1, "back")                     # it was pressed by mistake
+        self.assertEqual((h.item(1)["state"], h.keys(1)[0], h.st["asks"]["mail"]), ("open", "✅ As you advise", []))
+        h.tap(1, "yes")
+        h.st["asks"]["mail"][0]["after"] -= 20
+        h.turn()
+        self.assertEqual(h.got, [("alpha", "Yes, do as you advise.")])  # as if he had written it himself
+        self.assertEqual(h.keys(1), ["✅ Yes, do as you advise."])
+        self.assertIn("**📋 Nobody waits for your answer**", h.page())
+        self.assertIn("1\\. alpha → **Yes, do as you advise.**", h.page())
+        h.tap(1, "back")                     # too late
+        self.assertEqual((h.item(1)["state"], len(h.got)), ("sent", 1))
+        self.assertEqual(len([v for v in h.box.values() if v[1] == 1000]), 1)               # no message about the answer
+        h.press("dg:yes:unknown", 5001)      # a button from last week
+        self.assertEqual(h.box[5001][3] if 5001 in h.box else [], [])
+
+    def test_postpone_and_remove(self):
+        h = self.digest_hub()
+        h.final("alpha", "Shall I update the shop tonight?", "Shall I update the shop tonight?")
+        h.final("beta", "Shall I delete the old copies?", "Shall I delete the old copies?")
+        h.tap(1, "late")
+        self.assertEqual(h.keys(1), ["Tomorrow", "In 3 days", "In a week", "◀️ Back"])
+        h.tap(1, "in3")
+        until = h.item(1)["until"]
+        self.assertEqual(hub.time.localtime(until)[3:5], (8, 0))
+        self.assertTrue(2 * 86400 < until - hub.time.time() < 4 * 86400)
+        self.assertIn("**📋 Waiting for your answer: 1**", h.page())
+        self.assertIn("🕓 Postponed: [alpha](tg://", h.page())
+        h.final("alpha", "The shop is still old. Shall I update the shop tonight?", "Shall I update the shop tonight?")
+        self.assertEqual((h.item(1)["until"], len(h.digest_open(1000))), (until, 1))         # asked again: it stays postponed
+        h.item(1)["until"] = 5
+        h.turn()
+        self.assertIn("**1\\. 🔥 alpha**", h.page())
+        h.tap(2, "drop")
+        self.assertEqual(h.keys(2), ["🗑 Removed · put it back"])
+        self.assertNotIn("beta", h.page())
+        h.final("beta", "And again: shall I delete the old copies?", "And again: shall I delete the old copies?")
+        self.assertEqual(h.digest_open(1001), [])            # he does not want to see it
+        h.final("beta", "Which color for the logo?", "Which color for the logo?")
+        self.assertEqual(len(h.digest_open(1001)), 1)
+        self.assertEqual(h.got, [])                          # no session was disturbed
+
+    def test_words_in_the_topic_answer_the_question(self):
         import json
-        h = self.owner_hub()
-        path, ln, now = os.path.join(h.base, "t.jsonl"), h.st["links"]["s"], hub.time.time()
+        h = self.digest_hub(("alpha",))
+        ln, path, now = h.st["links"]["alpha"], os.path.join(h.base, "t.jsonl"), hub.time.time()
         h.transcript = lambda sid: path
         ln.update(offset=0, since="")
-        x = h.st["digest"]["items"]["1"] = {"topic": 7, "state": "open", "title": "Buy", "asked": {"text": "Why?", "sent": now}, "at": 1}
-        say = lambda text: {"type": "assistant", "timestamp": hub.stamp(now), "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("".join(json.dumps(r) + "\n" for r in (say("old answer"), {"type": "user", "timestamp": hub.stamp(now), "message": {"content": "- Buy: he asks back: Why?"}},
-                                                           say("because"), say("later"))))
-        h.pump("s", ln)
-        self.assertEqual(x["asked"]["reply"], "because")
+        h.final("alpha", "Shall I start?", "Shall I start?", at=now - 50)
+        rows = [{"type": "user", "origin": {"kind": "scheduled"}, "timestamp": hub.stamp(now), "message": {"content": "check the shop"}}]
 
-    def test_decisions_are_not_forgotten(self):
-        h, d, deck = self.deck_hub(urgent=())
-        h.tap("yes")
-        deck["at"] -= 300
-        h.deck_tick()
-        self.assertEqual(d["mail"], [])
-        deck["at"] -= 400
-        old = deck["msg"]
-        h.deck_tick()                        # ten minutes without an action
-        h.digest_mail()
-        h.settle()
-        self.assertEqual(len(h.got), 1)
-        self.assertIn("You have been away for 10 minutes", h.box[old][2])
-        self.assertEqual(deck["done"], {})
-        h.write("thanks", 82)                # no question on the screen: not an answer
-        self.assertIn("no answer with the number", h.st["outbox"][-1]["md"])
-        h.press("dk:yes:2", old)             # a button of the old message opens a new one and decides nothing
-        h.settle()
-        self.assertEqual((deck["done"], h.box[old][2]), ({}, "⬇️"))
-        self.assertIn("**2\\.", h.screen())
-        d["items"]["2"].update(msg="new", parts=["Another question?"])             # the question has changed while it was on the screen
-        d["deck"]["done"]["2"] = {"act": "yes", "text": "yes", "until": 0, "title": "t", "asked": "Shall I go on?", "msg": "beta-1"}
-        h.tap("send")
-        self.assertIn("closed or changed: 2", str(h.calls) + str(h.box))
-        self.assertEqual(d["items"]["2"]["state"], "open")
-
-    def test_numbers_in_a_text_while_a_question_is_on_the_screen(self):
-        h, d, deck = self.deck_hub(urgent=())
-        h.write("1. buy it; 2. sell it", 83)
-        self.assertEqual([b["callback_data"] for row in h.st["outbox"][-1]["kb"] for b in row], ["dg:go:83", "dg:no:83", "dg:one:83"])
-        h.press("dg:one:83")                 # both are steps of one answer
-        self.assertEqual(deck["done"]["1"]["text"], "1. buy it; 2. sell it")
-        self.assertEqual(d["plans"], {})
-
-    def test_dash_means_no_answer(self):
-        h = self.digest_hub()
-        h.run()
-        h.write("1. yes; 2. I pay myself. It is on me. 3. -")
-        box = h.st["outbox"][-1]["md"]
-        self.assertIn("1\\. Allow alpha to go on  \n→ **yes**", box)
-        self.assertIn("→ **I pay myself. It is on me.**", box)
-        self.assertIn("Skipped because of the dash, still open: 3", box)
-        self.assertNotIn("Allow gamma", box)
-        h.write("1 +, 2 -, 3 👍", 71)        # among signs it is a refusal
-        box = h.st["outbox"][-1]["md"]
-        self.assertEqual(re.findall(r"→ \*\*(.+?)\*\*", box), ["yes", "no", "👍"])
-        h.write("2 -", 72)
-        self.assertEqual(re.findall(r"→ \*\*(.+?)\*\*", h.st["outbox"][-1]["md"]), ["no"])
+        def write():
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+        write()
+        h.pump("alpha", ln)
+        self.assertEqual(h.item(1)["state"], "open")         # a timer is not the owner
+        rows[0].update(origin={"kind": "human"}, timestamp=hub.stamp(now - 70))
+        write()
+        h.pump("alpha", ln)
+        self.assertEqual(h.item(1)["state"], "open")         # these words are older than the question
+        rows[0].update(timestamp=hub.stamp(now))
+        write()
+        h.pump("alpha", ln)
+        h.turn()
+        self.assertEqual((h.item(1)["state"], h.keys(1)), ("closed", []))
+        self.assertIn("1\\. alpha → in the topic itself", h.page())
+        h.final("alpha", "Shall I stop?", "Shall I stop?", at=now)
+        h.final("alpha", "Berlin, Rome, Madrid: which of them first?", "Berlin, Rome, Madrid: which of them first?", at=now)
+        h.write("3 Rome", 71)
         h.press("dg:go:71")
-        for _ in range(4):
-            h.digest_mail()
-        self.assertIn("Allow beta to go on\": no", "".join(h.got))
+        self.assertEqual(h.got, [("alpha", "Rome")])
+        rows[0]["message"]["content"] = "Rome"
+        write()
+        h.pump("alpha", ln)                  # the answer comes back in the journal: it closes only its own question
+        self.assertEqual([(x["n"], x["state"]) for x in h.st["asks"]["items"]][1:], [("2", "open"), ("3", "sent")])
 
-    def test_digest_leaves_out_equal_and_settled_questions(self):
-        h = self.digest_hub()
-        h.same = {"same": [{"keep": 1, "drop": [2]}], "settled": [], "urgent": [3]}
-        h.run()
-        first, second = h.items["1"], h.items["2"]
-        self.assertNotIn(second["title"], h.pages().split("<details>")[0])
-        self.assertIn("for example `1. yes; 3. no`. Leave out", h.pages())
-        self.assertIsNone(second["card"])
-        self.assertIn("**📋 Waiting for your answer: 2**", h.pages())
-        self.assertIn("🔥 **First of all:** [3](", h.pages())
-        self.assertLess(h.pages().index(first["title"]), h.pages().index(h.items["3"]["title"]))        # the list itself goes by number
-        self.assertIn("<details><summary>Left out as settled or repeated: 1</summary>", h.pages())
-        self.assertIn("2\\. Allow beta to go on (beta) — the same as 1", h.pages())
-        first.update(state="closed")
-        self.assertIn("2", h.digest_shown())                 # its twin is gone, so it counts again
-        h.talks["gamma"] += [("gamma-2", hub.time.time(), "user", "alpha may go on"), ("gamma-3", hub.time.time(), "final", "Fine")]
-        first.update(state="open")
-        h.found["gamma"], h.same = [], {"same": [], "settled": [{"n": 1, "by": "u0", "why": "he allowed it"}], "urgent": []}
-        h.run()
-        self.assertEqual(first["state"], "closed")
-        self.assertRegex(h.pages(), r"1\\\. Allow alpha to go on — he allowed it \(gamma, \d\d:\d\d\)")
-        self.assertTrue(h.box[first["card"]][2].startswith("✅ **1"))
-
-    def test_answers_go_to_their_sessions_after_the_button(self):
-        h = self.digest_hub(("alpha", "beta", "gamma", "delta", "omega"))
-        h.found["alpha"] += [("Second of alpha", "It costs 5.")]
-        h.run()
-        home, n = h.st["digest"]["topic"], {x["title"]: k for k, x in h.items.items()}
-        for name in ("beta", "gamma", "delta", "omega"):
-            h.rows[name].update(pid=None)
-        send = lambda text, **k: h.on_message(self.msg(text=text, thread=k.pop("thread", home), **k))
-        send("thanks")
-        self.assertIn("no answer with the number of an open question", h.st["outbox"][-1]["md"])
-        send("yes %s, no %s" % (n["Allow alpha to go on"], n["Allow beta to go on"]))
-        self.assertIn("I am not sure which answer", h.st["outbox"][-1]["md"])
-        self.assertEqual(h.new, [])                          # never a new session in this topic
-        send("hello, %s yes, %s: no, it is *too* early\n%s, %s and %s go" % (n["Allow alpha to go on"], n["Second of alpha"], n["Allow beta to go on"], n["Allow gamma to go on"],
-                                                                  n["Allow delta to go on"]), n=77)
-        box = h.st["outbox"][-1]
-        self.assertIn("too\\* early", box["md"])
-        self.assertIn("Without a number, so not sent: hello", box["md"])
-        go, no = (b["callback_data"] for b in box["kb"][0])
-        self.assertEqual((h.got, h.st["digest"]["mail"]), ([], []))                 # nothing before the button
-        press = lambda data: h.on_callback({"from": {"id": 1}, "data": data, "message": {"message_id": h.count["bot"], "chat": {"id": 1}}})
-        press(go)
-        press(go)
-        self.assertIn("out of date", h.told())
-        for _ in range(9):
-            h.digest_mail()
-        self.assertEqual(len(h.got), 4)
-        self.assertIn("Allow alpha to go on\": yes", h.got[0])
-        self.assertIn("Second of alpha\": no, it is *too* early", h.got[0])
-        self.assertIn("(your question was: It costs 5.)", h.got[0])
-        self.assertIn("**📋 Waiting for your answer: 1**", "".join(h.digest_pages()))
-        send("%s ok" % n["Allow omega to go on"], n=78)
-        press("dg:go:78")
-        h.digest_mail()
-        self.assertEqual(len(h.got), 4)                      # three sleeping sessions are waking up already
-        h.st["digest"]["woken"] = {}
-        for x in h.items.values():
-            x["urgent"] = "omega" in x["title"]
-        h.digest_queue(1001, [(n["Allow beta to go on"], "t", "", "again")], "p", h.items[n["Allow beta to go on"]])
-        h.digest_queue(1004, [(n["Allow omega to go on"], "t", "", "soon")], "p", h.items[n["Allow omega to go on"]])
-        h.st["digest"]["woken"] = {"a": hub.time.time(), "b": hub.time.time()}
-        h.digest_mail()
-        self.assertIn("soon", h.got.pop())                   # one place is free: the urgent one gets it, although it came later
-        h.st["digest"]["mail"].clear()
-        h.write(n["Allow omega to go on"] + " ok", 78)
-        h.press("dg:go:78")
-        h.write("ok", 79, thread=None, reply_to_message={"message_id": h.items[n["Allow omega to go on"]]["card"], "text": "q"})
-        h.digest_mail()
-        self.assertEqual(len(h.got), 5)                      # a direct reply does not wait for the others
-        self.assertIn("Nothing waits", "".join(h.digest_pages()))
-        self.assertEqual(h.new, [])
-
-    def test_answer_does_not_refuse_a_permission(self):
-        h = self.digest_hub()
-        h.run()
-        n = {x["title"].split()[1]: k for k, x in h.items.items()}
-        h.rows["alpha"]["status"] = "waiting"                # Esc before the text would refuse it
-        h.write("%s yes, %s no" % (n["alpha"], n["beta"]))
-        h.press("dg:go:70")
-        for _ in range(4):
-            h.digest_mail()
-        self.assertEqual([("alpha" in x, "beta" in x) for x in h.got], [(False, True)])
-        self.assertEqual(h.told().count("waits for a permission first"), 1)
-        h.rows["alpha"]["status"] = "idle"
-        h.digest_mail()
-        self.assertEqual((len(h.got), h.st["digest"]["mail"]), (2, []))
-        h.rows["gamma"]["status"] = "waiting"                # the same for a reply to the message with the question
-        h.write("do it", thread=None, reply_to_message={"message_id": h.items[n["gamma"]]["card"], "text": "q"})
-        h.digest_mail()
-        self.assertEqual((len(h.got), h.items[n["gamma"]]["state"], h.new), (2, "sent", []))
-        h.rows["gamma"]["status"] = "idle"
-        h.digest_mail()
-        self.assertIn("do it", h.got[2])
-
-    def test_answer_closes_only_its_own_window(self):
-        ask = lambda **k: dict({"id": "win", "n": 1, "i": 0, "qs": [{"question": "Disks?"}, {"question": "How many?"}], "answers": [], "picked": [], "msg": 55}, **k)
+    def test_questions_that_were_asked_earlier(self):
         h = self.digest_hub(("alpha",))
-        h.run()
-        ln = h.st["links"]["alpha"]
-        ln["ask"], h.rows["alpha"]["status"] = ask(qs=[{"question": "Delete old copies?"}]), "waiting"        # opened later, about something else
-        h.write("1 go")
-        h.press("dg:go:70")
-        h.digest_mail()
-        self.assertEqual((h.got, ln["ask"]["id"]), ([], "win"))
-        self.assertIn("has an open question with buttons", h.told())
-        ln["ask"], h.rows["alpha"]["status"] = None, "idle"
-        h.digest_mail()
-        self.assertEqual(len(h.got), 1)
-        h.talks["alpha"] = [("win", hub.time.time(), "ask", "Disks? How many?")]
-        h.found["alpha"] = [("Say how many", "How many?")]
-        h.run()
-        n = max(h.items, key=int)
-        ln["ask"], h.rows["alpha"]["status"] = ask(), "waiting"
-        h.write(n + ": 5", 71)
-        h.press("dg:go:71")
-        h.digest_mail()
-        self.assertEqual(len(h.got), 1)                      # the other question of this window is still open
-        ln["ask"] = ask(i=1, answers=["SSD"])                # now it is answered with a button
-        h.digest_mail()
-        self.assertEqual((ln["ask"], ln["answered"]), (None, "win"))
-        self.assertIn("- \"Disks?\": SSD\n- \"Say how many\": 5", h.got[1])
+        h.final("alpha", "Shall I update the shop tonight?", "Shall I update the shop tonight?")
+        h.final("alpha", "Which color for the logo?", "Which color for the logo?")
+        h.final("alpha", "I am ready with the copies.", None, "ready", state="done")
+        self.assertIn("**📋 Waiting for your answer: 1**", h.page())            # one line for every session
+        first, second = h.item(1), h.item(2)
+        self.assertIn("**2\\. alpha**  \n[Which color for the logo?](tg://resolve?domain=bot&post=%d&thread=1000)" % second["num"], h.page())
+        self.assertRegex(h.page(), r"Earlier, not answered: \[\d\d:\d\d\]\(tg://resolve\?domain=bot&post=%d&thread=1000\)" % first["num"])
+        h.tap(1, "yes")
+        h.st["asks"]["mail"][0]["after"] -= 20
+        h.turn()
+        self.assertRegex(h.got[0][1], r'Answer to your question of \d\d:\d\d \("Shall I update the shop tonight\?"\): Yes\.')
+        self.assertEqual(h.item(2)["state"], "open")
+        h.final("alpha", "Now all of it. The color for the logo: which one do you want?", "The color for the logo: which one do you want?")
+        self.assertEqual([x["n"] for x in h.digest_open()], ["2"])       # repeated: the number stays, the buttons are under the newer message
+        self.assertEqual(h.box[second["msg"]][3], [])
 
-    def test_window_with_two_questions(self):
+    def test_claude_code_judges_after_the_answer(self):
+        h = self.digest_hub(("alpha",))
+        ln, now = h.st["links"]["alpha"], hub.time.time()
+        h.jobs["alpha"] = {"state": "blocked", "tempo": "blocked", "needs": "An old question?", "updatedAt": hub.stamp(now - 60)}
+        h.show_answer(ln, "Shall I?", {"uuid": "u", "timestamp": hub.stamp(now)})
+        h.settle()
+        h.turn()
+        self.assertEqual(h.digest_open(), [])                # what stands there belongs to the answer before
+        h.jobs["alpha"] = {"state": "blocked", "tempo": "active", "updatedAt": hub.stamp(now + 1)}
+        h.turn()
+        self.assertEqual(h.digest_open(), [])
+        ln["final"]["at"] -= 90                              # nothing comes any more, the list of sessions says it too
+        h.rows["alpha"]["state"] = "blocked"
+        h.jobs["alpha"] = {}
+        h.turn()
+        self.assertEqual([x["words"] for x in h.digest_open()], ["Shall I?"])
+        h.rows["alpha"]["status"] = "busy"
+        h.show_answer(ln, "May I?", {"uuid": "v", "timestamp": hub.stamp(now)})
+        h.settle()
+        h.jobs["alpha"] = {"state": "blocked", "tempo": "blocked", "needs": "May I?", "updatedAt": hub.stamp(now + 3)}
+        h.turn()
+        self.assertEqual(len(h.digest_open()), 1)            # it goes on already
+
+    def test_windows_in_the_list(self):
+        h = self.digest_hub(("alpha", "beta"))
+        a, b = h.st["links"]["alpha"], h.st["links"]["beta"]
+        h.rows["alpha"]["status"] = h.rows["beta"]["status"] = "waiting"
+        h.ask("alpha", a, "tool-1", [{"question": "Red or blue?", "options": [{"label": "Red"}]}, {"question": "Big or small?", "options": [{"label": "Big"}]}])
+        h.ask_permission(b, "rm -rf x", "k")
+        h.settle()
+        h.turn()
+        page = h.page()
+        self.assertIn("**1\\. alpha**  \n[Red or blue?](tg://resolve?domain=bot&post=%d&thread=1000)" % h.box[a["ask"]["msg"]][0], page)
+        self.assertIn("**2\\. beta**  \n[It asks for a permission.](tg://resolve?domain=bot&post=%d&thread=1001)" % h.box[b["perm"]["msg"]][0], page)
+        self.assertNotIn("🕓", str(h.box[a["ask"]["msg"]][3]))          # the window has its own buttons
+        h.write("1 red; 2 yes")
+        self.assertIn("Question 1, 2 has buttons", h.box[max(h.box)][2])
+        h.answer("alpha", a, "Red")
+        h.turn()                             # between two questions of the window
+        h.turn()
+        self.assertIn("**1\\. alpha**  \n[Big or small?]", h.page())
+        rows, h.sessions = h.sessions, {}    # the list of sessions was not available for a moment
+        h.turn()
+        h.sessions = rows
+        h.turn()
+        self.assertIn("beta", h.page())
+        h.close_permission(b)
+        h.rows["beta"]["status"] = "busy"
+        h.turn()
+        self.assertNotIn("beta", h.page())
+
+    def test_answers_by_number_go_to_their_sessions(self):
+        h = self.digest_hub(("alpha", "beta", "gamma", "delta"))
+        for name in h.st["links"]:
+            h.final(name, "Shall I go on with %s?" % name, "Shall I go on with %s?" % name)
+        h.write("1. yes; 2, 9. no, wait")
+        plan = h.box[max(h.box)]
+        self.assertIn("**1\\. alpha**  \nShall I go on with alpha?  \n→ **yes**", plan[2])
+        self.assertIn("no open questions with these numbers: 9", plan[2])
+        self.assertEqual((h.got, [b["callback_data"] for b in plan[3][0]]), ([], ["dg:go:70", "dg:no:70"]))
+        shown = max(h.box)
+        h.press("dg:go:70", shown)
+        h.turn(3)
+        self.assertEqual(h.got, [("alpha", "yes"), ("beta", "no, wait")])
+        self.assertIn("✅ Sent.", h.box[shown][2])
+        self.assertIn("> 💬 no, wait", [v[2] for v in h.box.values() if v[1] == 1001])        # what he has said stands in the topic too
+        self.assertEqual(h.keys(1), [])
+        self.assertIn("**📋 Waiting for your answer: 2**", h.page())
+        h.write("3 yes", 71)
+        h.press("dg:no:71", max(h.box))
+        self.assertIn("nothing was sent", h.box[max(h.box)][2])
+        h.write("3 -, 4 later", 72)
+        self.assertIn("Skipped because of the dash, still open: 3", h.box[max(h.box)][2])
+        h.write("do it", 73)                 # no number: whose answer is it?
+        keys = [b["callback_data"] for row in h.box[max(h.box)][3] for b in row]
+        self.assertEqual(sorted(keys), ["dg:no:73", "dg:to-3:73", "dg:to-4:73"])
+        h.press("dg:to-4:73", max(h.box))
+        self.assertEqual(h.got[-1], ("delta", "do it"))
+        h.press("dg:to-4:73", max(h.box))    # pressed twice
+        self.assertEqual(len(h.got), 3)
+        h.write("1 no", 74)
+        self.assertIn("closed already: 1", h.box[max(h.box)][2])
+
+    def test_plan_belongs_to_the_question_that_was_seen(self):
+        h = self.digest_hub(("alpha",))
+        h.write("thanks")
+        self.assertIn("Nobody waits", h.box[max(h.box)][2])
+        h.final("alpha", "Shall I update the shop tonight?", "Shall I update the shop tonight?")
+        h.write("1 yes")
+        shown = max(h.box)
+        h.digest_heard(1000, hub.time.time())                # he has answered it in the topic in the meantime
+        h.press("dg:go:70", shown)
+        self.assertEqual((h.got, h.st["asks"]["going"]), ([], {}))
+        self.assertIn("Not sent, these questions are closed or changed: 1", h.box[shown][2])
+
+    def test_short_answer_starts_no_session(self):
+        h = self.digest_hub()
+        h.new_session = lambda text, *a, **k: started.append(text)
+        started = []
+        h.topics |= {4444, 4445, 4446}
+        h.write("yes", 80, thread=4444)
+        self.assertEqual(started, ["yes"])                   # nobody waits: then it is a task
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        h.write("да", 81, thread=4444)                       # Android has made a topic of it
+        self.assertEqual(started, ["yes"])
+        self.assertIn("Who is it for?", [v[2] for v in h.box.values() if v[1] == 4444][-1])
+        h.press("dg:to-1:81")
+        self.assertEqual(h.got, [("alpha", "да")])
+        h.final("beta", "Shall I?", "Shall I?")
+        h.write("ok", 82, thread=4445)
+        h.press("dg:task:82")
+        self.assertEqual(started, ["yes", "ok"])
+        h.write("check the mail", 83, thread=4446)
+        self.assertEqual(started[-1], "check the mail")
+        h.write("2: go on", 84, thread=None)                 # by number, in the common list
+        self.assertIn("dg:task:84", str(h.st["outbox"]) + str(h.box))
+
+    def test_reply_to_a_question_from_the_common_list(self):
+        h = self.digest_hub()
+        h.final("beta", "Shall I start?", "Shall I start?")
+        msg = h.item(1)["msg"]
+        h.st["msgs"].clear()                 # it waits for longer than the numbers of other messages are kept
+        sent = []
+        h.send_or_queue = lambda topic, text, m: sent.append((topic, text))
+        m = self.msg(90, None, text="yes", reply_to_message={"message_id": msg, "text": "Shall I start?"})
+        m.pop("message_thread_id", None)
+        h.on_message(m)
+        self.assertEqual(sent, [(1001, "yes")])
+
+    def test_answer_waits_for_an_open_permission(self):
+        h = self.digest_hub(("alpha",))
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        h.rows["alpha"]["status"] = "waiting"
+        h.write("1 yes")
+        h.press("dg:go:70")
+        h.turn(2)
+        self.assertEqual(h.got, [])          # a text would refuse the permission
+        self.assertEqual(len([v for v in h.box.values() if "waits for a permission first" in v[2]]), 1)
+        self.assertEqual(h.digest_drop(1000), 1)             # /stop
+        self.assertEqual(h.item(1)["state"], "open")
+        h.digest_answer(h.item(1), "yes")
+        h.rows["alpha"]["status"] = "idle"
+        h.turn()
+        self.assertEqual(h.got, [("alpha", "yes")])
+
+    def test_sleeping_sessions_wake_up_one_after_another(self):
+        names = tuple("abcdef")
+        h = self.digest_hub(names)
+        for name in names:
+            h.final(name, "Shall I go on with %s?" % (name * 5), "Shall I go on with %s?" % (name * 5))
+            h.rows[name].pop("pid")
+        h.write("1-6 yes")
+        h.press("dg:go:70")
+        h.turn(8)
+        self.assertEqual([sid for sid, _ in h.got], ["a", "b", "c"])
+        for sid in h.st["asks"]["woken"]:
+            h.st["asks"]["woken"][sid] -= 100
+        h.turn(8)
+        self.assertEqual(len(h.got), 6)
+
+    def test_answers_after_a_crash_and_for_lost_sessions(self):
+        h = self.digest_hub()
+        for name in ("alpha", "beta"):
+            h.final(name, "Shall I go on with %s?" % name, "Shall I go on with %s?" % name)
+        h.write("1-2 yes")
+        shown = max(h.box)
+        h.push = lambda *a: 1 / 0
+        with self.assertRaises(ZeroDivisionError):
+            h.press("dg:go:70", shown)
+        self.assertTrue(h.st["asks"]["mail"][0]["doing"])
+        h.unlink_topic(1001)
+        h.digest_resume()                    # as at the start
+        h.settle()
+        self.assertEqual(h.st["asks"]["mail"], [])
+        self.assertIn("I was restarted while I was giving the session this answer", " ".join(v[2] for v in h.box.values() if v[1] == 1000))
+        self.assertIn("this answer is not delivered", " ".join(v[2] for v in h.box.values() if v[1] == 600))
+        self.assertIn("Not delivered, the session is disconnected: 2", h.box[shown][2])
+        self.assertIn("Not certain, check it: 1", h.box[shown][2])
+        self.assertEqual({x["topic"] for x in h.st["asks"]["items"]}, {1000})
+
+    def test_list_of_an_earlier_version(self):
+        """Its topic stays, its numbers are understood for some days, but its questions are not shown."""
         import json
-        qs = [{"question": "Which \"disks\"?", "options": [{"label": "SSD"}]}, {"question": "How many?", "options": [{"label": "5"}]}]
-        text = json.dumps(qs, ensure_ascii=False)
-        ask = lambda **k: dict({"id": "win", "n": 1, "i": 0, "qs": qs, "answers": [], "picked": [], "msg": 55}, **k)
-
-        def hub_with_window():
-            h = self.digest_hub(("alpha",))
-            h.talks["alpha"] = [("win", hub.time.time(), "ask", text)]
-            h.found["alpha"] = [("Choose disks", "Which \\\"disks\\\"?"), ("Say how many", "\"question\": \"How many?\"")]
-            h.run()
-            h.st["links"]["alpha"]["ask"], h.rows["alpha"]["status"] = ask(), "waiting"
-            return h, h.st["links"]["alpha"]
-        h, ln = hub_with_window()
-        self.assertEqual([x["parts"] != [] for x in h.items.values()], [True, True])
-        h.write("1 SSD")
+        h = self.owner_hub()
+        h.save()
+        with open(h.state, encoding="utf-8") as f:
+            st = json.load(f)
+        st.pop("asks")
+        st["digest"] = {"topic": 77, "name": "My list", "items": {"5": {"topic": 7}}, "deck": {}}
+        with open(h.state, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        h2 = hub.Hub(h.base)
+        self.assertEqual((h2.st["asks"]["topic"], h2.st["asks"]["name"], h2.st["asks"]["items"], "digest" in h2.st), (77, "My list", [], False))
+        h = self.digest_hub(("alpha",))
+        h.st["asks"]["items"].append({"n": "320", "id": "old-1", "topic": 1000, "state": "open", "old": hub.time.time(), "needs": "Pay the bill?", "words": "Pay the bill?", "at": 5, "msg": None, "num": None,
+                                      "until": 0, "done": 0, "answer": "", "note": "", "yes": None, "hot": False})
+        h.turn()
+        self.assertIn("Nobody waits", h.page())
+        h.write("320 paid")
         h.press("dg:go:70")
-        h.digest_mail()
-        ln["ask"] = ask(i=1, answers=["SSD"])                # he answers the same question with the button: the second one is still open
-        h.digest_mail()
-        self.assertEqual((h.got, ln["ask"]["i"]), ([], 1))
-        h.write("5", 72, reply_to_message={"message_id": h.items["2"]["card"], "text": "q"}, thread=None)
-        h.digest_mail()                      # both boxes together leave nothing open
-        self.assertEqual((len(h.got), ln["ask"], h.st["digest"]["mail"], h.st["digest"]["going"]), (1, None, [], {}))
-        self.assertIn("\"Choose disks\": SSD", h.got[0])
-        self.assertIn("\"Say how many\": 5", h.got[0])
-        h, ln = hub_with_window()
-        h.write("go on", 72, reply_to_message={"message_id": h.items["1"]["card"], "text": "q"}, thread=None)
-        h.rows["alpha"]["status"] = "busy"                   # the window was answered on the computer, the hub has not noticed it yet
-        h.digest_mail()
-        self.assertEqual((len(h.got), "SSD" in h.got[0]), (1, False))
+        self.assertIn('("Pay the bill?"): paid', h.got[0][1])
+        h.st["asks"]["items"][0]["old"] -= 4 * 86400
+        h.turn()
+        self.assertEqual(h.st["asks"]["items"], [])
+
+    def test_long_list_and_secrets(self):
+        names = tuple("session-%02d" % i for i in range(60))
+        h = self.digest_hub(names)
+        for i, name in enumerate(names):
+            text = "Shall I %s the thing number %d? password: hunter%d2 %s" % (chr(97 + i % 26) * 6, i, i, "очень длинные слова " * 20)
+            h.final(name, text, text, "note number %d %s" % (i, "ещё слова " * 20))
+            if i < 40:
+                x = h.st["asks"]["items"][-1]
+                h.digest_answer(x, "no, " * 30) if i % 2 else x.update(until=hub.time.time() + 1e6)
+                h.rows[name].pop("pid")
+            else:
+                h.st["asks"]["items"][-1]["at"] -= 3600
+        h.turn()
+        self.assertLess(len(h.page().encode()), hub.RICH_BYTES)
+        self.assertEqual(len([v for v in h.box.values() if v[1] == 600]), 1)                # one message, always
+        self.assertNotIn("hunter", h.page() + "".join(v[2] for v in h.box.values()))
+        self.assertIn("**📋 Waiting for your answer: 20**", h.page())
+        for i, name in enumerate(names):     # and all at once
+            h.st["asks"]["items"][i].update(state="open", until=0, words="слова %d " % i * 60)
+        h.turn()
+        self.assertLess(len(h.page().encode()), hub.RICH_BYTES)
+        self.assertRegex(h.page(), r"…and \d+ more")
+
+    def test_topic_of_the_list(self):
+        h = self.digest_hub(("alpha",))
+        h.final("alpha", "Shall I?", "Shall I?")
+        h.topics.discard(600)                # the owner has deleted it
+        h.final("alpha", "Which color for the logo?", "Which color for the logo?")
+        h.st["asks"]["sum"] = None
+        h.st["asks"]["list"] = None
+        h.turn()
+        self.assertIsNone(h.st["asks"]["topic"])             # it does not come back by itself
+        self.assertEqual(h.keys(2), ["🕓 Later", "🗑 Remove"])           # the buttons work without the list
+        h.on_message(self.msg(75, 1000, text="/digest"))
+        h.settle()
+        home = h.st["asks"]["topic"]
+        self.assertIn(home, h.topics)
+        self.assertIn("**📋 Waiting for your answer: 1**", h.page())
+        self.assertIn("[📋 Waiting for your answer: 1](https://t.me/bot/%d)" % home, [v[2] for v in h.box.values() if v[1] == 1000])
+        h.api = lambda *a, **k: {"ok": False, "error_code": 400, "description": "TOPIC_ID_INVALID"}
+        self.assertIn("did not create a topic", h.digest_again(tell=False))
+        one = self.owner_hub("HUB_LAYOUT=single\n")
+        self.assertIn("needs a topic for every session", one.digest_again(tell=False))
+        one.show_answer(one.st["links"]["s"], "The report. " * 90 + "\n\nShall I?", {"uuid": "u"})
+        self.assertEqual(len(one.st["outbox"]), 1)           # one chat has no list: the answer stays whole
+
+    def test_a_session_asks_for_the_digest(self):
+        h = self.digest_hub()
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        self.assertEqual(h.digest_request("beta", "send"), ("sent", ""))
+        h.settle()
+        state, text = h.digest_request("beta", "text")
+        self.assertEqual(state, "sent")
+        self.assertIn("[Shall I start?](tg://", text)
+        h.is_group = lambda sid: True
+        self.assertEqual(h.digest_request("g", "send")[0], "not sent")
+
+    def test_waiting_sessions_have_their_icon(self):
+        h = self.digest_hub(("alpha",))
+        h.icon_ids = {"💬": "1", "❓": "2", "⚡": "3"}
+        ln, row = h.st["links"]["alpha"], h.rows["alpha"]
+        shown = lambda: (h.show_icon(ln, row), h.settle(), ln.get("shown"))[2]
+        self.assertEqual(shown(), "💬")
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        self.assertEqual(shown(), "❓")
+        h.tap(1, "late")
+        h.tap(1, "in1")
+        self.assertEqual(shown(), "💬")
 
     def test_waiting_settings_are_named_once_and_can_be_dropped(self):
         h = self.owner_hub()
@@ -1739,392 +1663,6 @@ class T(unittest.TestCase):
             self.assertEqual(bool(ln["ask"]), still)
         self.assertIn("answered on the computer", str(h.calls[("msg", 1, 55)]))
 
-    def test_answer_that_has_not_left_can_be_changed(self):
-        h = self.digest_hub()
-        h.run()
-        h.rows["alpha"]["status"] = "waiting"
-        n = next(k for k, x in h.items.items() if "alpha" in x["title"])
-        reply = lambda text: h.write(text, 72, reply_to_message={"message_id": h.items[n]["card"], "text": "q"}, thread=None)
-        reply("yes")
-        reply("no, do not")
-        h.digest_mail()
-        self.assertEqual(h.got, [])
-        h.write(n + ": later", 73)
-        h.press("dg:go:73")
-        h.write(n + ": never", 74)
-        h.press("dg:go:74", 10)
-        self.assertIn("Taken back, not sent: %s" % n, str(h.calls))
-        h.rows["alpha"]["status"] = "idle"
-        for _ in range(3):
-            h.digest_mail()
-        self.assertEqual(len(h.got), 1)
-        self.assertIn("Allow alpha to go on\": never\n  (your question was: Shall I go on?)", h.got[0])
-        h.rows["beta"]["status"] = "waiting"
-        m = next(k for k, x in h.items.items() if "beta" in x["title"])
-        h.write(m + ": yes", 75)
-        h.press("dg:go:75")
-        h.keys = lambda *a, **k: h.rows["beta"].update(status="idle") or True
-        h.on_message(self.msg(text="/stop", thread=1001))
-        self.assertIn("Removed from the queue: 1", h.told())
-        self.assertEqual((h.items[m]["state"], h.items[m]["parts"], h.st["digest"]["mail"]), ("open", ["Shall I go on?"], []))
-
-    def test_reply_belongs_to_what_stood_in_the_message(self):
-        h = self.digest_hub(("alpha",))
-        h.run()
-        x = h.items["1"]
-        x.update(title="Delete the base", parts=["Shall I delete the base?"], msg="other")        # a digest is being made, the message is not updated yet
-        h.write("yes", 72, reply_to_message={"message_id": x["card"], "text": "q"}, thread=None)
-        h.digest_mail()
-        self.assertIn("\"Allow alpha to go on\": yes\n  (your question was: Shall I go on?)", h.got[0])
-        self.assertEqual((x["state"], x["title"]), ("open", "Delete the base"))
-
-    def test_plan_tells_the_truth(self):
-        import json
-        h = self.digest_hub()
-        h.run()
-        h.ok = False
-        h.write("1 yes, 2 согласен 3 не согласен")
-        self.assertIn("something like an answer to question 3", h.st["outbox"][-1]["md"])
-        h.press("dg:go:70")
-        h.digest_mail()
-        h.digest_mail()
-        self.assertIn("Not delivered yet, I will try again myself: 1, 2", str(h.calls))
-        self.assertIn("The answer is not delivered yet", h.told())
-        h = self.digest_hub()
-        h.run()
-        h.write("1 yes")
-        h.press("dg:go:70")
-        h.st["digest"]["mail"][0]["doing"] = True
-        with open(h.state, "w", encoding="utf-8") as f:
-            json.dump(h.st, f)
-        again = hub.Hub(h.base)
-        self.addCleanup(hub.HUBS.remove, again)
-        self.assertIn("Not certain, check it: 1", str(again.calls))
-        self.assertEqual(again.st["digest"]["going"], {})
-
-    def test_repeats_are_not_forgotten(self):
-        h = self.digest_hub()
-        h.same = {"same": [{"keep": 1, "drop": [2]}], "settled": [], "urgent": []}
-        h.run()
-        h.write("2 no")                      # he sees in the list that it is another question
-        self.assertIn("2\\. Allow beta to go on  \n→ **no**", h.st["outbox"][-1]["md"])
-        h.press("dg:no:70")
-        h.write("1 yes", 71)
-        h.press("dg:go:71")
-        self.assertNotIn("2", h.digest_shown())
-        h.same = {"same": [], "settled": [], "urgent": []}
-        news = lambda title, msg: {"n": "2", "title": title, "msg": msg, "kind": "decision", "advice": "", "due": "", "at": 1, "parts": ["Really?"]}
-        h.digest_take(1001, {}, [news("Delete the base", "b2")])
-        self.assertIn("2", h.digest_shown())                 # another question now
-        h.items["3"]["same"] = "2"
-        h.digest_take(1001, {}, [news("Third", "b3")])
-        self.assertIn("3", h.digest_shown())
-
-    def test_two_topics_of_one_session(self):
-        h = self.digest_hub()
-        h.run()
-        n, m = (next(k for k, x in h.items.items() if name in x["title"]) for name in ("alpha", "gamma"))
-        h.talk["alpha"] = "beta"             # beta is the id of the talk of alpha
-        del h.rows["beta"]
-        h.write(n + " yes")
-        h.press("dg:go:70")
-        h.merge_twins(h.rows)
-        ln = h.st["links"]["alpha"]
-        self.assertEqual((ln["topic"], ln["aliases"], h.items[n]["topic"], h.items[n]["card"]), (1001, [1000], 1001, None))
-        h.digest_mail()
-        self.assertEqual(len(h.got), 1)
-        h.items[m]["topic"] = ln["aliases"][0]
-        h.unlink_topic(ln["aliases"][0], gone=True)          # the owner has deleted the second topic
-        self.assertEqual((ln["aliases"], "alpha" in h.st["links"], h.items[m]["state"]), ([], True, "closed"))
-
-    def test_groups_do_not_wait_for_the_measurement(self):
-        h = self.digest_hub()
-        h.say(1000, "to the owner")
-        h.st["outbox"].append(dict(h.st["outbox"][-1], topic=-5, to={"chat_id": -100}, md="to a group"))
-        with h.sending:
-            self.assertTrue(h.flush())
-            self.assertEqual([x["md"] for x in h.st["outbox"]], ["to the owner"])
-            h.flush()
-            self.assertEqual(len(h.st["outbox"]), 1)
-        h.flush()
-        self.assertEqual(h.st["outbox"], [])
-
-    def test_answer_belongs_to_the_question_that_was_seen(self):
-        h = self.digest_hub()
-        h.run()
-        n = {x["title"].split()[1]: k for k, x in h.items.items()}
-        news = lambda name, title: (h.talks[name].append((name + title, hub.time.time(), "final", "Shall I delete the base?")), h.found.update({name: [(title, "Shall I delete the base?")]}))
-        model, h.number = h.digest_model, {}
-
-        def changed(system, *a, **k):
-            got = model(system, *a, **k)
-            for x in got.get("items", []):
-                x.update({"n": int(h.number[x["title"]])} if x["title"] in h.number else {}, message="m2" if "elete" in x["title"] else x["message"])
-            return got
-        h.digest_model = changed
-        h.write("%s yes, %s no" % (n["alpha"], n["beta"]))
-        news("alpha", "Delete the base")
-        h.number = {"Delete the base": n["alpha"]}
-        h.run()                                              # the same number, another question
-        self.assertEqual(h.items[n["alpha"]]["title"], "Delete the base")
-        h.press("dg:go:70")
-        h.digest_mail()
-        h.digest_mail()
-        self.assertEqual((len(h.got), "beta" in h.got[0], h.items[n["alpha"]]["state"]), (1, True, "open"))
-        self.assertIn("closed or changed: %s" % n["alpha"], str(h.calls))
-        news("gamma", "Delete gamma")                        # answered while the model reads: the new question gets a new number
-        h.number = {"Delete gamma": n["gamma"]}
-        h.digest_model = lambda system, text, *a, **k: ("SESSION: gamma" in text and h.items[n["gamma"]]["state"] == "open" and (
-            h.write(n["gamma"] + " yes", 72), h.press("dg:go:72")), changed(system, text, *a, **k))[1]
-        h.run()
-        old, new = h.items[n["gamma"]], h.items[max(h.items, key=int)]
-        self.assertEqual((old["state"], old["answer"], old["title"]), ("sent", "yes", "Allow gamma to go on"))
-        self.assertEqual((new["state"], new["title"]), ("open", "Delete gamma"))
-        h.digest_mail()
-        self.assertIn("Allow gamma to go on\": yes", h.got[1])
-
-    def test_next_session_of_a_topic_inherits_nothing(self):
-        h = self.digest_hub()
-        h.run()
-        n = {x["title"].split()[1]: k for k, x in h.items.items()}
-        h.rows["alpha"]["status"] = h.rows["beta"]["status"] = "waiting"
-        h.write("%s yes, %s no, %s ok" % (n["alpha"], n["beta"], n["gamma"]))
-        h.press("dg:go:70")
-        h.digest_mail()
-        h.unlink_topic(1000)
-        h.rows["new"] = {"sessionId": "new", "kind": "background", "name": "new", "status": "idle", "pid": 1, "id": "new"}
-        h.link("new", "new", topic=1000)
-        h.rows["beta"]["status"] = "idle"
-        for _ in range(4):
-            h.digest_mail()
-        self.assertEqual([("alpha" in x, "beta" in x, "gamma" in x) for x in h.got], [(False, False, True), (False, True, False)])
-        self.assertIn("this answer is not delivered", h.told())
-        self.assertIn("Not delivered, the session is disconnected: %s" % n["alpha"], str(h.calls))
-        self.assertIn("✅ Sent: %s, %s" % (n["gamma"], n["beta"]), str(h.calls))
-        self.assertEqual(h.items[n["alpha"]]["state"], "closed")
-
-    def test_delivery_is_not_repeated_after_a_crash(self):
-        import json
-        h = self.digest_hub()
-        h.run()
-        h.write("1 yes")
-        h.press("dg:go:70")
-        seen = []
-        h.deliver = lambda sid, text: seen.append(h.stored()["digest"]) or True
-        h.digest_mail()
-        self.assertEqual([x.get("doing") for x in seen[0]["mail"]], [True])        # on the disk before the text is typed
-        with open(h.state, "w", encoding="utf-8") as f:
-            json.dump(dict(h.st, digest=dict(seen[0], running={"asked": 1002})), f)
-        again = hub.Hub(h.base)
-        self.addCleanup(hub.HUBS.remove, again)
-        self.assertEqual(again.st["digest"]["mail"], [])
-        told = {x["topic"]: x["md"] for x in again.st["outbox"]}
-        self.assertIn("Check whether it has arrived", told[h.items["1"]["topic"]])
-        self.assertIn("Repeat /digest", told[1002])
-
-    def test_number_in_the_topic_of_the_session(self):
-        h = self.digest_hub()
-        h.run()
-        n, x = next(iter(h.items.items()))
-        h.on_message(self.msg(text=n + " yes", thread=x["topic"]))
-        h.on_message(self.msg(text="go on", thread=x["topic"]))
-        self.assertIn("numbers of the digest in Telegram: %s = \"%s\"" % (n, x["title"]), h.got[0])
-        self.assertEqual(h.got[1], "go on")
-        h.on_message(self.msg(text=n + " servers are down, look", thread=4242))    # a new task, not an answer
-        self.assertEqual(h.new, [])
-        self.assertEqual(len(h.st["outbox"][-1]["kb"]), 2)
-        h.on_callback({"from": {"id": 1}, "data": h.st["outbox"][-1]["kb"][1][0]["callback_data"], "message": {"message_id": 9, "chat": {"id": 1}}})
-        self.assertEqual((h.new, len(h.got), x["state"]), ([n + " servers are down, look"], 2, "open"))
-        h.write(n + " servers are down", 73, thread=4242)
-        h.link("s2", "s2", topic=4242)                       # another message has started a session there in the meantime
-        h.press("dg:task:73")
-        self.assertEqual((len(h.new), h.got[2]), (1, n + " servers are down"))
-
-    def test_answers_in_the_common_list(self):
-        h = self.digest_hub()
-        h.run()
-        one, two, three = h.items
-        h.items[one].update(state="sent", answer="yes")
-        h.write("%s yes, %s no" % (one, two), 71, thread=4242)                     # one of them is closed already
-        self.assertEqual(h.new, [])
-        self.assertIn("no open questions with these numbers: %s" % one, h.st["outbox"][-1]["md"])
-        h.write("Hello. %s: no" % two, 72, thread=None, reply_to_message={"message_id": h.st["digest"]["pages"][0]["msg"], "text": "digest"})
-        self.assertEqual((h.new, h.st["outbox"][-1]["topic"]), ([], h.st["digest"]["topic"]))
-        self.assertIn("Without a number, so not sent: Hello", h.st["outbox"][-1]["md"])
-        h.write(one + " yes", 73)
-        self.assertIn("closed already: %s" % one, h.st["outbox"][-1]["md"])
-        h.st["msgs"].clear()                                 # the number of the message is forgotten, but the question still waits
-        h.write("do it", 74, thread=None, reply_to_message={"message_id": h.items[three]["card"], "text": "q"})
-        self.assertEqual((h.new, h.items[three]["state"]), ([], "sent"))
-
-    def test_long_digest_and_long_cards_fit_into_messages(self):
-        import questions
-        h = self.digest_hub()
-        h.found = {name: [("Ж" * 130 + "%s%d" % (name, i), "Shall I go on?") for i in range(90)] for name in h.found}
-        h.same = {"same": [{"keep": 1, "drop": list(range(91, 151))}], "settled": [], "urgent": list(range(1, 60))}
-        h.run()
-        pages = h.digest_pages()
-        self.assertGreater(len(pages), 3)
-        self.assertEqual([p for p in pages if len(p.encode()) > hub.RICH_BYTES], [])
-        self.assertEqual([len(hub.split_md(p)) for p in pages], [1] * len(pages))
-        self.assertEqual([h.box[p["msg"]][2] for p in h.st["digest"]["pages"]], pages)
-        self.assertEqual(sum(p.count("post=") for p in pages) - 59, 210)
-        foot = h.box[h.st["digest"]["foot"]["msg"]][2]
-        self.assertIn("Left out as settled or repeated: 60", foot)
-        short = questions.left_out(h.t, hub.md, h.items, [], h.topic_name, 3000)
-        self.assertEqual(len(re.findall(r"(?m)^\d+\\\.", short)) + len(short.split("And also: ")[1].split(",")), 60)              # the rest as numbers
-        self.assertLess(len(short.encode()), 3500)
-        self.assertLess(len(foot.encode()), hub.RICH_BYTES)
-        self.assertEqual(re.findall(r"\*\*(\d+)\\\.", "".join(pages)), [n for n in sorted(h.items, key=int) if n in h.digest_shown()])        # 1 ... x
-        x = {"state": "open", "title": "Ж" * 140, "parts": ["Ж" * 900] * 5, "advice": "Ж" * 90, "due": "Ж" * 50, "at": 1}
-        for full in ("Ж" * 30000, "```\n" + "ж\n" * 9000, "</details>" * 3000):
-            text = questions.card(h.t, hub.md, "1", x, full)
-            self.assertLess(len(text.encode()), hub.RICH_BYTES)
-            self.assertEqual((text.count("</details>"), text.count("```") % 2), (1, 0))
-
-    def test_interrupted_digest_leaves_no_second_card(self):
-        h = self.digest_hub()
-        h.run()
-        n, x = next(iter(h.items.items()))
-        x.update(card=None, num=None)
-        h.digest_card(n, x, {}, send=True)                   # was still in the outbox when the hub was stopped
-        h.run()
-        self.assertEqual(sum(text.startswith("❓ **%s" % n) for _, _, text in h.box.values()), 2)       # that of the first digest is not known any more
-        self.assertEqual(h.box[x["card"]][0], x["num"])
-        h.delivered({"topic": x["topic"], "q": n}, 999)      # the second part of a card in plain text
-        self.assertNotEqual(x["card"], 999)
-
-    def test_reply_to_a_question_from_the_common_list(self):
-        h = self.digest_hub()
-        h.run()
-        n, x = next(iter(h.items.items()))
-        name = next(ln["name"] for ln in h.st["links"].values() if ln["topic"] == x["topic"])
-        reply = {"message_id": x["card"], "text": "the question"}
-        m = self.msg(text="do it", thread=None, reply_to_message=reply)
-        h.on_message({k: v for k, v in m.items() if k != "message_thread_id"})
-        self.assertEqual((h.new, x["state"], x["answer"]), ([], "sent", "do it"))
-        h.digest_mail()
-        self.assertEqual(len(h.got), 1)
-        self.assertIn("\"%s\": do it" % x["title"], h.got[0])
-        self.assertIn("do it", h.st["outbox"][0]["md"])      # the topic of the session shows what was written outside
-        self.assertEqual(h.st["outbox"][0]["topic"], x["topic"])
-        other = next(k for k, y in h.items.items() if y["state"] == "open")
-        h.on_message(self.msg(text=other + " yes", thread=4242))                   # by number in a topic that the app has made by itself
-        self.assertEqual(h.new, [])
-        self.assertIn("I will send", h.st["outbox"][-1]["md"])
-        h.on_message(self.msg(text="write a poem", thread=4243))
-        self.assertEqual(len(h.new), 1)
-        del h.st["links"][name]
-        h.on_message({k: v for k, v in m.items() if k != "message_thread_id"})
-        self.assertEqual(len(h.new), 2)                      # the session of the message is gone: an ordinary new one
-
-    def test_digest_troubles_are_told(self):
-        import questions
-        h = self.digest_hub()
-        h.run()
-        first = h.st["digest"]["topic"]
-        h.topics.discard(first)                              # the owner has deleted the topic
-        h.run()
-        self.assertNotEqual(h.st["digest"]["topic"], first)
-        self.assertIn(h.st["digest"]["topic"], h.topics)
-        h.on_message(self.msg(thread=h.st["digest"]["topic"], forum_topic_edited={"name": "Mine"}))
-        self.assertEqual(h.st["digest"]["name"], "Mine")
-
-        def broken(*a, **k):
-            raise questions.Failed("limit reached")
-        good, h.digest_model = h.digest_model, broken
-        for name in h.talks:
-            h.talks[name] += [(name + "-9", hub.time.time(), "final", "More")]
-        self.assertTrue(h.digesting.acquire(blocking=False))
-        self.assertFalse(h.digest_run(1000))
-        self.assertIn("limit reached", h.told())
-        self.assertTrue(h.digesting.acquire(blocking=False))                       # the lock is free again
-        h.st["outbox"].clear()
-        h.on_message(self.msg(text="/digest", thread=1000))
-        self.assertIn("right now", h.told())
-        h.digesting.release()
-        h.digest_model = lambda system, text, *a, **k: broken() if "beta" in text and system.startswith("You") else good(system, text, *a, **k)
-        h.run()
-        self.assertIn("Not read, try again later: beta", h.pages())
-        self.assertIn("Allow beta to go on", h.pages())      # the known question stays
-
-    def test_digest_when_things_disappear(self):
-        h = self.digest_hub()
-        h.run()
-        n, x = next(iter(h.items.items()))
-        model, once = h.digest_model, []
-        # answered while the questions are compared, and the model calls it settled
-        h.same = {"same": [], "settled": [{"n": int(n), "by": "u0", "why": "w"}], "urgent": []}
-        h.talks["gamma"] += [("g2", hub.time.time(), "user", "go on"), ("g3", hub.time.time(), "final", "ok")]
-        h.found["gamma"] = []
-        h.digest_model = lambda system, *a, **k: (system.startswith("One person") and x["state"] == "open" and (h.write(n + " never", 75), h.press("dg:go:75")), model(system, *a, **k))[1]
-        h.run()
-        self.assertEqual((x["state"], x["answer"]), ("sent", "never"))
-        self.assertNotIn("Left out", h.pages())
-        # a card that is answered on its way, and a page that Telegram has not taken yet
-        y = h.items[max(h.items, key=int)]
-        y.update(card=None, state="sent", answer="yes")
-        h.delivered({"topic": y["topic"], "q": max(h.items, key=int)}, 999)
-        self.assertIn("✅ **", str(h.calls[("msg", 1, 999)]))
-        # the topic of a session, then that of the digest are deleted while the digest is made
-        h.digest_model, h.same = model, {"same": [], "settled": [], "urgent": []}
-        for name in ("alpha", "beta"):
-            h.talks[name] += [(name + "-7", hub.time.time(), "final", "Shall I go on?")]
-            h.found[name] = [("New of " + name, "Shall I go on?")]
-        h.topics.discard(1001)
-        h.run()
-        self.assertNotIn("New of beta", h.pages())
-        self.assertIn("New of alpha", h.pages())
-        h.say(h.st["digest"]["topic"], "old page", page=0)
-        h.run()                              # nothing new, so the outbox waits until the pages are sent
-        self.assertNotIn("old page", str(h.box))
-        h.digest_clean = lambda talks: h.topics.discard(h.st["digest"]["topic"]) or []
-        self.assertTrue(h.digesting.acquire(blocking=False))
-        self.assertFalse(h.digest_run(1000))
-        self.assertIn("was deleted in the meantime", h.told())
-        self.assertEqual([x["topic"] for x in h.st["outbox"] if "was deleted" in x["md"]], [1000])           # not in the deleted topic
-
-    def test_secrets_and_broken_characters_in_the_digest(self):
-        import json
-        h = self.digest_hub()
-        path, seen = os.path.join(h.base, "t.jsonl"), []
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"type": "assistant", "uuid": "u", "timestamp": hub.stamp(hub.time.time()), "message": {"stop_reason": "end_turn", "content": [
-                {"type": "text", "text": "password: Winter77x \ud83d Shall I go on?"}]}}) + "\n")
-        h.transcript, model = lambda sid: path, h.digest_model
-        h.recent = lambda sid: hub.Hub.recent(h, sid) if sid == "alpha" else h.talks[sid]
-        h.digest_model = lambda system, text, *a, **k: seen.append(text) or model(system, text, *a, **k)
-        h.run()
-        self.assertEqual(len(h.items), 3)
-        self.assertNotIn("Winter77x", str(seen) + str(h.box))                      # masked before the model can rephrase it
-
-    def test_silent_sessions_are_named(self):
-        h = self.digest_hub()
-        h.talks["beta"] = [("old", hub.time.time() - 15 * 86400, "final", "Shall I go on?")]
-        h.run()
-        self.assertEqual(sorted(h.read), ["alpha", "gamma"])
-        self.assertIn("Silent for more than 14 days, not read: beta", h.pages())
-
-    def test_a_session_asks_for_the_digest(self):
-        h = self.digest_hub()
-        self.assertEqual(h.digest_request("alpha", "send"), ("started", ""))
-        state, text = h.digest_request("alpha", "text")
-        self.assertEqual((state, text.split("**To answer:**")[0].strip()), ("sent", h.pages().split("**To answer:**")[0].strip()))
-        self.assertIn("tg://resolve", text)
-        self.assertIn("open [the topic of the digest](https://t.me/bot/%d)" % h.st["digest"]["topic"], text)       # not "write here"
-        self.assertEqual([1 for _, topic, _ in h.box.values() if topic is None], [])             # no notes in the common list
-        self.assertTrue(h.digesting.acquire(blocking=False))                       # one is being made: it is enough
-        hub.threading.Timer(0.2, h.digesting.release).start()
-        h.read.clear()
-        self.assertEqual((h.digest_request("beta", "text")[0], h.read), ("sent", []))
-        h.digest_error = "limit"
-        self.assertTrue(h.digesting.acquire(blocking=False))
-        hub.threading.Timer(0.2, h.digesting.release).start()
-        self.assertEqual(h.digest_request("beta", "text"), ("not sent", "limit"))
-        h.is_group = lambda sid: True
-        self.assertEqual(h.digest_request("guest", "text")[0], "not sent")
-
-    @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_scheduled_hub_is_not_a_background_program(self):
         import subprocess
         import sys
@@ -2137,27 +1675,6 @@ class T(unittest.TestCase):
                 % os.path.dirname(os.path.abspath(hub.__file__)))
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, creationflags=0x4000)           # below normal, as a task
         self.assertEqual(p.stdout.split(), ["16384", "1", "True", "32", "2", "5"], p.stderr)
-
-    def test_recent_talk(self):
-        import json
-        h = self.owner_hub()
-        path = os.path.join(h.base, "t.jsonl")
-        h.transcript = lambda sid: path
-        at = "2026-01-01T00:00:00.000Z"
-        text = lambda s, stop="end_turn": {"message": {"stop_reason": stop, "content": [{"type": "text", "text": s}]}, "type": "assistant"}
-        rows = [text("side", "end_turn") | {"isSidechain": True}, text("note", "tool_use"), {"type": "user", "message": {"content": "hi"}},
-                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "x", "content": "noise"}]}},
-                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Which?"}]}}]}},
-                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "q1", "content": "blue"}]}},
-                {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "in between"}}, text("done")]
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("not json\n" + "".join(json.dumps(dict(r, uuid="u%d" % i, timestamp=at)) + "\n" for i, r in enumerate(rows)))
-        got = h.recent("s")
-        self.assertEqual([(i, who) for i, _, who, _ in got], [("u1", "note"), ("u2", "user"), ("q1", "ask"), ("u5", "chose"), ("u6", "user"), ("u7", "final")])
-        self.assertIn("Which?", got[2][3])
-        self.assertEqual(got[-1][1], hub.unix(at))
-        h.transcript = lambda sid: None
-        self.assertEqual(h.recent("s"), [])
 
     def test_sound(self):
         h = self.owner_hub()

@@ -39,8 +39,8 @@ Chat with the bot
 - **Review.** `/diff` shows changed files page by page or as one HTML file, `/diff git` shows the Git working tree.
 - **Undo.** `/rewind` returns the conversation, the files or both to the moment before a message. A rewind can be undone.
 - **Settings per session.** Model, reasoning effort and permission mode.
-- **Digest.** `/digest` collects the questions of all sessions that wait for you, with a link to each of them. Answer them in one
-  message: `1 yes, 2 no`.
+- **Digest.** The question at the end of a long answer comes as a message of its own, with buttons. `/digest` lists all sessions that
+  wait for you, with a link to each question. Answer there or in one message: `1 yes, 2 no`.
 - **Side questions** with `/btw`, plan limits with `/usage`, and warnings at 80% and 95% of a limit.
 - **Files and context.** Photos, documents, albums, replies, quotes and forwarded messages reach the session. Voice messages
   need a speech recognition function of your own.

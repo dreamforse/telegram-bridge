@@ -496,12 +496,43 @@ TEXTS = {
         "- /new текст — начать новую сессию.\n- /chats — выбрать сессию. Обычные сообщения идут в выбранную.\n"
         "- Ответ на сообщение бота уходит в ту сессию, от которой оно пришло.\n- /info — карточка сессии; если она не выбрана — сводка по всем.\n"
         "- /model, /effort, /mode, /window — настройки этой сессии; сразу после /new — для новых.\n",
-    "- Topic = session: write in the topic, and the answer comes to the same place.\n- New topic = new session.\n"
-    "- /sessions — connect sessions that are already running.\n- /digest — everything that waits for your answer in all sessions, with links.\n"
+    "**📋 Nobody waits for your answer**": "**📋 Твоего ответа никто не ждёт**",
+    "**📋 Waiting for your answer: %d**": "**📋 Ждут твоего ответа: %d**",
+    "*Tap a question: it opens in its topic, with buttons under it. Or answer here: `%s`.*":
+        "*Нажми на вопрос: откроется он сам, под ним кнопки. Или ответь здесь: `%s`.*",
+    "- Topic = session: write in the topic, and the answer comes to the same place.\n"
+    "- New topic = new session.\n"
+    "- /sessions — connect sessions that are already running.\n"
+    "- /digest — the sessions that wait for your answer, with links to their questions.\n"
     "- /info — session details; outside topics, a summary of all sessions.\n"
     "- /model, /effort, /mode, /window — settings of this session; outside topics, for new ones.\n":
-        "- Тема = сессия: пиши в тему, ответ придёт сюда же.\n- Новая тема = новая сессия.\n- /sessions — подключить уже идущие сессии.\n"
-        "- /digest — всё, что ждёт твоего ответа во всех сессиях, со ссылками.\n- /info — карточка сессии; вне темы — сводка по всем.\n- /model, /effort, /mode, /window — настройки этой сессии; вне темы — для новых.\n",
+        "- Тема = сессия: пиши в тему, ответ придёт сюда же.\n"
+        "- Новая тема = новая сессия.\n"
+        "- /sessions — подключить уже идущие сессии.\n"
+        "- /digest — кто ждёт твоего ответа, со ссылками на вопросы.\n"
+        "- /info — карточка сессии; вне темы — сводка по всем.\n"
+        "- /model, /effort, /mode, /window — настройки этой сессии; вне темы — для новых.\n",
+    "Answer to your question of %s (\"%s\"): %s": "Ответ на твой вопрос от %s («%s»): %s",
+    "Done.": "Сделано.",
+    "Earlier, not answered: %s": "Раньше и без ответа: %s",
+    "It asks for a permission.": "Просит разрешения.",
+    "Question %s has buttons. Tap it in the list and press one of them.": "У вопроса %s свои кнопки. Нажми на него в списке и выбери там.",
+    "This looks like an answer and not like a new task. Who is it for?": "Похоже на ответ, а не на новую задачу. Кому он?",
+    "Who is it for? Next time begin with the number from the list: `3 yes`.": "Кому это? В следующий раз начни с номера из списка: `3 да`.",
+    "Who waits for my answer": "Кто ждёт моего ответа",
+    "Yes, do as you advise.": "Да, делай, как советуешь.",
+    "Yes.": "Да.",
+    "[📋 Waiting for your answer: %d](%s)": "[📋 Ждут твоего ответа: %d](%s)",
+    "in the topic itself": "в самом чате",
+    "…and %d more. They come up when you have answered these.": "…и ещё %d. Появятся здесь, когда ответишь на эти.",
+    "↩️ Take back: %s": "↩️ Вернуть: %s",
+    "✅ Answered: %d": "✅ Отвечено: %d",
+    "✅ As you advise": "✅ Как советуешь",
+    "➕ It is a new task": "➕ Это новая задача",
+    "⬇️ Send the list again": "⬇️ Прислать список заново",
+    "🕓 Postponed: %s": "🕓 Отложено: %s",
+    "🕓 Until %s · show it now": "🕓 До %s · показать сейчас",
+    "🗑 Removed · put it back": "🗑 Убрано · вернуть",
     "- /bypass and /bypass off — give full access and go back to normal.\n":
         "- /bypass и /bypass off — дать полный доступ и вернуть обычный.\n",
     "- /rename name — rename it.\n- /fork [text] — a new session with the same memory.\n":
@@ -594,45 +625,12 @@ TEXTS = {
     "⚠️ Not possible now: the journal of this session is not written, and a rewind would lose the talk.":
         "⚠️ Сейчас нельзя: журнал этой сессии не пишется, и откат потеряет разговор.",
     # ---- the digest -----------------------------------------
-    "**📋 Waiting for your answer: %d** · %s": "**📋 Ждут твоего ответа: %d** · %s",
-    "**📋 Nothing waits for your answer** · %s": "**📋 Ничего не ждёт твоего ответа** · %s",
-    "🔐 **Stopped until you allow or choose:** %s": "🔐 **Стоят, пока ты не разрешишь или не выберешь:** %s",
-    "🔥 **First of all:** %s": "🔥 **Сначала:** %s",
-    "Advice: %s": "Совет: %s",
-    "Deadline: %s": "Срок: %s",
-    "*To answer, swipe this message to reply, or write the number in the digest.*":
-        "*Чтобы ответить, смахни это сообщение и напиши ответ или укажи номер в сводке.*",
-    "The whole answer of the session, %s": "Весь ответ сессии, %s",
     "The digest needs a topic for every session (`HUB_LAYOUT=topics`).": "Для сводки у каждой сессии должна быть своя тема (`HUB_LAYOUT=topics`).",
-    "⏳ I am making a digest right now.": "⏳ Сводка уже собирается.",
-    "📋 I am reading all sessions. The digest will come to its own topic in a few minutes.":
-        "📋 Читаю все сессии. Сводка придёт в свою тему через несколько минут.",
-    "📋 I am comparing the questions…": "📋 Сравниваю вопросы…",
-    "📋 [The digest is ready](%s)": "📋 [Сводка готова](%s)",
-    "⚠️ The digest did not work: %s": "⚠️ Сводка не получилась: %s",
     "📋 Digest": "📋 Сводка",
-    "📋 I am reading the sessions: %d of %d": "📋 Читаю сессии: %d из %d",
-    "📋 I am putting the questions into the topics: %d of %d": "📋 Раскладываю вопросы по темам: %d из %d",
     "Telegram does not take messages now, try again later.": "Telegram сейчас не принимает сообщения, попробуй позже.",
-    "⚡ At work without questions to you: %s": "⚡ Работают без вопросов к тебе: %s",
-    "⚠️ Not read, try again later: %s": "⚠️ Не прочитаны, попробуй позже: %s",
-    "**To answer:** press \"▶️ One by one\": I show the questions in turn, with buttons, the urgent ones first. Or write here in one "
-    "message, for example `%s`. Leave out the numbers that you do not want to answer now. I show what goes where and send it after you "
-    "press the button.":
-        "**Как ответить:** нажми «▶️ Разобрать по одному»: покажу вопросы по очереди, с кнопками, срочные первыми. Или напиши здесь одним "
-        "сообщением, например `%s`. Номера, на которые сейчас не отвечаешь, просто пропусти. Я покажу, что кому уйдёт, и отправлю после "
-        "твоей кнопки.",
     "yes": "да",
     "no": "нет",
-    "your words": "свой ответ",
-    "⬇️ There is a newer list below, the numbers are the same.": "⬇️ Ниже есть список новее, номера те же.",
-    "**🆕 New questions** · %s": "**🆕 Новые вопросы** · %s",
-    "🔄 Up to date %s: %d new, %d closed since the last time.": "🔄 Обновил %s: новых %d, закрыто с прошлого раза %d.",
-    "📋 Send the list again": "📋 Весь список заново",
     "Skipped because of the dash, still open: %s": "Прочерк, поэтому пропускаю и оставляю открытыми: %s",
-    "🔄 Update": "🔄 Обновить",
-    "I see no answer with the number of an open question, so I have sent nothing. Write it like this: `%s: yes`.":
-        "Не вижу ответа с номером открытого вопроса, поэтому ничего не отправил. Напиши так: `%s: да`.",
     "I am not sure which answer belongs to which question, so I have sent nothing. Write it like this: `%s: yes`, for several "
     "`5-7: later`.":
         "Не уверен, какой ответ к какому вопросу относится, поэтому ничего не отправил. Напиши так: `%s: да`, для нескольких `5-7: позже`.",
@@ -650,57 +648,16 @@ TEXTS = {
     "✅ Sent.": "✅ Отправлено.",
     "✅ Sent: %s": "✅ Отправлено: %s",
     # one by one
-    "▶️ One by one": "▶️ Разобрать по одному",
-    "📤 Send: %d": "📤 Отправить: %d",
-    "**🔥 Nothing urgent is left.**\n\n%d more questions can wait. Go on, or stop here: they stay in the list.":
-        "**🔥 Срочное закончилось.**\n\nОстальные (%d) могут подождать. Продолжай или остановись здесь: они останутся в списке.",
-    "▶️ Go on": "▶️ Дальше",
-    "⏹ Enough for now": "⏹ Пока хватит",
-    "**✅ That was the last question.**": "**✅ Это был последний вопрос.**",
-    "**That was the last one.** You have passed %d questions.": "**Вопросы закончились.** Ты пропустил: %d.",
-    "🔁 Show them again": "🔁 Показать пропущенные",
-    "⏹ Close": "⏹ Закрыть",
-    "Left: %d": "Осталось: %d",
-    "🔥 urgent: %d": "🔥 срочных: %d",
-    "Explain it in plain words: what is it, why, and what happens if I say no?": "Объясни проще: что это, зачем и что будет, если не делать?",
-    "Is it still needed? Check it first.": "Это ещё актуально? Сначала проверь.",
-    "Which options are there, and what do you advise?": "Какие есть варианты и что советуешь?",
     "◀️ Back": "◀️ Назад",
     "Tomorrow": "Завтра",
     "In 3 days": "Через 3 дня",
     "In a week": "Через неделю",
-    "In a month": "Через месяц",
     "✅ Done": "✅ Сделано",
-    "❌ I will not": "❌ Не буду",
-    "🤝 You do it": "🤝 Сделай сам",
-    "do it yourself; if you cannot, say what is missing": "сделай сам; если не можешь, скажи, чего не хватает",
-    "✅ As advised": "✅ Как советует",
     "✅ Yes": "✅ Да",
-    "❌ No": "❌ Нет",
-    "💬 Ask back": "💬 Уточнить",
     "🕓 Later": "🕓 Позже",
     "🗑 Remove": "🗑 Убрать",
-    "Open the topic": "Открыть чат",
-    "🗑 removed from the list": "🗑 убрано из списка",
-    "🕓 later, %s": "🕓 позже, %s",
-    "💬 ask back: %s": "💬 уточнить: %s",
     "done": "сделано",
-    "yes, do as you advise: %s": "да, делай, как советуешь: %s",
-    "no, I will not do it": "нет, делать не буду",
-    "removed by you": "ты убрал",
-    "⏱ You have been away for 10 minutes, so I have sent it.": "⏱ Прошло 10 минут без действий, поэтому я отправил сам.",
-    "Answers: %d": "Ответов: %d",
-    "✅ Done, no session was disturbed.": "✅ Готово, агентов не беспокоил.",
-    "⏹ Closed. The questions stay in the list.": "⏹ Закрыто. Вопросы остались в списке.",
-    "💬 No, all of it is the answer to %s": "💬 Нет, всё это ответ на № %s",
-    "- \"%s\": there is no decision yet, the owner asks back: %s": "- «%s»: решения ещё нет, пользователь уточняет: %s",
-    "💬 You asked: **%s**": "💬 Ты спросил: **%s**",
-    "You have decided: **%s**": "Ты решил: **%s**",
-    "**What do you want to know?** Write it here or choose:": "**Что уточнить?** Напиши здесь или выбери:",
-    "**When shall I show it again?**": "**Когда показать снова?**",
-    "*You can also write your answer here in your own words.*": "*Можно просто написать ответ своими словами.*",
     "➕ No, this is a new task": "➕ Нет, это новая задача",
-    "(your question was: %s)": "(твой вопрос был: %s)",
     "⚠️ Not sent, these questions are closed or changed: %s": "⚠️ Не отправил, эти вопросы уже закрыты или изменились: %s",
     "⚠️ Not delivered, the session is disconnected: %s": "⚠️ Не доставлено, сессия отключена: %s",
     "🕓 Not delivered yet, I will try again myself: %s": "🕓 Пока не доставлено, попробую ещё раз сам: %s",
@@ -712,18 +669,9 @@ TEXTS = {
         "❓ У сессии **%s** открыт вопрос с кнопками. Сначала ответь там, твой ответ уйдёт сразу после него.",
     "🔐 **%s** waits for a permission first. Your answer goes there right after it.":
         "🔐 **%s** сначала ждёт разрешения. Твой ответ уйдёт туда сразу после него.",
-    "\n\n[If the user means the numbers of the digest in Telegram: %s]": "\n\n[Если пользователь имеет в виду номера из сводки в Telegram: %s]",
-    "Left out as settled or repeated: %d": "Не вошли как решённые или повторы: %d",
-    "And also: %s": "И ещё: %s",
-    "**To answer:** open [the topic of the digest](%s).": "**Как ответить:** открой [тему сводки](%s).",
-    "💤 Silent for more than %d days, not read: %s": "💤 Молчат больше %d дней, не читал: %s",
-    "The topic of the digest was deleted in the meantime. Repeat /digest.": "Тему сводки за это время удалили. Повтори /digest.",
-    "⚠️ I was restarted while I was making the digest. Repeat /digest.": "⚠️ Меня перезапустили, пока я собирал сводку. Повтори /digest.",
     "⚠️ I was restarted while I was giving the session this answer. Check whether it has arrived:\n\n%s":
         "⚠️ Меня перезапустили, пока я передавал сессии этот ответ. Проверь, дошёл ли он:\n\n%s",
-    "the same as %s": "то же, что %s",
     "⚠️ The session is disconnected, this answer is not delivered:\n\n%s": "⚠️ Сессия отключена, этот ответ не доставлен:\n\n%s",
-    "What waits for my answer, with links": "Что ждёт моего ответа, со ссылками",
     "Context size": "Размер контекста",
     "\n\nNow: **%s**. When the talk grows to this size, Claude Code compacts it. Larger sizes use more tokens. "
     "Any size: `/window 250k`":
