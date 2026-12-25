@@ -55,7 +55,7 @@ INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 SYNC_S = 3
 PACE_S = 0.35             # between two calls of sender()
-A_MINUTE = {"send": 40, "edit": 12, "draft": 24, "other": 40}      # calls of each kind to one chat. Too many edits cost a ban of three hours
+A_MINUTE = {"send": 25, "edit": 8, "draft": 20, "other": 25}       # calls of each kind to one chat. Too many edits cost a ban of three hours
 CARD_S = 300              # the pinned summary of a session is not brought up to date more often
 OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
@@ -854,6 +854,7 @@ class Hub(Groups):
         self.calls = {}         # key -> (method, params, done, attempts, time of the next one): the latest call wins
         self.flood = {}         # (chat, kind of call) -> time before which Telegram accepts no such call
         self.made, self.a_minute = [], dict(A_MINUTE)            # made: [(time, chat, kind)] of the last minute, see may_call()
+        self.ban = 0            # until when Telegram takes no messages for the owner, if it is more than some minutes
         self.down = False       # the last call did not reach Telegram
         self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
         self.saved, self.clean_at = None, 0
@@ -1011,6 +1012,8 @@ class Hub(Groups):
         self.down = not r.get("ok") and (code is None or code >= 500 or code == 401)
         if code == 429 and chat:
             self.flood[spot] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
+            if spot == (self.owner, "send") and self.flood[spot] > time.time() + 300:
+                self.ban = self.flood[spot]
         if chat:
             self.made = [x for x in self.made if x[0] > time.time() - 60] + [(time.time(), *spot)]
         if not r.get("ok") and method != "getUpdates" and not unchanged(r):
@@ -1168,6 +1171,7 @@ class Hub(Groups):
     def say(self, thread, text, silent=False, buttons=None, reply_to=None, to=None, **mark):
         """Put a message into the outbox. It is stored with the state and leaves it after delivery. to: another place than that of the topic."""
         g = self.group_of(thread)
+        of = mark.pop("of", None)            # the last answer that this message is a part of, see fold()
         if g:
             text = guest_safe(self.t, text, self.private + ([g["project"]] if g["project"] else []))
             reply_to = reply_to or self.st["places"][str(thread)].pop("reply", None)
@@ -1176,7 +1180,7 @@ class Hub(Groups):
             text = "▫️ **%s**\n\n%s" % ((self.by_topic(thread)[1] or {}).get("name"), text)
         parts = split_md(redact(text).encode("utf-8", "replace").decode("utf-8"))
         for i, part in enumerate(parts):
-            x = {"topic": thread, "to": to or self.where(thread), "md": part, "silent": silent}
+            x = {"topic": thread, "to": to or self.where(thread), "md": part, "silent": silent, **({"of": of} if of else {})}
             if reply_to and i == 0:
                 x["reply"] = reply_to
             if i == len(parts) - 1:
@@ -1232,11 +1236,14 @@ class Hub(Groups):
     def flush(self):
         """Send one message or make one delayed call. False: nothing can be sent now."""
         now, held = time.time(), set()
+        if self.ban and self.ban <= now:
+            self.ban = 0
+            self.fold()
         for x in list(self.st["outbox"]):
             if x.get("void") or x["topic"] not in held and x.get("at", 0) <= now and self.may_call("sendRichMessage", x["to"].get("chat_id")):
                 self.send_item(x)
                 return True
-            if x.get("at", 0) > now:
+            if x.get("at", 0) > now and not x.get("folded"):
                 held.add(x["topic"])         # the order inside a topic stays, the other topics do not wait
         key, call = next(((k, c) for k, c in sorted(self.calls.items(), key=lambda i: i[0][0] == "card") if c[4] <= now and self.may_call(
             c[0], c[1].get("chat_id"), room=6 if k[0] == "card" else 0)), (None, None))         # the summaries take what the others leave
@@ -1265,6 +1272,37 @@ class Hub(Groups):
         if again:
             self.calls.setdefault(key, again)        # to the end of the line
         return True
+
+    def fold(self):
+        """After a ban of many minutes the last answer of every session comes first, those that the owner has written to lately at the top. What was
+        said before it follows slowly in folded messages, one or some for a session. Nothing is lost, and the next ban does not come at once."""
+        with self.lock:
+            box, by, keep, now = self.st["outbox"], {}, [], time.time()
+            if len(box) < 25:
+                return
+            for x in box:
+                own = x["topic"] and not self.group_of(x["topic"]) and self.by_topic(x["topic"])[0]
+                plain_one = "md" in x and not any(x.get(k) for k in ("list", "card", "perm", "ask", "notice", "folded")) and (x.get("final") or not x.get("kb"))
+                (by.setdefault(x["topic"], []) if own and plain_one else keep).append(x)
+            answers, folded = [], []
+            for topic, xs in sorted(by.items(), key=lambda i: -(self.by_topic(i[0])[1].get("wrote") or 0)):
+                last = next((x.get("of") for x in reversed(xs) if x.get("final")), None)
+                answer = [x for x in xs if last and x.get("of") == last]
+                rest = [x for x in xs if x not in answer]
+                answers += answer if len(rest) > 2 else xs
+                parts = [[]]
+                for x in rest if len(rest) > 2 else []:
+                    text = re.sub(r"</?(?:details|summary)>", "", x["md"])
+                    if parts[-1] and len("".join(parts[-1]).encode("utf-8", "replace")) + len(text.encode("utf-8", "replace")) > RICH_BYTES - 2500:
+                        parts.append([])
+                    parts[-1].append(text)
+                folded += [{"topic": topic, "to": xs[0]["to"], "silent": True, "folded": True, "md": "<details><summary>%s</summary>\n\n%s\n\n</details>" % (
+                    self.t("🕓 While Telegram took no messages from the bot: %d") % len(p), "\n\n---\n\n".join(p))} for p in parts if p]
+            for i, x in enumerate(folded):
+                x["at"] = now + 60 + 15 * i
+            self.st["outbox"][:] = [dict(x, silent=True) for x in answers] + keep + folded
+            self.log("folded after a ban", len(box), "answers", len(answers))
+            self.save()
 
     def send_item(self, x):
         """A flood limit or a missing connection leaves the message in the outbox. When it is not known
@@ -1367,6 +1405,16 @@ class Hub(Groups):
                 self.log("send", type(e).__name__, str(e)[:200])
                 time.sleep(SYNC_S)
 
+    def ban_text(self, topic):
+        """What the status line says while Telegram takes no messages: it still takes this line."""
+        if self.ban <= time.time() + 20:
+            return ""
+        xs = [x for x in self.st["outbox"] if x["topic"] == topic and x.get("of")]
+        text = "\n\n".join(x["md"] for x in xs if x["of"] == xs[-1]["of"])
+        text = re.sub(r"(?m)\*\*|`|^#+ |</?(?:details|summary)>", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text))
+        return self.t("⏳ Telegram takes no messages from the bot until %s. The sessions work, nothing is lost.") % time.strftime("%H:%M", time.localtime(self.ban + 30)) + (
+            "\n\n" + self.t("The last answer:") + "\n\n" + (text if len(text) < 3000 else "…" + text[-3000:]) if text else "")
+
     def draft(self, sid, link, force=False):
         lv = self.live.setdefault(sid, new_live())
         now, busy = time.time(), is_busy(self.sessions.get(sid)) or force
@@ -1382,7 +1430,7 @@ class Hub(Groups):
         self.drafts = {**dict(list(self.drafts.items())[-200:]), lv["draft"]: link["topic"]}
         self.later(("draft", link["topic"]), "sendMessageDraft", **self.where(link["topic"]),
                    draft_id=lv["draft"], text="\n\n".join(x for x in (
-                       agents_text(self.t, *self.agents.get(sid, ([], []))), status_text(self.t, lv, now) if busy else "") if x)[:4000],
+                       self.ban_text(link["topic"]), agents_text(self.t, *self.agents.get(sid, ([], []))), status_text(self.t, lv, now) if busy else "") if x)[:4000],
                    can_stop=bool(busy))       # Esc does not stop a background workflow
 
     def watch_agents(self, sid, ln):
@@ -2072,10 +2120,10 @@ class Hub(Groups):
             return self.say(topic, text, silent=not self.group_of(topic) and sound != "all")
         report, question, asks = questions.split(text)
         if report:
-            self.say(topic, report, silent=True)
+            self.say(topic, report, silent=True, of=str(entry.get("uuid")))
         f = ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4000:]}
         guess = questions.ask(f["text"], None, None, True) if asks else None               # with buttons at once: every later change is an edit
-        self.say(topic, question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], exact=asks,
+        self.say(topic, question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], of=f["id"], exact=asks,
                  buttons=self.digest_keys(f["id"], guess["yes"]) if guess else None)
         f["keys"] = guess["yes"] or "-" if guess else None
 
@@ -3349,6 +3397,7 @@ class Hub(Groups):
             sid, ln = self.by_topic(topic)
             if not sid:
                 return self.say(None, self.t("⚠️ While I was preparing the message, the session was disconnected. The message is not delivered."))
+            ln["wrote"] = time.time()
             context = "" if text.startswith("/") else self.context(m)
             if ln["ask"]:
                 try:
@@ -4092,6 +4141,8 @@ class Hub(Groups):
                     if ln["queue"] and not self.group_of(ln["topic"]):       # a turn can take hours: do not wait for its end
                         self.push_again(sid, ln)
                     continue
+                if self.ban > time.time() and time.time() - (ln.get("wrote") or 0) < 7200 and ln["topic"] > 0:
+                    self.draft(sid, ln)      # where he has written lately he sees the answer at least like this
                 waiting = r.get("status") == "waiting"
                 if waiting and self.group_of(ln["topic"]):
                     self.log("group session waits", sid[:8], r.get("waitingFor"))

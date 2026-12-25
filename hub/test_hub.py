@@ -579,7 +579,7 @@ class T(unittest.TestCase):
             h.later(("msg", 1, 100 + i), "editMessageText", chat_id=1, message_id=100 + i, text="z")
         for _ in range(200):
             h.flush()
-        self.assertEqual(count(), {"sendMessageDraft": 24, "editMessageText": 12})
+        self.assertEqual(count(), {"sendMessageDraft": hub.A_MINUTE["draft"], "editMessageText": hub.A_MINUTE["edit"]})
         self.assertEqual({p["text"] for m, p in self.calls if m == "editMessageText"}, {"z"})       # the summaries come last
         h.say(7, "an answer")
         h.flush()
@@ -587,7 +587,7 @@ class T(unittest.TestCase):
         h.made = [(at - 61, *x) for at, *x in h.made]
         for _ in range(200):
             h.flush()
-        self.assertEqual(count()["editMessageText"], 24)
+        self.assertEqual(count()["editMessageText"], 2 * hub.A_MINUTE["edit"])
 
     def test_flood_limit(self):
         import time
@@ -626,6 +626,42 @@ class T(unittest.TestCase):
         self.assertNotIn(first, h.box)
         self.assertIn("**📋 Waiting for your answer: 2**", h.page())
         self.assertLess(sum(m.startswith("editMessage") for m, _ in self.calls), 6)         # it does not try again and again
+
+    def test_long_ban(self):
+        """During the ban the status line shows the last answer. After it the last answers come first, the rest is folded."""
+        names = tuple("session-%d" % i for i in range(6))
+        h = self.digest_hub(names, lang="ru")
+        net, sent = self.net, lambda: [v[2] for v in h.box.values()]
+        self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 5000}, "description": "Too Many Requests"} if hub.kind_of(m) in ("send", "edit") else net(m, p)
+        h.st["links"]["session-3"]["wrote"] = hub.time.time()
+        for i, name in enumerate(names):
+            for k in range(7):
+                h.say(1000 + i, "note %d-%d <details>" % (i, k), silent=True)
+            h.show_answer(h.st["links"][name], "Old answer %d" % i, {"uuid": "old-%d" % i, "timestamp": hub.stamp()})
+            h.show_answer(h.st["links"][name], "Report %d. " % i * 90 + "\n\n**Shall I go on with %d?**" % i, {"uuid": "new-%d" % i, "timestamp": hub.stamp()})
+        h.settle()
+        self.assertEqual((sent(), len([m for m, _ in self.calls if m == "sendRichMessage"])), ([], 1))         # one attempt is enough
+        h.draft("session-3", h.st["links"]["session-3"])
+        h.settle()
+        shown = [p["text"] for m, p in self.calls if m == "sendMessageDraft"][-1]
+        self.assertIn("Telegram не принимает сообщения от бота до", shown)
+        self.assertIn("Report 3.", shown)
+        self.assertTrue(shown.rstrip().endswith("Shall I go on with 3?"))
+        everything = [x["md"] for x in h.st["outbox"]]
+        self.net, h.flood, h.ban = net, {}, 1
+        h.settle()
+        first = sent()
+        self.assertTrue(first[0].startswith("Report 3."))    # where he has written
+        self.assertEqual(first[1], "**Shall I go on with 3?**")
+        self.assertEqual(len(first), 12)                     # two messages of every session, the folded ones wait
+        self.assertEqual({p["disable_notification"] for m, p in self.calls[-20:] if m == "sendRichMessage"}, {True})
+        for x in h.st["outbox"]:
+            x["at"] = 0
+        h.settle()
+        folded = [x for x in sent() if x.startswith("<details><summary>🕓 Пока Telegram")]
+        self.assertEqual(len(folded), 6)
+        for text in everything:              # nothing is lost
+            self.assertIn(text.replace("<details>", "").strip(), "\n".join(sent()))
 
     def test_button_before_the_judgement(self):
         h = self.digest_hub(("alpha",))

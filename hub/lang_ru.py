@@ -527,6 +527,10 @@ TEXTS = {
     "…and %d more. They come up when you have answered these.": "…и ещё %d. Появятся здесь, когда ответишь на эти.",
     "↩️ Take back: %s": "↩️ Вернуть: %s",
     "✅ Answered: %d": "✅ Отвечено: %d",
+    "🕓 While Telegram took no messages from the bot: %d": "🕓 Пока Telegram не принимал сообщения от бота: %d",
+    "⏳ Telegram takes no messages from the bot until %s. The sessions work, nothing is lost.":
+        "⏳ Telegram не принимает сообщения от бота до %s. Сессии работают, ничего не потеряно.",
+    "The last answer:": "Последний ответ:",
     "✅ As you advise": "✅ Как советуешь",
     "➕ It is a new task": "➕ Это новая задача",
     "⬇️ Send the list again": "⬇️ Прислать список заново",
