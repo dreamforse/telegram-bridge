@@ -1183,6 +1183,11 @@ class T(unittest.TestCase):
                            (report + "\n\n> Dear Bob, when will you pay?", False), (report + "\n\n| a? | b |\n|---|---|\n| 1 | 2 |", False),
                            ("Shall I start?\n\n" + report, True), (report + "\n\n<details><summary>x</summary>\n\nWhy?\n\n</details>", True)):
             self.assertEqual(questions.split(text), ("", text, asks))
+        for tail in ("**Осталось за вами:**\n1. Оплатить счёт.", "Без вашего «да» не отправляю.", "От вас по-прежнему главное: счёт.", "Мои три вопроса к вам в силе.", "Please confirm the date.",
+                     "After the call tell me the date."):
+            self.assertEqual(questions.split(report + "\n\n" + tail), (report, tail, True))
+        for tail in ("Отправил от вашего имени.", "I told him about your decisions list.", "Решили вчера, всё за вчера сделано."):
+            self.assertEqual(questions.split(report + "\n\n" + tail)[2], False, tail)
         code = report + "\n\n```\na\n\nb?\n```\n\nShall I?"
         self.assertEqual(questions.split(code)[1], "Shall I?")
 
@@ -1245,6 +1250,22 @@ class T(unittest.TestCase):
         h.final("alpha", "The report. " * 90 + "\n\nShall I?", "Shall I?")
         x = h.item(1)
         self.assertLessEqual(x["num"], h.box[x["msg"]][0])               # never a later message
+
+    def test_number_that_is_known_later(self):
+        h = self.digest_hub(("alpha", "beta"))
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        h.final("beta", "The logo is ready in red and in blue, both files are there.", "Choose the logo: red or blue")         # nothing shows that it asks
+        self.assertIsNone(h.item(2)["num"])
+        self.assertIn("(https://t.me/bot/1001)", h.page())
+        h.final("alpha", "Shall I stop then?", "Shall I stop then?")
+        h.turn()
+        self.assertEqual(h.item(2)["num"], h.box[h.item(2)["msg"]][0])           # the same difference before and after it
+        self.assertIn("post=%d&thread=1001" % h.item(2)["num"], h.page())
+        h.final("beta", "The second logo is ready too.", "Choose the second logo")
+        h.foreign = [2]                      # somebody writes to the owner in between
+        h.final("alpha", "Which color for the page?", "Which color for the page?")
+        h.turn()
+        self.assertIsNone(h.digest_open(1001)[-1]["num"])
 
     def test_answer_with_a_button(self):
         h = self.digest_hub()

@@ -1301,6 +1301,9 @@ class Hub(Groups):
         topic, d = x["topic"], self.st["asks"]
         if topic and not self.group_of(topic):       # a reply goes to the session of the message, wherever it is written
             self.st["msgs"] = dict(list(self.st["msgs"].items())[-1500:], **{str(msg): topic})
+        if number:
+            s = d["shift"]
+            d["shift"] = [number - msg, s[1] if s and s[0] == number - msg else msg, msg]
         if x.get("list"):
             d["list"] = msg
             self.later(("pin", topic), "pinChatMessage", chat_id=self.owner, message_id=msg, disable_notification=True)
@@ -2005,8 +2008,8 @@ class Hub(Groups):
     def digest_init(self):
         old, d = self.st.pop("digest", None) or {}, self.st.setdefault("asks", {})             # digest: the list of an earlier version
         # items: see digest_add(); mail: answers on their way; plans {id: answers to be confirmed}; going {id: plans whose answers are on their
-        # way}; list: the message with the list, sum and at: what stands there and since when; last: the last number
-        for key, val in (("topic", old.get("topic")), ("name", old.get("name")), ("list", None), ("sum", None), ("at", 0), ("last", 0), ("items", []),
+        # way}; list: the message with the list, sum and at: what stands there and since when; last: the last number; shift: see digest_numbers()
+        for key, val in (("topic", old.get("topic")), ("name", old.get("name")), ("list", None), ("sum", None), ("at", 0), ("last", 0), ("shift", None), ("items", []),
                          ("mail", []), ("plans", {}), ("going", {}), ("woken", {})):
             d.setdefault(key, val)
 
@@ -2046,6 +2049,7 @@ class Hub(Groups):
             return
         with self.lock:
             now, d = time.time(), self.st["asks"]
+            self.digest_numbers()
             for sid, ln in list(self.st["links"].items()):
                 if ln["topic"] > 0:
                     self.digest_judge(sid, ln, self.sessions.get(sid) or {}, now)
@@ -2060,6 +2064,14 @@ class Hub(Groups):
             self.digest_show(now)
             self.save()
 
+    def digest_numbers(self):
+        """The exact numbers of questions that were sent without one, because nothing in their words showed that they ask. shift: how far the
+        numbers of the owner's account are ahead, from which to which message. It only grows, so between two equal measurements it is known."""
+        s = self.st["asks"]["shift"]
+        for x in self.digest_open() if s else []:
+            if x["msg"] and not x["num"] and s[1] <= x["msg"] <= s[2]:
+                x["num"] = x["msg"] + s[0]
+
     def digest_judge(self, sid, ln, row, now):
         """Does this session wait for the owner? A window with buttons, or a last answer after which Claude Code calls the session blocked."""
         waiting = row.get("status") == "waiting"
@@ -2068,7 +2080,7 @@ class Hub(Groups):
         if w and w.get("msg"):
             what = w["qs"][w["i"]].get("question") if w.get("qs") else self.t("It asks for a permission.")
             x = self.digest_item(key) or self.digest_add(ln, {"id": key, "at": now, "needs": what, "words": what, "note": "", "yes": None, "hot": False})
-            x.update(state="open", msg=w["msg"], num=w.get("num"), words=questions.flat(what)[:600])         # the next question of the window
+            x.update(state="open", msg=w["msg"], num=w.get("num") or (x["num"] if x.get("msg") == w["msg"] else None), words=questions.flat(what)[:600])         # the next question of the window
         for x in self.digest_open(ln["topic"]):
             if x["id"].startswith("w:") and x["id"] != key:
                 self.digest_close(x)
