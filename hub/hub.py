@@ -54,7 +54,9 @@ STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 SYNC_S = 3
-PACE_S, DRAFT_S = 0.4, 1.0      # between two calls of sender() and between two status lines: Telegram slows down a chat that gets too many
+PACE_S = 0.35             # between two calls of sender()
+A_MINUTE = {"send": 40, "edit": 12, "draft": 24, "other": 40}      # calls of each kind to one chat. Too many edits cost a ban of three hours
+CARD_S = 300              # the pinned summary of a session is not brought up to date more often
 OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
@@ -418,6 +420,12 @@ def agents_text(t, flows, solo, now=None):
     if solo:
         out += [t("🤖 Agents")] + [line(a) for a in solo[:5]]
     return "\n".join(out)
+
+
+def kind_of(method):
+    """Telegram counts these separately."""
+    return "edit" if method.startswith("editMessage") else "draft" if method in ("sendMessageDraft", "sendChatAction") else (
+        "other" if re.search("ForumTopic|^(?:delete|pin|get|set|answer)", method) else "send")
 
 
 def is_busy(s):
@@ -844,13 +852,14 @@ class Hub(Groups):
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
         self.calls = {}         # key -> (method, params, done, attempts, time of the next one): the latest call wins
-        self.flood = {}         # chat -> time before which Telegram accepts nothing
+        self.flood = {}         # (chat, kind of call) -> time before which Telegram accepts no such call
+        self.made, self.a_minute = [], dict(A_MINUTE)            # made: [(time, chat, kind)] of the last minute, see may_call()
         self.down = False       # the last call did not reach Telegram
         self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
         self.saved, self.clean_at = None, 0
         self.got_at = 0         # when the last private message of the owner came
         self.texts = {}         # message id -> its text, to tell a real edit from a changed preview
-        self.drafts, self.drafted = {}, 0       # draft id -> topic; when the last one was sent
+        self.drafts = {}        # draft id -> topic
         self.topics_at, self.topic_pause = 0, 0          # no automatic topics before this time
         self.topic_error, self.topic_lost, self.topic_told = "", False, False        # why there is no topic; it may pass by itself
         self.st, damaged = self.load()
@@ -986,10 +995,10 @@ class Hub(Groups):
 
     def api(self, method, _read=40, _files=None, **params):
         """One call, no waiting: during a flood limit of the chat it fails at once."""
-        chat, rich = params.get("chat_id"), params.get("rich_message") or {}
+        chat, rich, spot = params.get("chat_id"), params.get("rich_message") or {}, (params.get("chat_id"), kind_of(method))
         if "markdown" in rich:
             params["rich_message"] = dict(rich, markdown=no_buttons(rich["markdown"]))
-        if chat and self.flood.get(chat, 0) > time.time():
+        if chat and self.flood.get(spot, 0) > time.time():
             return {"ok": False, "error_code": 429, "description": "flood limit"}
         url = "https://api.telegram.org/bot%s/%s" % (self.env["TELEGRAM_BOT_TOKEN"], method)
         proxies = {"https": self.env["TELEGRAM_PROXY"]} if self.env.get("TELEGRAM_PROXY") else None
@@ -1001,7 +1010,9 @@ class Hub(Groups):
         code = r.get("error_code")
         self.down = not r.get("ok") and (code is None or code >= 500 or code == 401)
         if code == 429 and chat:
-            self.flood[chat] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
+            self.flood[spot] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
+        if chat:
+            self.made = [x for x in self.made if x[0] > time.time() - 60] + [(time.time(), *spot)]
         if not r.get("ok") and method != "getUpdates" and not unchanged(r):
             self.log("tg", method, r.get("description"))
         return r
@@ -1022,7 +1033,7 @@ class Hub(Groups):
         """api() for what the owner has asked for: waits for the end of a short flood limit. Never under the lock."""
         for _ in range(3):
             r = self.api(method, **params)
-            wait = self.flood.get(params.get("chat_id"), 0) - time.time()
+            wait = self.flood.get((params.get("chat_id"), kind_of(method)), 0) - time.time()
             if r.get("error_code") != 429 or wait > 60:
                 break
             time.sleep(max(0, wait))
@@ -1213,21 +1224,24 @@ class Hub(Groups):
         self.later(("msg", chat, msg), "editMessageText", chat_id=chat, message_id=msg,
                    rich_message={"markdown": redact(text)}, **({"reply_markup": {"inline_keyboard": kb}} if kb else {}))
 
+    def may_call(self, method, chat, room=0):
+        """Telegram limits every kind of call for itself: when it takes no edits, new messages still arrive. room: calls that are kept for others."""
+        spot, now = (chat, kind_of(method)), time.time()
+        return self.flood.get(spot, 0) <= now and sum(x[1:] == spot and x[0] > now - 60 for x in self.made) < self.a_minute[spot[1]] - room
+
     def flush(self):
         """Send one message or make one delayed call. False: nothing can be sent now."""
         now, held = time.time(), set()
-        free = lambda to: self.flood.get(to.get("chat_id"), 0) <= now
         for x in list(self.st["outbox"]):
-            if x.get("void") or x["topic"] not in held and x.get("at", 0) <= now and free(x["to"]):
+            if x.get("void") or x["topic"] not in held and x.get("at", 0) <= now and self.may_call("sendRichMessage", x["to"].get("chat_id")):
                 self.send_item(x)
                 return True
             if x.get("at", 0) > now:
                 held.add(x["topic"])         # the order inside a topic stays, the other topics do not wait
-        key, call = next(((k, c) for k, c in list(self.calls.items()) if c[4] <= now and free(c[1]) and (
-            k[0] != "draft" or now - self.drafted >= DRAFT_S)), (None, None))
+        key, call = next(((k, c) for k, c in sorted(self.calls.items(), key=lambda i: i[0][0] == "card") if c[4] <= now and self.may_call(
+            c[0], c[1].get("chat_id"), room=6 if k[0] == "card" else 0)), (None, None))         # the summaries take what the others leave
         if not call:
             return False
-        self.drafted = now if key[0] == "draft" else self.drafted
         r = self.api(call[0], **call[1])
         if (r.get("ok") or unchanged(r)) and call[2]:
             call[2](r)
@@ -1586,13 +1600,15 @@ class Hub(Groups):
         lv = self.live.setdefault(sid, new_live())
         if not new and not ln["card"] and ln["topic"] < 0:
             return
-        if not new and time.time() - lv.get("card_at", 0) < 30:
+        if not new and time.time() - lv.get("card_at", 0) < CARD_S:
             return
-        text, old = self.card_text(sid, ln), lv.get("card")
-        lv["card"], lv["card_at"] = text, time.time()
+        text = self.card_text(sid, ln)
+        there, old = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12], ln.get("card_sum")
+        ln["card_sum"], lv["card_at"] = there, time.time()
         if ln["card"] and not new:
-            if text != old:
-                self.edit(self.where(ln["topic"])["chat_id"], ln["card"], text)
+            if there != old:
+                self.later(("card", ln["topic"]), "editMessageText", chat_id=self.where(ln["topic"])["chat_id"], message_id=ln["card"],
+                           rich_message={"markdown": redact(text)})
         elif new or not any(x.get("card") and x["topic"] == ln["topic"] for x in list(self.st["outbox"])):
             self.say(ln["topic"], text, silent=True, card=True)
 
@@ -2057,8 +2073,11 @@ class Hub(Groups):
         report, question, asks = questions.split(text)
         if report:
             self.say(topic, report, silent=True)
-        ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4000:]}
-        self.say(topic, question, silent=sound != "all" and not (sound == "need" and asks), final=ln["final"]["id"], exact=asks)
+        f = ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4000:]}
+        guess = questions.ask(f["text"], None, None, True) if asks else None               # with buttons at once: every later change is an edit
+        self.say(topic, question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], exact=asks,
+                 buttons=self.digest_keys(f["id"], guess["yes"]) if guess else None)
+        f["keys"] = guess["yes"] or "-" if guess else None
 
     def digest_watch(self):
         """After every pass of sync(): new questions, closed windows, the list."""
@@ -2112,7 +2131,7 @@ class Hub(Groups):
         if again and not whole and any(not x["id"].startswith("w:") for x in self.digest_open(ln["topic"])):
             return                           # only a reminder: the question itself stays in the list
         if new and not questions.alike(ln.get("dropped"), new["needs"]):     # dropped: the owner has removed this question
-            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], **new}, whole)
+            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], "keys": f.get("keys"), **new}, whole)
 
     def digest_add(self, ln, new, whole=False):
         """A new question: {id, at, msg, num: its message, needs: the question as Claude Code gives it, words: as the session asks it, note: the
@@ -2142,6 +2161,12 @@ class Hub(Groups):
             if x["at"] <= at + 2 and not x["id"].startswith("w:"):
                 self.digest_close(x)
 
+    def digest_keys(self, key, yes):
+        """The buttons of an open question."""
+        yes = {"advice": self.t("✅ As you advise"), "yes": self.t("✅ Yes"), "done": self.t("✅ Done")}.get(yes)
+        return [([{"text": yes, "callback_data": "dg:yes:" + key, "style": "success"}] if yes else []) + [
+            {"text": self.t("🕓 Later"), "callback_data": "dg:late:" + key}, {"text": self.t("🗑 Remove"), "callback_data": "dg:drop:" + key}]]
+
     def digest_buttons(self, x):
         """The buttons under the message in which the session asks."""
         if x["id"].startswith("w:") or not x["msg"]:
@@ -2160,8 +2185,10 @@ class Hub(Groups):
         elif x.get("menu"):
             rows = [[key(self.t("Tomorrow"), "in1"), key(self.t("In 3 days"), "in3"), key(self.t("In a week"), "in7")], [key(self.t("◀️ Back"), "back")]]
         else:
-            yes = {"advice": self.t("✅ As you advise"), "yes": self.t("✅ Yes"), "done": self.t("✅ Done")}.get(x["yes"])
-            rows = [([key(yes, "yes", style="success")] if yes else []) + [key(self.t("🕓 Later"), "late"), key(self.t("🗑 Remove"), "drop")]]
+            if x.pop("keys", None) == (x["yes"] or "-"):
+                return                       # they stand there since it was sent
+            rows = self.digest_keys(x["id"], x["yes"])
+        x["keys"] = None
         self.later(("keys", x["msg"]), "editMessageReplyMarkup", chat_id=self.owner, message_id=x["msg"], reply_markup={"inline_keyboard": rows})
 
     def digest_topic(self):
@@ -2245,8 +2272,13 @@ class Hub(Groups):
     def digest_show(self, now):
         """Bring the list up to date in its place."""
         d = self.st["asks"]
-        if not d["topic"] or not self.username or any(x.get("list") for x in self.st["outbox"]) or now - d["at"] < 6 and d["list"]:
+        if not d["topic"] or not self.username or any(x.get("list") for x in self.st["outbox"]) or now - d["at"] < 15 and d["list"]:
             return
+        if d["list"] and self.flood.get((self.owner, "edit"), 0) > now + 60:           # no edits for a long time: a new one takes its place
+            if now - d["at"] < 600:
+                return
+            self.later(("old", d["list"]), "deleteMessage", chat_id=self.owner, message_id=d["list"])
+            d.update(list=None, sum=None)
         text = self.digest_page()
         now_there = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
         if now_there == d["sum"]:
@@ -2349,6 +2381,12 @@ class Hub(Groups):
             return self.digest_plan(what, key, msg)
         with self.lock:
             x = self.digest_item(key)
+            early = next((ln for ln in self.st["links"].values() if (ln.get("final") or {}).get("id") == key), None) if not x else None
+            if early and early["final"]["msg"]:          # pressed before Claude Code has said that it waits, or it does not wait
+                f = early["final"]
+                guess = questions.ask(f.pop("text", "") or "?", None, None, True) or {"needs": "?", "words": "?", "note": "", "yes": None, "hot": False}
+                x = self.digest_add(early, {"id": key, "at": f["at"], "msg": f["msg"], "num": f["num"], **{k: guess[k] for k in ("needs", "words", "note", "hot")},
+                                            "yes": guess["yes"] or ("yes" if what == "yes" else None)})
             if not x:                        # answered long ago
                 return self.later(("keys", msg), "editMessageReplyMarkup", chat_id=self.owner, message_id=msg, reply_markup={"inline_keyboard": []})
             ln, mine = self.by_topic(x["topic"])[1] or {}, x["state"] == "open"
@@ -3707,7 +3745,7 @@ class Hub(Groups):
         if act == "linkall":
             for sid, _ in self.offered():
                 if sid not in self.st["links"] and not self.adopt(sid, silent=True):
-                    wait = self.flood.get(self.owner, 0) - time.time()
+                    wait = self.flood.get((self.owner, "other"), 0) - time.time()
                     if wait <= 0:
                         return self.say(None, self.no_topic())
                     time.sleep(wait)         # many new topics at once: Telegram asks to slow down

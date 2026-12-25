@@ -572,35 +572,71 @@ class T(unittest.TestCase):
 
     def test_status_lines_keep_their_pace(self):
         h = self.real_hub()
-        for i in range(5):
+        count = lambda: {m: sum(x == m for x, _ in self.calls) for m, _ in self.calls}
+        for i in range(60):
             h.later(("draft", i), "sendMessageDraft", chat_id=1, draft_id=i, text="x")
-        h.later(("msg", 1, 5), "editMessageText", chat_id=1, message_id=5, text="y")
-        for _ in range(6):
+            h.later(("card", i), "editMessageText", chat_id=1, message_id=i, text="y")
+            h.later(("msg", 1, 100 + i), "editMessageText", chat_id=1, message_id=100 + i, text="z")
+        for _ in range(200):
             h.flush()
-        self.assertEqual([m for m, _ in self.calls], ["sendMessageDraft", "editMessageText"])       # the others wait, an edit does not
-        h.drafted -= 2
+        self.assertEqual(count(), {"sendMessageDraft": 24, "editMessageText": 12})
+        self.assertEqual({p["text"] for m, p in self.calls if m == "editMessageText"}, {"z"})       # the summaries come last
+        h.say(7, "an answer")
         h.flush()
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(count()["sendRichMessage"], 1)      # a message does not wait for them
+        h.made = [(at - 61, *x) for at, *x in h.made]
+        for _ in range(200):
+            h.flush()
+        self.assertEqual(count()["editMessageText"], 24)
 
     def test_flood_limit(self):
         import time
         h = self.real_hub()
         h.st["places"]["-1"] = {"chat": -100}
-        self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 60}} if p["chat_id"] == 1 else {}
+        self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 60}} if p["chat_id"] == 1 and m != "editMessageText" else {}
         t = time.time()
         h.say(7, "one"), h.say(7, "two"), h.say(-1, "group")
         h.later(("draft", 7), "sendMessageDraft", chat_id=1)
         while h.flush():
             pass
-        self.assertEqual([p["chat_id"] for _, p in self.calls], [1, -100])       # the other chat is not delayed
-        self.assertFalse(h.api("editMessageText", chat_id=1)["ok"])
-        self.assertEqual((len(self.calls), len(h.st["outbox"])), (2, 2))
-        self.assertLess(time.time() - t, 5)
-        self.assertGreater(h.flood[1] - t, 60)
+        self.assertEqual([(m, p["chat_id"]) for m, p in self.calls], [("sendRichMessage", 1), ("sendRichMessage", -100), ("sendMessageDraft", 1)])      # neither the other chat waits
+        self.assertTrue(h.api("editMessageText", chat_id=1)["ok"])                          # nor another kind of call
+        self.assertFalse(h.api("sendMessage", chat_id=1)["ok"])
+        self.assertEqual((len(self.calls), len(h.st["outbox"])), (4, 2))
+        self.assertGreater(h.flood[1, "send"] - t, 60)
         self.net, h.flood = lambda m, p: {}, {}
         while h.flush():
             pass
-        self.assertEqual([p["rich_message"]["markdown"] for _, p in self.calls[2:4]], ["one", "two"])
+        self.assertEqual([p["rich_message"]["markdown"] for m, p in self.calls[4:] if m == "sendRichMessage"], ["one", "two"])
+
+    def test_messages_arrive_while_edits_are_forbidden(self):
+        """Telegram has forbidden edits for three hours, and the hub kept silent altogether."""
+        h, net = self.digest_hub(("alpha", "beta")), None
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        first, net = h.st["asks"]["list"], self.net
+        self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 11900}, "description": "Too Many Requests"} if m.startswith("editMessage") else net(m, p)
+        h.final("beta", "The report. " * 90 + "\n\nShall I stop? I recommend yes.", "Shall I stop?")
+        msg = h.item(2)["msg"]
+        self.assertEqual(h.box[msg][2], "Shall I stop? I recommend yes.")
+        self.assertEqual([b["text"] for b in h.box[msg][3][0]], ["✅ As you advise", "🕓 Later", "🗑 Remove"])       # they came with the message
+        h.st["asks"]["at"] -= 700
+        h.digest_watch()
+        h.settle()
+        self.assertNotEqual(h.st["asks"]["list"], first)     # a new list in the place of the one that cannot be changed
+        self.assertNotIn(first, h.box)
+        self.assertIn("**📋 Waiting for your answer: 2**", h.page())
+        self.assertLess(sum(m.startswith("editMessage") for m, _ in self.calls), 6)         # it does not try again and again
+
+    def test_button_before_the_judgement(self):
+        h = self.digest_hub(("alpha",))
+        h.show_answer(h.st["links"]["alpha"], "Shall I start?", {"uuid": "u-1", "timestamp": hub.stamp()})
+        h.settle()
+        msg = max(h.box)
+        h.press("dg:yes:u-1", msg)
+        self.assertEqual((h.item(1)["state"], [b["text"] for b in h.box[msg][3][0]]), ("sent", ["↩️ Take back: Yes."]))
+        h.st["asks"]["mail"][0]["after"] -= 20
+        h.turn()
+        self.assertEqual(h.got, [("alpha", "Yes.")])
 
     def test_plain_text_fallback(self):
         h = self.real_hub("HUB_LAYOUT=single\n")
@@ -1131,6 +1167,7 @@ class T(unittest.TestCase):
         h = self.owner_hub("HUB_LANG=%s\n" % lang)
         h.st["links"].clear()
         h.username, h.box, h.count, h.topics, h.foreign, h.got = "bot", {}, {"bot": 5000, "owner": 700000}, {600}, [], []
+        h.a_minute = dict.fromkeys(h.a_minute, 10 ** 6)
         h.st["asks"].update(topic=600, name="Digest")
         h.jobs, h.rows, h.sessions = {}, {}, {}
         for i, name in enumerate(names):
