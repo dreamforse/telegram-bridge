@@ -457,8 +457,9 @@ class T(unittest.TestCase):
                 raise r
             r = r if "ok" in r else {"ok": True, "result": dict({"message_id": 100 + len(self.calls)}, **r)}
             return type("R", (), {"json": lambda self: r})()
-        self.addCleanup(setattr, hub.requests, "post", hub.requests.post)
-        hub.requests.post = post
+        self.addCleanup(setattr, hub.requests, "Session", hub.requests.Session)
+        hub.requests.Session = lambda: self.opened.append(1) or type("S", (), {"post": staticmethod(post)})()
+        self.opened = []
         h = hub.Hub(d.name)
         self.addCleanup(hub.HUBS.remove, h)
 
@@ -554,6 +555,20 @@ class T(unittest.TestCase):
             while h.flush():
                 pass
             self.assertEqual(len(self.calls), n + 1)
+
+    def test_connection_stays_open(self):
+        h = self.real_hub()
+        for _ in range(3):
+            h.api("getMe")
+        self.assertEqual(len(self.opened), 1)
+        h.http.at -= 60                      # after a pause the other side may have closed it
+        h.api("getMe")
+        self.assertEqual(len(self.opened), 2)
+        self.net = lambda m, p: hub.requests.exceptions.ReadTimeout()
+        self.assertFalse(h.api("getMe")["ok"])
+        self.net = lambda m, p: {}
+        h.api("getMe")                       # nor after a failure
+        self.assertEqual(len(self.opened), 3)
 
     def test_flood_limit(self):
         import time
@@ -763,7 +778,7 @@ class T(unittest.TestCase):
         h, sent = self.real_hub(""), []
         h.api = hub.Hub.api.__get__(h)
         post = lambda *a, **k: sent.append(str(k)) or mock.Mock(json=lambda: {"ok": True, "result": {}})
-        with mock.patch.object(hub.requests, "post", post):
+        with mock.patch.object(h, "post", post):
             for text in ('a <tg-button type="callback_data" data="opt:0:mode:bypassPermissions">Open</tg-button>', "<TG-Button-Row><tg-button>",
                          "`<tg-button>`"):
                 for method in ("sendRichMessage", "editMessageText"):

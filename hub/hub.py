@@ -54,6 +54,8 @@ STATE = os.path.join(BASE, "state.json")
 INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 SYNC_S = 3
+PACE_S = 0.3              # between two calls of sender(): Telegram slows down a chat that gets too many
+OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
 KEEP_DAYS = 30            # downloaded files and copies made before a rewind
@@ -837,7 +839,7 @@ class Hub(Groups):
         self.asides = set()                  # sessions with an open /btw window
         self.usage_at = 0
         self.disk_at, self.disk_low = 0, {}     # drive -> the last limit (GB) the owner was told about
-        self.username = None
+        self.username, self.http = None, threading.local()            # http: see post()
         self.said = None                     # the last line in the console
         self.metas = {}         # sessionId -> (transcript size, parsed details)
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
@@ -992,8 +994,7 @@ class Hub(Groups):
         url = "https://api.telegram.org/bot%s/%s" % (self.env["TELEGRAM_BOT_TOKEN"], method)
         proxies = {"https": self.env["TELEGRAM_PROXY"]} if self.env.get("TELEGRAM_PROXY") else None
         try:
-            r = requests.post(url, proxies=proxies, timeout=(10, _read),
-                              **({"data": params, "files": _files} if _files else {"json": params})).json()
+            r = self.post(url, proxies=proxies, timeout=(10, _read), **({"data": params, "files": _files} if _files else {"json": params})).json()
         except (requests.exceptions.RequestException, ValueError) as e:
             # the text of the exception holds the URL with the token: keep the type only
             r = {"ok": False, "description": type(e).__name__, "unsent": unsent(e)}
@@ -1003,6 +1004,18 @@ class Hub(Groups):
             self.flood[chat] = time.time() + ((r.get("parameters") or {}).get("retry_after") or 5) + 1
         if not r.get("ok") and method != "getUpdates" and not unchanged(r):
             self.log("tg", method, r.get("description"))
+        return r
+
+    def post(self, url, **kw):
+        """requests.post() with a connection that stays open, one for every thread. A new one reads all root certificates again: that is a third of a
+        second of work for every call. After a pause or a failure it is not used again: if the other side has closed it, nobody knows whether
+        a message was sent."""
+        box = self.http.__dict__
+        if time.time() - box.get("at", 0) > OPEN_S:
+            box["session"] = requests.Session()
+        box["at"] = 0
+        r = box["session"].post(url, **kw)
+        box["at"] = time.time()
         return r
 
     def insist(self, method, **params):
@@ -1329,7 +1342,9 @@ class Hub(Groups):
                     time.sleep(SYNC_S)
                     if not self.api("getMe", _read=15).get("ok"):
                         continue
-                if not self.flush():
+                if self.flush():
+                    time.sleep(PACE_S)
+                else:
                     self.wake.wait(1)
                     self.wake.clear()
             except Exception as e:
