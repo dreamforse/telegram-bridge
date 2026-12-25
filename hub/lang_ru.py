@@ -448,8 +448,14 @@ TEXTS = {
         "⚠️ Пока я готовил сообщение, сессию отвязали. Сообщение не передано.",
     "❓ The session has an open question. Answer it first, then repeat the command: I have not sent it now.":
         "❓ В сессии открыт вопрос. Сначала ответь на него, потом повтори команду: сейчас я её не передал.",
-    "I am sending the message now. The new settings will apply later: they need a restart of the session, and it is busy.":
-        "Сообщение передаю сейчас. Новые настройки применю позже: для них сессию надо перезапустить, а в ней идёт работа.",
+    "when the session is free: it has to be restarted for this, and there is work running in it":
+        "когда сессия освободится: для этого её надо перезапустить, а в ней идёт работа",
+    "✖️ Do not change it": "✖️ Не менять",
+    "✖️ Not changed: %s. The settings are the same as before.": "✖️ Не меняю: %s. Настройки остались прежними.",
+    "I am sending the message now. One thing still waits, you have chosen it before: **%s**. It needs a restart of the session, and there is work "
+    "running in it. I will do it when the session is free.":
+        "Сообщение передаю сейчас. Ещё ждёт настройка, которую ты выбрал раньше: **%s**. Для неё сессию надо перезапустить, а в ней идёт "
+        "работа. Применю, когда сессия освободится.",
     "🕓 Could not deliver it now, I will try again myself.": "🕓 Сейчас передать не вышло, повторю сам.",
     "\n\nThe message is not delivered, send it again.": "\n\nСообщение не передано, отправь его ещё раз.",
     "⚠️ The session has started, but it is not in the list. When it appears, connect it with %s.":

@@ -3208,9 +3208,27 @@ class Hub(Groups):
             self.save()
         warn = self.t("\n\n⚠️ The session will run any command without asking. To go back: /bypass off") \
             if val == "bypassPermissions" else ""
+        sid = self.by_topic(topic)[0] if ln else None
+        later = ln and (is_busy(self.sessions.get(sid)) or self.background_tasks(sid))
         return self.say(topic, "%s: **%s** — %s.%s" % (
-            self.t(TITLE[key]), val, self.t("for new sessions") if not ln else self.t("from the next message") if self.single else
-            self.t("from the next message in this topic"), warn))
+            self.t(TITLE[key]), val, self.t("for new sessions") if not ln else self.t("when the session is free: it has to be restarted for this, and there "
+                                                                                      "is work running in it") if later else
+            self.t("from the next message") if self.single else self.t("from the next message in this topic"), warn))
+
+    def opts_text(self, ln):
+        """The settings that wait: "Context size: 1m, Model: opus"."""
+        return ", ".join("Ultracode: %s" % v if k == "ultra" else "%s: %s" % (self.t(TITLE[k]), v) for k, v in ln["opts"].items())
+
+    def drop_opts(self, topic, msg):
+        """The owner does not want the settings that wait."""
+        with self.lock:
+            _, ln = self.by_topic(topic)
+            if not ln or not ln["opts"]:
+                return self.say(topic if ln else None, self.t("This request is out of date."), silent=True)
+            text, ln["opts"] = self.opts_text(ln), {}
+            ln.pop("told", None)
+            self.save()
+        self.edit(self.owner, msg, self.t("✖️ Not changed: %s. The settings are the same as before.") % md(text))
 
     # ---- session control --------------------------------------------------------
     def halt(self, sid):
@@ -3494,9 +3512,11 @@ class Hub(Groups):
                                                       "sent it now."), reply_to=m["message_id"])
                     own = (m.get("reply_to_message") or {}).get("message_id") == ln["ask"]["msg"]
                     return self.answer(sid, ln, text if own else text + context)
-            if ln["opts"] and (is_busy(self.sessions.get(sid)) or self.background_tasks(sid)):
-                self.say(ln["topic"], self.t("I am sending the message now. The new settings will apply later: they need a restart of the "
-                                             "session, and it is busy."), silent=True)
+            if ln["opts"] and ln.get("told") != ln["opts"] and (is_busy(self.sessions.get(sid)) or self.background_tasks(sid)):
+                ln["told"] = dict(ln["opts"])            # once, not with every message
+                self.say(ln["topic"], self.t("I am sending the message now. One thing still waits, you have chosen it before: **%s**. It needs a restart "
+                                             "of the session, and there is work running in it. I will do it when the session is free.") % md(self.opts_text(ln)),
+                         silent=True, buttons=[[{"text": self.t("✖️ Do not change it"), "callback_data": "opt:%d:drop:" % ln["topic"]}]])
             if not self.push(sid, ln, text + context):
                 self.say(ln["topic"], self.t("🕓 Could not deliver it now, I will try again myself."), silent=True, reply_to=m["message_id"])
 
@@ -3847,6 +3867,8 @@ class Hub(Groups):
             return self.choose_sound(int(topic) or None, "" if val == "menu" else val)
         if act == "opt":
             topic, key, val = rest.split(":", 2)
+            if key == "drop":
+                return self.drop_opts(int(topic), (q.get("message") or {}).get("message_id"))
             return self.choose(int(topic) or None, key, val)
         if act == "sel" and self.single:
             return self.select(rest)

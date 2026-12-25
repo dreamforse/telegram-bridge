@@ -1508,6 +1508,33 @@ class T(unittest.TestCase):
         h.digest_mail()
         self.assertEqual((len(h.got), "SSD" in h.got[0]), (1, False))
 
+    def test_waiting_settings_are_named_once_and_can_be_dropped(self):
+        h = self.owner_hub()
+        ln = h.st["links"]["s"]
+        h.rows["s"].update(status="busy", pid=5, id="s")
+        h.refresh()
+        h.send(text="/window 1m")
+        self.assertIn("Context size: **1m** — when the session is free", h.st["outbox"][-1]["md"])
+        h.send(text="how are you", n=6)
+        box = h.st["outbox"][-1]
+        self.assertIn("you have chosen it before: **Context size: 1m**", box["md"])
+        count = h.told().count("One thing still waits")
+        h.send(text="and now", n=7)
+        self.assertEqual((h.told().count("One thing still waits"), count, len(h.got)), (1, 1, 2))
+        h.send(text="/model opus", n=8)      # something new waits: it is told again
+        h.send(text="go on", n=9)
+        self.assertIn("**Context size: 1m, Model: opus**", h.st["outbox"][-1]["md"])
+        press = lambda: h.on_callback({"from": {"id": 1}, "data": box["kb"][0][0]["callback_data"], "message": {"message_id": 9, "chat": {"id": 1}}})
+        press()
+        self.assertEqual(ln["opts"], {})
+        self.assertIn("Not changed: Context size: 1m, Model: opus", str(h.calls[("msg", 1, 9)]))
+        press()
+        self.assertIn("out of date", h.st["outbox"][-1]["md"])
+        h.rows["s"].update(status="idle", pid=None)
+        h.refresh()
+        h.send(text="/window 1m", n=10)
+        self.assertIn("from the next message", h.st["outbox"][-1]["md"])
+
     def test_question_answered_on_the_computer_is_closed_during_the_turn(self):
         import json
         h = self.owner_hub()
