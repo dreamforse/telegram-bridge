@@ -1232,6 +1232,7 @@ class T(unittest.TestCase):
                             ("Start? And pay?", None)):
             self.assertEqual(ask(needs, needs, "", True)["yes"], want, needs)
         self.assertTrue(ask("Разрешаете до 22:00?", "Разрешаете до 22:00?", "", True)["hot"])
+        self.assertEqual(ask("The decisions that I need from you are the same.\n\nThey are in a file. Shall I send both letters?", "", "", True)["words"], "Shall I send both letters?")
         for text in ("**What I need:**\n**\n- \n1. \nStart?", "?", "**?**", "- ?\n\n\n", "> a?\n\n| b? |", "```\nx?\n", "", "…?\n**"):        # lines without a word
             for needs in (None, "", "?", "**", "Start?"):
                 for waits in (True, False):

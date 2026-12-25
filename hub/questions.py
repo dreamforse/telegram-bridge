@@ -122,6 +122,9 @@ def ask(text, needs, note, waits):
     if not waits and not any(ADVICE.search(x) or ADVICE.search(y) and "?" not in y for x, y in zip(rows, rows[1:] + [""]) if "?" in x):
         return None
     needs, note = bare(needs), bare(note)
+    first = next((i for i, x in enumerate(rows) if "?" in x), 0)
+    if first and not TITLE.match(rows[0]) and not rows[0].endswith(":"):
+        rows = rows[first:]
     if rows and "?" in rows[0]:              # a paragraph can begin with something else
         rows[0] = rows[0][rows[0].index(asked(rows[0])[0]):]
     line = " ".join(x if i == len(rows) - 1 or x[-1] in ".,:;!?…" else x + (":" if i == 0 else ".") for i, x in enumerate(rows))
