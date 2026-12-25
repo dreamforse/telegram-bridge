@@ -4209,6 +4209,9 @@ class Hub(Groups):
                 if is_busy(r):
                     ln["asked"] = None
                     self.close_permission(ln)
+                    if ln["ask"] and open_questions(self.tail(sid))[0] != ln["ask"]["id"]:         # not only at the end of the turn
+                        self.close_question(ln, self.t("Closed: it was answered on the computer, or the time is over."))
+                        ln["ask"] = None
                     self.draft(sid, ln)
                     if ln["queue"] and not self.group_of(ln["topic"]):       # a turn can take hours: do not wait for its end
                         self.push_again(sid, ln)

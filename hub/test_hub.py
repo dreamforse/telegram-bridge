@@ -1508,6 +1508,22 @@ class T(unittest.TestCase):
         h.digest_mail()
         self.assertEqual((len(h.got), "SSD" in h.got[0]), (1, False))
 
+    def test_question_answered_on_the_computer_is_closed_during_the_turn(self):
+        import json
+        h = self.owner_hub()
+        path, ln = os.path.join(h.base, "t.jsonl"), h.st["links"]["s"]
+        call = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Go?"}]}}]}}
+        done = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "q1", "content": "yes"}]}}
+        h.transcript = lambda sid: path
+        ln["ask"] = {"id": "q1", "n": 1, "i": 0, "qs": [{"question": "Go?"}], "answers": [], "picked": [], "msg": 55}
+        h.rows["s"].update(status="busy", pid=5, id="s")
+        for rows, still in (([call], True), ([call, done], False)):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("".join(json.dumps(r) + "\n" for r in rows))
+            h.sync()
+            self.assertEqual(bool(ln["ask"]), still)
+        self.assertIn("answered on the computer", str(h.calls[("msg", 1, 55)]))
+
     def test_answer_that_has_not_left_can_be_changed(self):
         h = self.digest_hub()
         h.run()
