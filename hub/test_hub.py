@@ -689,6 +689,39 @@ class T(unittest.TestCase):
         self.assertEqual("".join(p["text"] for p in sent), "a" * 9000)
         self.assertEqual(list(h.st["msgs"].values()), [7, 7, 7])
 
+    def test_pinned_summary_changes_only_with_the_settings(self):
+        h = self.real_hub()
+        ln, live, said = h.st["links"]["s"], h.live, lambda: [p["rich_message"]["markdown"] for m, p in self.calls if "rich_message" in p]
+        h.meta = lambda sid: {"model": "opus", "effort": "high", "mode": "auto", "context": h.used}
+        h.window_of, h.job, h.used = lambda sid: "auto", lambda sid: {"detail": "work %d" % h.used}, 100000
+        row = h.sessions["s"] = {"name": "name", "status": "busy", "pid": 1, "cwd": h.base}
+
+        def turn():
+            live.pop("s", None)              # five minutes later
+            h.card("s", ln)
+            while h.flush():
+                pass
+        turn()
+        self.assertNotRegex(said()[-1], "State|100k|work 100000")
+        before = len(self.calls)
+        h.used, row["status"] = 300000, "idle"
+        turn()
+        self.assertEqual(len(self.calls), before)            # neither the state nor the context is worth an edit
+        h.meta = lambda sid: {"model": "sonnet", "effort": "high", "mode": "auto", "context": h.used}
+        turn()
+        self.assertEqual(self.calls[-1][0], "editMessageText")
+        self.assertIn("sonnet", said()[-1])
+        ln["opts"]["effort"] = "max"         # chosen in Telegram: at once
+        h.card("s", ln)
+        h.flush()
+        self.assertIn("high → **max**", said()[-1])
+        ln["opts"].clear()
+        h.meta = lambda sid: {"model": "sonnet", "effort": "max", "mode": "auto", "context": h.used}
+        h.card("s", ln)
+        h.flush()
+        self.assertRegex(said()[-1], r"\| max \|")
+        self.assertIn("300k", h.card_text("s", ln))          # /info shows them
+
     def test_deleted_topic_and_failed_document(self):
         h = self.real_hub()
         self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "Bad Request: message thread not found"}
@@ -3345,7 +3378,8 @@ class T(unittest.TestCase):
         for key in ("home", "model", "effort", "when", "access", "chats", "new", "on"):
             h.group_button(cid, key, "0" if key == "on" else "", None)
         ln["opts"].update(model="opus")
-        h.card("s", ln, new=True)
+        h.card("s", ln)
+        h.on_message({"message_id": 3, "chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "text": "/info", **({} if h.single else {"message_thread_id": topic})})
         h.ask("s", ln, "t", [{"question": "q", "multiSelect": True, "options": [{"label": "a", "description": "b"}]}] * 2)
         h.ask_permission(ln, "rm", "k")
         h.close_permission(ln)

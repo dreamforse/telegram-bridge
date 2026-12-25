@@ -56,7 +56,7 @@ HUBS, LOCK = [], threading.RLock()       # several bots in one process share the
 SYNC_S = 3
 PACE_S = 0.35             # between two calls of sender()
 A_MINUTE = {"send": 25, "edit": 8, "draft": 20, "other": 25}       # calls of each kind to one chat. Too many edits cost a ban of three hours
-CARD_S = 300              # the pinned summary of a session is not brought up to date more often
+CARD_S = 300              # so often it is looked at whether the settings were changed on the computer, for the pinned summary of a session
 OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
 RICH_BYTES = 24000        # rich limit is 32768 bytes; Cyrillic takes 2 bytes per letter
@@ -1624,41 +1624,42 @@ class Hub(Groups):
             return self.t("❓ waiting for a decision")
         return self.t("🟡 waiting for you") if r.get("state") == "blocked" else self.t("⚪ idle")
 
-    def card_text(self, sid, ln):
+    def card_text(self, sid, ln, now=True):
+        """now: with the state, the used context and the current work, for /info."""
         r, m, pend = self.sessions.get(sid) or {}, self.meta(sid), ln["opts"]
         cwd = r.get("cwd") or "?"
 
         def opt(key, now):
             now = str(now or "?")
             return self.t("%s → **%s** (from the next message)") % (now, pend[key]) if pend.get(key) else now
-        rows = [(self.t("State"), self.state_name(r)), (self.t("Project"), os.path.basename(cwd.rstrip("\\/"))),
+        rows = [(self.t("State"), self.state_name(r))] if now else []
+        rows += [(self.t("Project"), os.path.basename(cwd.rstrip("\\/"))),
                 (self.t("Folder"), "`%s`" % cwd), (self.t("Branch"), m.get("branch") or "—"),
                 (self.t("Model"), opt("model", m.get("model"))),
                 (self.t("Effort"), opt("effort", (m.get("effort") or "?") + (" + ultracode" if m.get("ultra") else "")) + (" · ultracode → **%s**" % pend["ultra"] if pend.get("ultra") else "")),
                 (self.t("Permissions"), opt("mode", m.get("mode"))),
-                (self.t("Context"), self.t("%dk tokens") % round(m.get("context", 0) / 1000)),
+                *([(self.t("Context"), self.t("%dk tokens") % round(m.get("context", 0) / 1000))] if now else []),
                 (self.t(TITLE["window"]), opt("window", self.window_of(sid))),
                 ("ID", "`%s`" % sid[:8])]
         head = "**%s**" % (r.get("name") or ln["name"] or sid[:8])
-        doing = redact(" ".join(str(self.job(sid).get("detail") or "").split()))[:200].replace("|", "/")
+        doing = redact(" ".join(str(self.job(sid).get("detail") or "").split()))[:200].replace("|", "/") if now else self.t("*The state and the used context: /info*")
         return redact("%s\n\n| | |\n|---|---|\n%s%s" % (
             head, "\n".join("| %s | %s |" % x for x in rows), ("\n\n" + doing) if doing else ""))
 
-    def card(self, sid, ln, new=False):
-        """Pinned summary of the session; edited in place when something changes."""
-        lv = self.live.setdefault(sid, new_live())
-        if not new and not ln["card"] and ln["topic"] < 0:
+    def card(self, sid, ln):
+        """The pinned summary of the session: only what seldom changes, so an edit comes after a change of the settings and not all the time. The icon
+        of the topic shows the state, /info the rest."""
+        lv, chosen = self.live.setdefault(sid, new_live()), [dict(ln["opts"]), ln["name"]]
+        if not ln["card"] and ln["topic"] < 0 or time.time() - lv.get("card_at", 0) < CARD_S and lv.get("chosen") == chosen:
             return
-        if not new and time.time() - lv.get("card_at", 0) < CARD_S:
-            return
-        text = self.card_text(sid, ln)
+        text, lv["chosen"] = self.card_text(sid, ln, now=False), chosen
         there, old = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12], ln.get("card_sum")
         ln["card_sum"], lv["card_at"] = there, time.time()
-        if ln["card"] and not new:
+        if ln["card"]:
             if there != old:
                 self.later(("card", ln["topic"]), "editMessageText", chat_id=self.where(ln["topic"])["chat_id"], message_id=ln["card"],
                            rich_message={"markdown": redact(text)})
-        elif new or not any(x.get("card") and x["topic"] == ln["topic"] for x in list(self.st["outbox"])):
+        elif not any(x.get("card") and x["topic"] == ln["topic"] for x in list(self.st["outbox"])):
             self.say(ln["topic"], text, silent=True, card=True)
 
     # ---- rename and fork --------------------------------------------------------
@@ -3615,7 +3616,7 @@ class Hub(Groups):
         if cmd == "/digest":
             return self.digest_again(topic)
         if cmd == "/info":
-            return self.card(sid, ln, new=True) if sid else self.overview(topic)
+            return self.say(ln["topic"], self.card_text(sid, ln), silent=True) if sid else self.overview(topic)
         arg = ((m.get("text") or "").split() + ["", ""])[1]
         if cmd[1:] in OPTIONS:
             return self.choose(topic, cmd[1:], arg)
@@ -3731,7 +3732,7 @@ class Hub(Groups):
             self.st["cur"] = ln["topic"]
             self.save()
             last = self.last_answer(sid)
-            self.card(sid, ln, new=True)
+            self.say(ln["topic"], self.card_text(sid, ln), silent=True)
             self.say(ln["topic"], self.t("Last answer:\n\n") + last if last else self.t("The session is open, you can write."), silent=True)
 
     def list_sessions(self, topic):
