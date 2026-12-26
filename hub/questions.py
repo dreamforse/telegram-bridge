@@ -313,7 +313,7 @@ options: 2 or 3 answers that he would really give, in his own voice to the agent
 - Several questions in one message: every option answers all of them by their numbers: "1 and 2 yes, 3 no".
 - Each option must be clear without the message. It must not permit more than the agent asks for and must not promise anything in his name.
 - An empty list if only he knows the answer (a name, a date, a number, an explanation).
-- For a todo exactly one option: that he has done it.
+- For a todo exactly one option, which reports that it is done and cannot be read as an order to do it. It begins with "Already" in that language: "Already paid the bill".
 Two good options are better than three."""
 SCHEMA = {"type": "object", "required": ["kind", "about", "options"], "additionalProperties": False, "properties": {
     "kind": {"type": "string", "enum": ["question", "todo", "none"]}, "about": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}}
