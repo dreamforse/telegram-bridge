@@ -84,6 +84,7 @@ A value may be in quotes. A comment after a value starts with ` # `, with spaces
 | `TELEGRAM_PROXY` | none | Proxy for Telegram: `http://host:port` or `socks5h://host:port` |
 | `ADMIN_IDS` | none | Numeric ids of more group administrators, separated by commas. Anything but numbers makes the whole list invalid |
 | `HUB_HIDE_PREFIX` | none | Sessions whose names start with this text are not listed and get no topics |
+| `HUB_ANSWERS_MODEL` | `haiku` | Model that suggests answers to the questions of the sessions, see [Digest](#digest); `off` turns it off |
 | `HUB_STT` | see [Voice messages](#voice-messages) | Speech recognition function: `<file.py>:<function>` |
 
 **Environment variables of Windows**
@@ -144,27 +145,32 @@ What limits a group session:
 
 ## Digest
 
-Many sessions ask you something, and the questions drown in their topics. Two things help:
+Many sessions ask you something, and the questions drown in their topics. Three things help:
 
-- **The question stands alone and is highlighted.** If a long answer ends with a question, the hub sends this part as a message of its own, marks
-  the questions in it with a highlighter and puts buttons under it:
-  "✅ Yes" or "✅ As you advise" when such an answer fits, "🕓 Later" (tomorrow, in 3 or 7 days) and "🗑 Remove". An answer given with a button
-  leaves after 10 seconds, until then you can take it back. Or just write in the topic: that closes the question too.
-- **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line quotes the session, and the question in the
-  quote is the link to that message. The list keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of
-  its topic. Topics of waiting sessions also get the icon ❓.
+- **The question stands alone, in a frame.** If a long answer ends with a question, the hub sends this part as a message of its own. The questions
+  in it are framed and bold.
+- **Suggested answers.** A small model reads this one message and writes up to three answers that fit exactly this question, for example "Yes,
+  install it tonight" and "Not before Monday". A button sends the text that stands on it, after 10 seconds in which you can take it back. Under them:
+  "✍️ My own answer" opens the input field, "🕓 Later" (tomorrow, in 3 or 7 days), "🗑 Remove". Or just write in the topic: that closes the
+  question too.
+- **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line says what the matter is and quotes the session,
+  and the question in the quote is the link to that message. What only you can do yourself, like paying a bill, stands below the questions. The list
+  keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of its topic. Topics of waiting sessions also
+  get the icon ❓.
 
 You can answer from the list as well, in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave out
 the numbers that you do not want to answer now. The hub shows what goes where and sends it after you press the button. If your message has more
-than one reading, it asks. No agent reads this topic, only the hub: it understands numbers and buttons.
+than one reading, it asks. No agent reads this topic, only the hub: it understands numbers and buttons. In the topic of the session your answer
+then stands as a reply that quotes the question.
 
-Sleeping sessions wake up one after another. If a session waits for a permission, your answer waits too: a text would refuse the request.
+Sleeping sessions wake up one after another, more of them at a time while there is free memory. If a session waits for a permission, your answer waits too: a text would refuse the request.
 
-On an Android phone a link opens the message in the common list ("All") and not in its topic. The buttons work there. To answer in words, swipe
-the message to reply; a short "yes" without that does not start a new session, the hub asks who it is for.
+On an Android phone a link opens the message in the common list ("All") and not in its topic. The buttons work there. To answer in words,
+press "✍️ My own answer"; a short "yes" without that does not start a new session, the hub asks who it is for.
 
-Which sessions wait is decided by Claude Code itself: the same state that `claude agents` shows. No model reads your talks for the digest, and
-nothing is counted towards your limits. A session that ends with "Shall I …? I recommend yes" is listed too. What the list does not see: sessions
+Which sessions wait is decided by Claude Code itself: the same state that `claude agents` shows. The small model reads only the last message of a
+session that waits, without tools and without your settings, and writes the reminder and the answers: about 3,000 tokens of Haiku for a question,
+which count towards your limits. `HUB_ANSWERS_MODEL=off` turns it off, the other buttons stay. A session that ends with "Shall I …? I recommend yes" is listed too. What the list does not see: sessions
 without a topic, sessions of groups, and questions in the middle of an answer after which a session went on by itself.
 
 Any session can show you the list. `python hub/send.py --install-skill` teaches them: tell a session "send me the digest". `python

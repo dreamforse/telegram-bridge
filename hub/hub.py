@@ -18,6 +18,7 @@ Config  ~/.claude/channels/session-hub/.env, written by setup.py, read at start:
         TELEGRAM_PROXY                 http:// or socks5h://
         ADMIN_IDS                      more administrators of groups
         HUB_HIDE_PREFIX                sessions with such names get no topics
+        HUB_ANSWERS_MODEL=haiku        suggests answers to the questions of the sessions; off
         HUB_STT=<file.py>:<function>   voice recognition
         More bots: bots/<name>/.env next to it, with all settings of their own.
         SESSION_HUB_DIR (an environment variable) is another place for this folder.
@@ -421,6 +422,11 @@ def agents_text(t, flows, solo, now=None):
     if solo:
         out += [t("🤖 Agents")] + [line(a) for a in solo[:5]]
     return "\n".join(out)
+
+
+def tag(text):
+    """A button names the text that stands on it: the texts can change while the old buttons are still there."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:4]
 
 
 def free_memory():
@@ -857,6 +863,7 @@ class Hub(Groups):
         self.talk = {}          # sessionId -> id of its transcript, see refresh()
         self.sessions = {}      # sessionId -> last `claude agents` row
         self.hide = self.env.get("HUB_HIDE_PREFIX")      # sessions with such names get no topics
+        self.answers_model, self.thinking = self.env.get("HUB_ANSWERS_MODEL") or "haiku", False
         self.tidy = False
         self.icon_ids = {}
         self.agents = {}                     # sessionId -> running_agents()
@@ -1330,7 +1337,9 @@ class Hub(Groups):
             return
         extra = {"reply_markup": {"inline_keyboard": x["kb"]}} if x.get("kb") else {}
         if x.get("reply"):
-            extra["reply_parameters"] = {"message_id": x["reply"], "allow_sending_without_reply": True, **({"quote_rich_texts": x["quote"]} if x.get("quote") else {})}
+            extra["reply_parameters"] = {"message_id": x["reply"], "allow_sending_without_reply": True, **({"quote_rich_texts": [x["quote"]]} if x.get("quote") else {})}
+        if x.get("own"):                     # opens the input field, see digest_own()
+            extra["reply_markup"] = {"force_reply": True, "input_field_placeholder": self.t("Your answer")}
         number = self.next_message() if x.get("exact") else None
         r = self.api("sendRichMessage" if rich else "sendMessage", disable_notification=x["silent"], **x["to"], **extra,
                      **({"rich_message": {"markdown": x["md"]}} if rich else {"text": x["text"]}))
@@ -1400,11 +1409,16 @@ class Hub(Groups):
             if topic > 0:
                 self.later(("pin", topic), "pinChatMessage", chat_id=self.owner, message_id=msg, disable_notification=True)
         if ln and x.get("final") and (ln.get("final") or {}).get("id") == x["final"]:
-            ln["final"].update(msg=msg, num=number, **({} if number or "text" not in ln["final"] else {"rich": questions.texts(blocks)[-12:]}))
+            ln["final"].update(msg=msg, num=number, **({"rich": questions.texts(blocks)[-12:]} if "text" in ln["final"] else {}))
         q = self.digest_item(x["point"]) if x.get("point") else None
         if q:
-            q.update(msg=msg, num=number, keys=q["yes"] or "-")
-            self.digest_buttons(q)           # it may have been answered in the meantime
+            q.update(msg=msg, num=number, quote=None, point="there")
+            self.digest_buttons(q)
+        q = self.digest_item(x["own"]) if x.get("own") else None
+        if q and q["state"] == "open":
+            q["own"] = msg
+        elif x.get("own"):                   # answered in the meantime
+            self.later(("own", msg), "deleteMessage", chat_id=self.owner, message_id=msg)
         if ln and ln["ask"] and x.get("ask") == [ln["ask"]["n"], ln["ask"]["i"]]:
             ln["ask"].update(msg=msg, num=number)
         if x.get("perm"):
@@ -2118,6 +2132,8 @@ class Hub(Groups):
         for key, val in (("topic", old.get("topic")), ("name", old.get("name")), ("list", None), ("sum", None), ("at", 0), ("last", 0), ("shift", None), ("items", []),
                          ("mail", []), ("plans", {}), ("going", {}), ("woken", {})):
             d.setdefault(key, val)
+        for x in d["items"]:                 # it was being read when the hub was stopped
+            x["think"] = 0
 
     def digest_resume(self):
         """After a restart: tell which answers were on their way."""
@@ -2146,11 +2162,9 @@ class Hub(Groups):
         report, question, asks = questions.split(text)
         if report:
             self.say(topic, report, silent=True, of=str(entry.get("uuid")))
-        f = ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4000:]}
-        guess = questions.ask(f["text"], None, None, True) if asks else None               # with buttons at once: every later change is an edit
-        self.say(topic, questions.mark(question) if asks else question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], of=f["id"], exact=asks,
-                 buttons=self.digest_keys(f["id"], guess["yes"]) if guess else None)
-        f["keys"] = guess["yes"] or "-" if guess else None
+        f = ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4500:],
+                           "report": report[:2500]}
+        self.say(topic, questions.frame(question) if asks else question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], of=f["id"], exact=asks)
 
     def digest_watch(self):
         """After every pass of sync(): new questions, closed windows, the list."""
@@ -2163,6 +2177,7 @@ class Hub(Groups):
             for sid, ln in list(self.st["links"].items()):
                 if ln["topic"] > 0:
                     self.digest_judge(sid, ln, self.sessions.get(sid) or {}, now)
+            self.digest_think(now)
             for x in list(d["items"]):
                 if x["state"] == "open" and x["until"] and x["until"] <= now:          # postponed until now
                     x["until"] = 0
@@ -2175,25 +2190,70 @@ class Hub(Groups):
             self.save()
 
     def digest_point(self, now):
-        """A question whose message has no exact number gets a short message in its topic that replies to it: the link leads there, and a tap on the
-        quote marks these words in the message itself. One in every pass of the loop."""
+        """A question whose message has no exact number is asked again in one line, in a reply that quotes the message: the link leads there, and a tap
+        on the quote shows these words in the message itself. One in every pass of the loop."""
         for x in self.digest_open():
             if x["msg"] and not x["num"] and not x.get("point") and not x["id"].startswith("w:") and now - x["at"] > 60:
-                quote_, x["point"] = questions.best(x.pop("rich", None), x["needs"], x["words"]), True
-                old, x["keys"] = x["msg"], None
-                self.later(("keys", old), "editMessageReplyMarkup", chat_id=self.owner, message_id=old, reply_markup={"inline_keyboard": []})
-                self.say(x["topic"], self.t("❓ **This waits for your answer.** Tap the quote above: the question is marked in the message."), silent=True, reply_to=old, point=x["id"],
-                         exact=True, buttons=self.digest_keys(x["id"], x["yes"]), quote=[quote_] if quote_ else None)
+                x["point"] = "sent"
+                self.say(x["topic"], "%s **%s**" % ("🛠" if x.get("kind") == "todo" else "❓", md(questions.short(x["needs"], 300))), silent=True, reply_to=x["msg"], point=x["id"], exact=True, quote=x.get("quote"))
                 return
+
+    def digest_think(self, now):
+        """The newest question without suggested answers goes to the small model, one after another."""
+        x = max((x for x in self.digest_open() if x.get("read") and x["think"] <= now and x.get("tries", 0) < 3), key=lambda x: x["at"], default=None)
+        if x and not self.thinking:
+            if self.answers_model == "off":
+                x.pop("read")
+                return self.digest_buttons(x)
+            self.thinking = True
+            x.update(tries=x.get("tries", 0) + 1, think=now + 300)
+            self.spawn(self.digest_read, x["id"], questions.request(self.topic_name(x["topic"]), x["needs"], x["note"], redact(x["read"])))
+
+    def digest_read(self, key, text):
+        """In a thread of its own: it takes some seconds. The question can be answered or repeated meanwhile."""
+        try:
+            got = questions.accept(self.digest_model(text))
+        except Exception as e:               # whatever it is: the question keeps its other buttons
+            self.log("suggested answers", type(e).__name__, str(e)[:200])
+            got = None
+        finally:
+            self.thinking = False
+        with self.lock:
+            x = self.digest_item(key)
+            if not x or "read" not in x:
+                return
+            if got:
+                x.pop("read")
+                x.update(got, failed=False)
+            else:                            # the other buttons come at once
+                x.update(failed=True, think=time.time() + 120 * x["tries"])
+            if x["state"] == "open" and x.get("kind") == "none" and "?" not in x["words"]:
+                self.digest_close(x)         # it waits for somebody else
+            self.digest_buttons(x)
+            self.st["asks"]["at"] = 0
+            self.save()
+
+    def digest_model(self, text):
+        """The answer of a small model without tools, as JSON. It knows nothing about projects, settings and memory."""
+        exe = conf.program()
+        if not exe:
+            raise FileNotFoundError(conf.NO_CLAUDE)
+        p = subprocess.run([exe, "-p", "--model", self.answers_model, "--effort", "low", "--output-format", "json", "--json-schema", json.dumps(questions.SCHEMA), "--tools", "",
+                            "--strict-mcp-config", "--no-session-persistence", "--safe-mode", "--system-prompt", questions.SYSTEM], input=text.encode("utf-8", "replace"),
+                           capture_output=True, env=conf.cli_env(), cwd=self.base, timeout=90, creationflags=NO_WINDOW)
+        r = json.loads(p.stdout.decode("utf-8", "replace") or "{}")
+        if r.get("is_error") or not isinstance(r.get("structured_output"), dict):
+            raise ValueError(redact(str(r.get("result") or p.stderr.decode("utf-8", "replace") or "no answer"))[:200])
+        return r["structured_output"]
 
     def digest_numbers(self):
         """The exact numbers of questions that were sent without one, because nothing in their words showed that they ask. shift: how far the
         numbers of the owner's account are ahead, from which to which message. It only grows, so between two equal measurements it is known."""
         s = self.st["asks"]["shift"]
         for x in self.digest_open() if s else []:
-            if x["msg"] and not x["num"] and s[1] <= x["msg"] <= s[2]:
+            if x["msg"] and not x["num"] and not x.get("point") and s[1] <= x["msg"] <= s[2]:
                 x["num"] = x["msg"] + s[0]
-                x.pop("rich", None)
+                self.digest_buttons(x)
 
     def digest_judge(self, sid, ln, row, now):
         """Does this session wait for the owner? A window with buttons, or a last answer after which Claude Code calls the session blocked."""
@@ -2202,7 +2262,7 @@ class Hub(Groups):
         key = "w:%s" % (w.get("id") or w["n"]) if w else None
         if w and w.get("msg"):
             what = w["qs"][w["i"]].get("question") if w.get("qs") else self.t("It asks for a permission.")
-            x = self.digest_item(key) or self.digest_add(ln, {"id": key, "at": now, "needs": what, "words": what, "note": "", "yes": None, "hot": False})
+            x = self.digest_item(key) or self.digest_add(ln, {"id": key, "at": now, "needs": what, "words": what, "note": "", "hot": False})
             x.update(state="open", msg=w["msg"], num=w.get("num") or (x["num"] if x.get("msg") == w["msg"] else None), words=questions.flat(what)[:600])         # the next question of the window
         for x in self.digest_open(ln["topic"]):
             if x["id"].startswith("w:") and x["id"] != key:
@@ -2213,17 +2273,19 @@ class Hub(Groups):
         job = self.job(sid)
         if (job.get("tempo") == "active" or unix(job.get("updatedAt")) < f["at"]) and now - f["at"] < 60:
             return                           # it writes this some seconds after the answer
-        new = questions.ask(f.pop("text"), job.get("needs"), job.get("detail"), (job.get("state") or row.get("state")) == "blocked")
+        text, rich, report = f.pop("text"), f.pop("rich", None), f.pop("report", "")
+        new = questions.ask(text, job.get("needs"), job.get("detail"), (job.get("state") or row.get("state")) == "blocked")
         again, whole = (new.pop("again"), new.pop("whole")) if new else (False, False)
         if again and not whole and any(not x["id"].startswith("w:") for x in self.digest_open(ln["topic"])):
             return                           # only a reminder: the question itself stays in the list
         if new and not questions.alike(ln.get("dropped"), new["needs"]):     # dropped: the owner has removed this question
-            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], "keys": f.get("keys"), "rich": f.pop("rich", None), **new}, whole)
-        f.pop("rich", None)
+            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], "quote": questions.best(rich, new["needs"], new["words"]),
+                                 "read": (report + "\n\n" + text).strip(), "think": 0, **new}, whole)
 
     def digest_add(self, ln, new, whole=False):
-        """A new question: {id, at, msg, num: its message, needs: the question as Claude Code gives it, words: as the session asks it, note: the
-        state of the work, yes: the short answer that fits, hot}. If the session repeats a question, the buttons move to the newer message.
+        """A new question: {id, at, msg, num: its message, quote: its words there, needs: the question as Claude Code gives it, words: as the session
+        asks it, note: the state of the work, hot, read: what the small model still has to read; then kind, about and options, see
+        questions.accept()}. If the session repeats a question, the buttons move to the newer message.
         whole: it has put all its open questions together, so the older messages are not needed any more."""
         d, x = self.st["asks"], dict({"topic": ln["topic"], "state": "open", "n": None, "until": 0, "answer": "", "done": 0}, **new)
         for y in self.digest_open(ln["topic"]):
@@ -2249,12 +2311,6 @@ class Hub(Groups):
             if x["at"] <= at + 2 and not x["id"].startswith("w:"):
                 self.digest_close(x)
 
-    def digest_keys(self, key, yes):
-        """The buttons of an open question."""
-        yes = {"advice": self.t("✅ As you advise"), "yes": self.t("✅ Yes"), "done": self.t("✅ Done")}.get(yes)
-        return [([{"text": yes, "callback_data": "dg:yes:" + key, "style": "success"}] if yes else []) + [
-            {"text": self.t("🕓 Later"), "callback_data": "dg:late:" + key}, {"text": self.t("🗑 Remove"), "callback_data": "dg:drop:" + key}]]
-
     def digest_buttons(self, x):
         """The buttons under the message in which the session asks."""
         if x["id"].startswith("w:") or not x["msg"]:
@@ -2272,11 +2328,13 @@ class Hub(Groups):
             rows = [[key(self.t("🕓 Until %s · show it now") % day, "back")]]
         elif x.get("menu"):
             rows = [[key(self.t("Tomorrow"), "in1"), key(self.t("In 3 days"), "in3"), key(self.t("In a week"), "in7")], [key(self.t("◀️ Back"), "back")]]
+        elif not x["num"] and x.get("point") != "there" or x.get("read") and not x.get("failed"):
+            return                           # soon, under the message that asks again, or with the suggested answers
         else:
-            if x.pop("keys", None) == (x["yes"] or "-"):
-                return                       # they stand there since it was sent
-            rows = self.digest_keys(x["id"], x["yes"])
-        x["keys"] = None
+            rows = [[key(text, "o%d-%s" % (i, tag(text)), **({} if i else {"style": "success"}))] for i, text in enumerate(x.get("options") or [])]
+            rows += [[key(self.t("✍️ My own answer"), "own")], [key(self.t("🕓 Later"), "late"), key(self.t("🗑 Remove"), "drop")]]
+        if x.get("own") and x["state"] != "open":
+            self.later(("own", x["own"]), "deleteMessage", chat_id=self.owner, message_id=x.pop("own"))
         self.later(("keys", x["msg"]), "editMessageReplyMarkup", chat_id=self.owner, message_id=x["msg"], reply_markup={"inline_keyboard": rows})
 
     def digest_topic(self):
@@ -2343,17 +2401,20 @@ class Hub(Groups):
             tail.append("<details><summary>%s</summary>\n\n%s\n\n</details>" % (self.t("✅ Answered: %d") % len(done), "\n\n".join("%s\\. %s → %s" % (
                 x["n"], md(questions.short(self.topic_name(x["topic"]), 40)), "**%s**" % md(questions.short(x["answer"], 60)) if x["answer"] else self.t("in the topic itself"))
                 for x in done[-25:])))
-        out, room, rest = [], RICH_BYTES - 1000 - len("".join(tail).encode("utf-8")), 0
-        for topic, xs in sorted(by.items(), key=lambda i: int(i[1][-1]["n"])):
+        asks, todo, room, rest = [], [], RICH_BYTES - 1000 - len("".join(tail).encode("utf-8")), 0
+        for topic, xs in sorted(by.items(), key=lambda i: (i[1][-1].get("kind") == "todo", int(i[1][-1]["n"]))):
             x = xs[-1]
             hot = x["hot"] and now - x["at"] < 18 * 3600         # "today" of yesterday is over
-            text = "**%s\\. %s%s**\n\n> %s" % (x["n"], "🔥 " if hot else "", md(self.topic_name(topic)), questions.excerpt(
+            about = x.get("about") or questions.short(x["note"], 140)
+            text = "**%s\\. %s%s**%s\n\n> %s" % (x["n"], "🔥 " if hot else "", md(self.topic_name(topic)), "  \n*%s*" % md(about) if about else "", questions.excerpt(
                 x["words"], 250, lambda t: "[%s](%s)" % (md(t), url(x)), md))
-            text += "\n\n*%s*" % md(questions.short(x["note"], 140)) if x["note"] else ""
             text += "\n\n" + self.t("Earlier, not answered: %s") % " · ".join("[%s](%s)" % (clock(self.t, stamp(y["at"])), url(y)) for y in xs[:-1][-5:]) if xs[:-1] else ""
             room -= len(text.encode("utf-8")) + 2
-            out, rest = (out + [text], rest) if room > 0 else (out, rest + 1)
-        out = [self.t("**📋 Waiting for your answer: %d**") % len(by) if by else self.t("**📋 Nobody waits for your answer**")] + out
+            rest += room <= 0
+            (todo if x.get("kind") == "todo" else asks).append(text) if room > 0 else None
+        count = sum(xs[-1].get("kind") != "todo" for xs in by.values())
+        out = [self.t("**📋 Waiting for your answer: %d**") % count if count else self.t("**📋 Nobody waits for your answer**")] + asks
+        out += [self.t("**🛠 Only you can do this: %d**") % (len(by) - count)] + todo if len(by) > count else []
         out += [self.t("…and %d more. They come up when you have answered these.") % rest] if rest else []
         out += tail
         return "\n\n".join(out)
@@ -2386,10 +2447,11 @@ class Hub(Groups):
         """The answer to this question if it has not left yet."""
         return next((a for a in self.st["asks"]["mail"] if a["id"] == x["id"] and not a.get("doing")), None)
 
-    def digest_answer(self, x, text, plan=None, wait=0):
-        """The answer waits for digest_mail(). wait: seconds in which it can be taken back, for a button that was pressed by mistake."""
+    def digest_answer(self, x, text, plan=None, wait=0, seen=False):
+        """The answer waits for digest_mail(). wait: seconds in which it can be taken back, for a button that was pressed by mistake; seen: it
+        stands in the topic already."""
         self.digest_take_back(x)             # the last word counts
-        x.update(state="sent", answer=text, done=time.time(), pressed=bool(wait), menu=False)
+        x.update(state="sent", answer=text, done=time.time(), pressed=bool(wait), seen=seen, menu=False)
         self.st["asks"]["mail"].append({"topic": x["topic"], "id": x["id"], "n": x["n"], "needs": x["needs"], "at": x["at"], "msg": x["msg"], "text": text,
                                         "plan": plan, "after": time.time() + wait})
         self.digest_buttons(x)
@@ -2470,17 +2532,14 @@ class Hub(Groups):
             return self.digest_plan(what, key, msg)
         with self.lock:
             x = self.digest_item(key)
-            early = next((ln for ln in self.st["links"].values() if (ln.get("final") or {}).get("id") == key), None) if not x else None
-            if early and early["final"]["msg"]:          # pressed before Claude Code has said that it waits, or it does not wait
-                f = early["final"]
-                guess = questions.ask(f.pop("text", "") or "?", None, None, True) or {"needs": "?", "words": "?", "note": "", "yes": None, "hot": False}
-                x = self.digest_add(early, {"id": key, "at": f["at"], "msg": f["msg"], "num": f["num"], **{k: guess[k] for k in ("needs", "words", "note", "hot")},
-                                            "yes": guess["yes"] or ("yes" if what == "yes" else None)})
             if not x:                        # answered long ago
                 return self.later(("keys", msg), "editMessageReplyMarkup", chat_id=self.owner, message_id=msg, reply_markup={"inline_keyboard": []})
             ln, mine = self.by_topic(x["topic"])[1] or {}, x["state"] == "open"
-            if what == "yes" and mine:
-                self.digest_answer(x, {"advice": self.t("Yes, do as you advise."), "yes": self.t("Yes."), "done": self.t("Done.")}[x["yes"]], wait=UNDO_S)
+            option = next((text for i, text in enumerate(x.get("options") or []) if what == "o%d-%s" % (i, tag(text))), None)
+            if option and mine:              # exactly what stands on the button
+                self.digest_answer(x, option, wait=UNDO_S)
+            elif what == "own" and mine:
+                self.digest_own(x)
             elif what == "back" and x["state"] == "sent":
                 self.digest_take_back(x)
             elif what == "back" and x["state"] in ("open", "gone"):
@@ -2497,6 +2556,24 @@ class Hub(Groups):
             d["at"] = 0                      # show it in the list at once
             self.digest_show(now)
             self.save()
+
+    def digest_own(self, x):
+        """A message that opens the input field. The reply to it answers this question, wherever it is written: on Android a link opens the common
+        list, and what is written there has no topic."""
+        if x.get("own"):
+            self.later(("own", x["own"]), "deleteMessage", chat_id=self.owner, message_id=x.pop("own"))
+        self.say(x["topic"], self.t("✍️ Write your answer. It goes to this question."), silent=True, reply_to=x["msg"], quote=x.get("quote"), own=x["id"])
+
+    def digest_written(self, m):
+        """The reply of the owner to digest_own(). -> False if it is something else"""
+        old = (m.get("reply_to_message") or {}).get("message_id")
+        x = next((x for x in self.digest_open() if old and x.get("own") == old), None)
+        if not x or not m.get("text") or m["text"].startswith("/"):
+            return False
+        with self.lock:
+            self.digest_answer(x, m["text"].strip(), seen=m.get("message_thread_id") == x["topic"])
+            self.save()
+        return True
 
     def digest_plan(self, what, key, msg):
         """The buttons under the answers by numbers. A session can have asked something else since the owner saw the plan: such an answer stays."""
@@ -2540,7 +2617,7 @@ class Hub(Groups):
 
     def digest_mail(self):
         """Give one session its answers in every pass of the loop. Sleeping sessions wake up one after another, more than three at a time only
-        while there is free memory: every one is a process of several hundred megabytes. A text refuses the permission or the question with buttons that a session waits for, so it is
+        while there is free memory, and only one if there is none: every one is a process of several hundred megabytes that grows for some seconds. A text refuses the permission or the question with buttons that a session waits for, so it is
         held until the owner has decided there."""
         d, now = self.st["asks"], time.time()
         if not any(a["after"] <= now for a in d["mail"]):
@@ -2562,7 +2639,8 @@ class Hub(Groups):
                             self.t("🔐 **%s** waits for a permission first. Your answer goes there right after it.")) % md(ln["name"]), silent=True)
                     continue
                 if not row.get("pid") and all(a["plan"] for a in mine):                # a button does not wait
-                    if len(d["woken"]) >= 10 or any(now - at < 8 for at in d["woken"].values()) or len(d["woken"]) >= 3 and free_memory() < 2.5:
+                    awake, free = list(d["woken"].values()), free_memory()
+                    if awake and (max(awake) > now - 20 or free < 1 or len(awake) >= 3 and free < 3 or len(awake) >= 8):
                         continue
                     d["woken"][sid] = now
                 last = (ln.get("final") or {}).get("id")
@@ -2570,8 +2648,9 @@ class Hub(Groups):
                     clock(self.t, stamp(a["at"])), questions.short(a["needs"], 300), a["text"]) for a in mine)
                 for a in mine:
                     a["doing"] = True        # after a crash it is not repeated, the owner is told
-                    if not (self.digest_item(a["id"]) or {}).get("pressed"):
-                        self.say(topic, quote("💬 " + a["text"], 1500), silent=True, reply_to=a["msg"])
+                    x = self.digest_item(a["id"]) or {}
+                    if not x.get("pressed") and not x.get("seen"):
+                        self.say(topic, "💬 " + md(a["text"]).replace("\n", "  \n"), silent=True, reply_to=a["msg"], quote=x.get("quote"))
                 ln["mailed"] = text          # see pump(): it answers only these questions
                 self.save()
                 done = self.push(sid, ln, text)              # what fails now waits in the queue of the session
@@ -3685,6 +3764,8 @@ class Hub(Groups):
             return self.stop(topic, m.get("dropped", 0)) if cmd == "/stop" else (
                 self.say(topic, self.t("Disconnected. The session keeps running.") + (
                     self.t(" Messages not delivered: %d.") % len(ln["queue"]) if ln["queue"] else "")), self.unlink_topic(topic))
+        if self.digest_written(m):
+            return
         text = self.content(m, topic)
         if not text:
             return                           # content() has told why

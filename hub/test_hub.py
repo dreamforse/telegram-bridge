@@ -617,8 +617,7 @@ class T(unittest.TestCase):
         self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 11900}, "description": "Too Many Requests"} if m.startswith("editMessage") else net(m, p)
         h.final("beta", "The report. " * 90 + "\n\nShall I stop? I recommend yes.", "Shall I stop?")
         msg = h.item(2)["msg"]
-        self.assertEqual(h.box[msg][2], "==Shall I stop?== I recommend yes.")
-        self.assertEqual([b["text"] for b in h.box[msg][3][0]], ["✅ As you advise", "🕓 Later", "🗑 Remove"])       # they came with the message
+        self.assertEqual(h.box[msg][2], "> **Shall I stop?** I recommend yes.")
         h.st["asks"]["at"] -= 700
         h.digest_watch()
         h.settle()
@@ -655,7 +654,7 @@ class T(unittest.TestCase):
         h.settle()
         first = sent()
         self.assertTrue(first[0].startswith("Report 3."))    # where he has written
-        self.assertEqual(first[1], "==**Shall I go on with 3?**==")
+        self.assertEqual(first[1], "> **Shall I go on with 3?**")
         self.assertEqual(len(first), 12)                     # two messages of every session, the folded ones wait
         self.assertEqual({p["disable_notification"] for m, p in self.calls[-20:] if m == "sendRichMessage"}, {True})
         for x in h.st["outbox"]:
@@ -665,17 +664,6 @@ class T(unittest.TestCase):
         self.assertEqual(len(folded), 6)
         for text in everything:              # nothing is lost
             self.assertIn(text.replace("<details>", "").strip(), "\n".join(sent()))
-
-    def test_button_before_the_judgement(self):
-        h = self.digest_hub(("alpha",))
-        h.show_answer(h.st["links"]["alpha"], "Shall I start?", {"uuid": "u-1", "timestamp": hub.stamp()})
-        h.settle()
-        msg = max(h.box)
-        h.press("dg:yes:u-1", msg)
-        self.assertEqual((h.item(1)["state"], [b["text"] for b in h.box[msg][3][0]]), ("sent", ["↩️ Take back: Yes."]))
-        h.st["asks"]["mail"][0]["after"] -= 20
-        h.turn()
-        self.assertEqual(h.got, [("alpha", "Yes.")])
 
     def test_plain_text_fallback(self):
         h = self.real_hub("HUB_LAYOUT=single\n")
@@ -1274,6 +1262,8 @@ class T(unittest.TestCase):
             return {"ok": True, "result": True}
         self.net, h.spawn = net, lambda f, *a, **k: f(*a, **k)
         h.job = lambda sid: h.jobs.get(sid, {})
+        h.asked, h.reply = [], {"kind": "question", "about": "", "options": ["Yes, do it", "No, wait"]}       # the small model
+        h.digest_model = lambda text: h.asked.append(text) or h.reply
         h.push = lambda sid, ln, text: h.got.append((sid, text)) or ln["sent"].append(text) or True
         d = h.st["asks"]
 
@@ -1303,6 +1293,7 @@ class T(unittest.TestCase):
         h.item = lambda n: next(x for x in d["items"] if x["n"] == str(n))
         h.keys = lambda n: [b["text"] for row in h.box[h.item(n)["msg"]][3] for b in row]
         h.tap = lambda n, act: h.press("dg:%s:%s" % (act, h.item(n)["id"]), h.item(n)["msg"])
+        h.choose = lambda n, text: h.press(next(b["callback_data"] for row in h.box[h.item(n)["msg"]][3] for b in row if b["text"] == text), h.item(n)["msg"])
         return h
 
     def test_question_of_a_long_answer_stands_alone(self):
@@ -1323,7 +1314,8 @@ class T(unittest.TestCase):
         for tail in ("**Осталось за вами:**\n1. Оплатить счёт.", "Без вашего «да» не отправляю.", "От вас по-прежнему главное: счёт.", "Мои три вопроса к вам в силе.", "Please confirm the date.",
                      "After the call tell me the date.", "**Собрал все открытые вопросы в один список.** По всем я советую «да».\n\n1. Первое.\n2. Второе."):
             self.assertEqual(questions.split(report + "\n\n" + tail), (report, tail, True))
-        for tail in ("Отправил от вашего имени.", "I told him about your decisions list.", "Решили вчера, всё за вчера сделано."):
+        for tail in ("Отправил от вашего имени.", "I told him about your decisions list.", "Решили вчера, всё за вчера сделано.", "От вас сейчас ничего не нужно.", "Вопросов к вам сейчас нет.",
+                     "There are no questions for you.", "Nothing is needed from you."):
             self.assertEqual(questions.split(report + "\n\n" + tail)[2], False, tail)
         code = report + "\n\n```\na\n\nb?\n```\n\nShall I?"
         self.assertEqual(questions.split(code)[1], "Shall I?")
@@ -1332,15 +1324,11 @@ class T(unittest.TestCase):
         import questions
         ask = questions.ask
         x = ask("Pay by card. Shall I order the disk for 5?", "Shall I order the disk for 5?", "disk almost full; waits for a decision", True)
-        self.assertEqual((x["words"], x["note"], x["yes"], x["hot"]), ("Shall I order the disk for 5?", "disk almost full; waits for a decision", "yes", False))
+        self.assertEqual((x["words"], x["note"], x["hot"]), ("Shall I order the disk for 5?", "disk almost full; waits for a decision", False))
         self.assertIsNone(ask("Done. Everything works.", None, "done", False))
         self.assertIsNone(ask("Hello! What shall we work on today?", "What shall we work on today?", "", True))
         self.assertIsNone(ask("Why did it fail? The disk was full.", None, "", False))                  # a question that it answers itself
-        self.assertEqual(ask("1. Send the letter? I recommend yes.\n2. Pay today?", None, "", False)["yes"], "advice")             # not blocked, but the owner has to answer
-        for needs, want in (("Allow the update?", "yes"), ("Friday or Monday?", None), ("When shall I start?", None), ("Pay the bill", "done"), ("Tell me the number of the chat", None),
-                            ("Разрешаете обновить?", "yes"), ("В Рим или в Париж?", None), ("Кому отправить?", None), ("Оплатить счёт", "done"), ("Обновить? Рекомендую да", "advice"),
-                            ("Start? And pay?", None)):
-            self.assertEqual(ask(needs, needs, "", True)["yes"], want, needs)
+        self.assertTrue(ask("1. Send the letter? I recommend yes.\n2. Pay today?", None, "", False))             # not blocked, but the owner has to answer
         self.assertTrue(ask("Разрешаете до 22:00?", "Разрешаете до 22:00?", "", True)["hot"])
         last = "If not, shall I ask for it today and ask them not to stop the server?"             # Claude Code gives only the last sentence
         self.assertTrue(ask("**Waiting for your yes**\n1. A try.\n2. %s.\n\nIs there a bill? %s" % ("Two lists of tasks and some templates " * 3, last), last, last, True)["words"].startswith("Waiting for your yes"))
@@ -1367,11 +1355,10 @@ class T(unittest.TestCase):
         self.assertIn("**📋 Waiting for your answer: 2**", h.page())
         self.assertNotIn("beta", h.page())
         mine = [(k, v) for k, v in h.box.items() if v[1] == 1000]
-        self.assertEqual([v[2] for _, v in mine], [report.strip(), "==Shall I install the update tonight?=="])                 # two messages, nothing is copied
+        self.assertEqual([v[2] for _, v in mine], [report.strip(), "> **Shall I install the update tonight?**"])                 # two messages, nothing is copied
         msg, (number, _, _, keys) = mine[1]
-        self.assertIn("**1\\. 🔥 alpha**\n\n> [Shall I install the update tonight?](tg://resolve?domain=bot&post=%d&thread=1000)\n\n*tests passed; waits for a yes*" % number, h.page())
-        self.assertEqual([b["text"] for b in keys[0]], ["✅ Yes", "🕓 Later", "🗑 Remove"])
-        self.assertEqual(h.keys(2), ["🕓 Later", "🗑 Remove"])          # there is nothing to say yes to
+        self.assertIn("**1\\. 🔥 alpha**  \n*tests passed; waits for a yes*\n\n> [Shall I install the update tonight?](tg://resolve?domain=bot&post=%d&thread=1000)" % number, h.page())
+        self.assertEqual([[b["text"] for b in row] for row in keys], [["Yes, do it"], ["No, wait"], ["✍️ My own answer"], ["🕓 Later", "🗑 Remove"]])
         self.assertEqual(h.topics, {600, 1000, 1001, 1002})             # nothing is left of the measurement
         silent = [p["disable_notification"] for m, p in self.calls if m == "sendRichMessage" and p.get("message_thread_id") == 1000]
         self.assertEqual(silent, [True, False])              # one sound, and it comes with the question
@@ -1396,16 +1383,20 @@ class T(unittest.TestCase):
         x = h.item(1)
         self.assertLessEqual(x["num"], h.box[x["msg"]][0])               # never a later message
 
-    def test_questions_are_highlighted(self):
+    def test_questions_stand_in_a_frame(self):
         import questions
-        for text, want in (("Done. Shall I start? I recommend yes.", "Done. ==Shall I start?== I recommend yes."), ("**Start now?** I recommend yes.", "==**Start now?**== I recommend yes."),
-                           ("**What I need**\n1. Pay `x?` now?\n2. Call [Bob](https://a.b/?c)\n3. Why?", "**What I need**\n1. ==Pay `x?` now?==\n2. Call [Bob](https://a.b/?c)\n3. ==Why?=="),
-                           ("May I write:\n1. one;\n2. two?", "==May I write:==\n1. one;\n2. two?"), ("Разрешаете до 30.12: копию и ключ?", "==Разрешаете до 30.12: копию и ключ?=="),
-                           ("> Bob, when?\n\n| a? |\n|---|\n\n```\nb?\n```\n\n# Why?", None), ("Take a==b?", None), ("The plan is ready. I need your approval for the night. All is safe.", "The plan is ready. ==I need your approval for the night.== All is safe."),
-                           ("**What I need from you:**\n1. Pay the bill\n2. Call Bob", "==**What I need from you:**==\n1. Pay the bill\n2. Call Bob"), ("Жду одно слово: да.", "==Жду одно слово: да.=="), ("Нужно три ваших решения. Советую «да».", "==Нужно три ваших решения.== Советую «да»."),
-                           ("**Two things. Start?** Yes.", None), ("Nothing here.", None), ("It costs $5. Pay?", "It costs $5. ==Pay?=="), ("Pay $5?", None)):
-            self.assertEqual(questions.mark(text), want or text)
-            self.assertEqual(questions.mark(text).replace("==", ""), text.replace("==", ""))
+        for text, want in (("Done. Shall I start? I recommend yes.\n\nAll is safe.", "> Done. **Shall I start?** I recommend yes.\n\nAll is safe."), ("**Start** now? Yes.", "> **Start now?** Yes."),
+                           ("Look:\n1. Pay `x?` now?\n2. Call [Bob](https://a.b/?c)\n3. Done.\nEnd.", "Look:\n\n> 1. **Pay `x?` now?**\n\n2. Call [Bob](https://a.b/?c)\n3. Done.\nEnd."),
+                           ("**Questions for you**\n\n1. Why?\n2. Pay the bill\n\nThanks.", "**Questions for you**\n\n> 1. **Why?**\n> 2. Pay the bill\n\nThanks."),
+                           ("- a?\n- b?\n- c", "> - **a?**\n> - **b?**\n> - c"), ("May I write:\n1. one;\n2. two?", "> **May I write:**\n> 1. one;\n> 2. two?"),
+                           ("1. So?\n   - this\n   - that\n\n   I recommend this.\n2. Ready.", "> 1. **So?**\n>    - this\n>    - that\n>\n>    I recommend this.\n\n2. Ready."),
+                           ("1. So?\n   ```\n   x?\n\n   y\n   ```\n2. No.", "> 1. **So?**\n>    ```\n>    x?\n>\n>    y\n>    ```\n\n2. No."),
+                           ("> Bob, when?\n\n| a? |\n|---|\n\n```\nb?\n```\n\n# Why?", None), ("Nothing here.", None), ("The plan is ready. I need your approval for the night.", "> The plan is ready. **I need your approval for the night.**"),
+                           ("**What I need from you:**\n1. Pay the bill\n2. Call Bob", "> **What I need from you:**\n> 1. Pay the bill\n> 2. Call Bob"), ("Жду одно слово: да.", "> **Жду одно слово: да.**"),
+                           ("**Two things. Start?** Yes.", "> **Two things. Start?** Yes."), ("*Start?*", "> *Start?*"), ("A `code` b?\nand more", "> **A `code` b?**\n> and more")):
+            self.assertEqual(questions.frame(text), want or text)
+            words = lambda x: re.findall(r"[^\s>*]+", x)
+            self.assertEqual(words(questions.frame(text)), words(text))          # not a word is lost
 
     def test_quote_in_the_list(self):
         import questions
@@ -1424,6 +1415,10 @@ class T(unittest.TestCase):
         self.assertIs(questions.best(rich, "look into the folder with the file"), rich[0])
         self.assertIs(questions.best(rich[:1] + rich[2:], "xyz"), rich[2])
         self.assertIsNone(questions.best([], "a"))
+        bold = {"type": "bold", "text": "Shall I pay the bill today?"}
+        self.assertIs(questions.best(rich[:1] + [["1. ", bold, " I recommend yes."]], "Shall I pay the bill today?"), bold)            # only the question is quoted
+        frame = {"type": "blockquote", "blocks": [{"type": "list", "items": [{"blocks": [{"type": "paragraph", "text": [bold, " Yes."]}]}]}]}
+        self.assertEqual(questions.texts([{"type": "paragraph", "text": "a"}, frame]), ["a", [bold, " Yes."]])
 
     def test_question_without_a_number_gets_a_pointer(self):
         """The link of a line always leads to a message, and the quote of this message to the words themselves."""
@@ -1435,17 +1430,17 @@ class T(unittest.TestCase):
         x["at"] -= 61
         h.turn(2)
         self.assertNotEqual(x["msg"], old)
-        self.assertEqual((h.box[x["msg"]][0], h.keys(1)[-1], h.box[old][3]), (x["num"], "🗑 Remove", []))         # the buttons have moved
+        self.assertEqual((h.box[x["msg"]][0], h.keys(1)[0], h.keys(1)[-1], h.box[old][3]), (x["num"], "Yes, do it", "🗑 Remove", []))         # the buttons have moved
+        self.assertEqual(h.box[x["msg"]][2], "❓ **Choose the logo: red or blue**")            # the question itself and no phrase of the bot
         sent = [p for m, p in self.calls if m == "sendRichMessage" and p.get("reply_parameters")][-1]
         self.assertEqual((sent["reply_parameters"]["message_id"], sent["reply_parameters"]["quote_rich_texts"], sent["disable_notification"]), (old, ["The logo is ready in red and in blue."], True))
         self.assertIn("post=%d&thread=1000" % x["num"], h.page())
-        self.assertNotIn("rich", x)
         count = len(h.box)
         h.turn(3)
         self.assertEqual(len(h.box), count)                  # once
         h.tap(1, "late")
         self.assertIn("Tomorrow", h.keys(1))
-        h.st["outbox"].append({"topic": 1000, "to": h.where(1000), "md": "x", "silent": True, "reply": old, "quote": ["not there"]})
+        h.st["outbox"].append({"topic": 1000, "to": h.where(1000), "md": "x", "silent": True, "reply": old, "quote": "not there"})
         net = self.net
         self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "QUOTE_TEXT_INVALID"} if "quote_rich_texts" in p.get("reply_parameters", {}) else net(m, p)
         h.settle()
@@ -1470,23 +1465,119 @@ class T(unittest.TestCase):
     def test_answer_with_a_button(self):
         h = self.digest_hub()
         h.final("alpha", "Shall I start? I recommend yes.", "Shall I start? I recommend yes.")
-        self.assertEqual(h.keys(1)[0], "✅ As you advise")
-        h.tap(1, "yes")
-        self.assertEqual((h.got, h.keys(1)), ([], ["↩️ Take back: Yes, do as you advise."]))
+        h.choose(1, "Yes, do it")
+        self.assertEqual((h.got, h.keys(1)), ([], ["↩️ Take back: Yes, do it"]))
         h.tap(1, "back")                     # it was pressed by mistake
-        self.assertEqual((h.item(1)["state"], h.keys(1)[0], h.st["asks"]["mail"]), ("open", "✅ As you advise", []))
-        h.tap(1, "yes")
+        self.assertEqual((h.item(1)["state"], h.keys(1)[1], h.st["asks"]["mail"]), ("open", "No, wait", []))
+        h.choose(1, "No, wait")
         h.st["asks"]["mail"][0]["after"] -= 20
         h.turn()
-        self.assertEqual(h.got, [("alpha", "Yes, do as you advise.")])  # as if he had written it himself
-        self.assertEqual(h.keys(1), ["✅ Yes, do as you advise."])
+        self.assertEqual(h.got, [("alpha", "No, wait")])     # word for word what stands on the button
+        self.assertEqual(h.keys(1), ["✅ No, wait"])
         self.assertIn("**📋 Nobody waits for your answer**", h.page())
-        self.assertIn("1\\. alpha → **Yes, do as you advise.**", h.page())
+        self.assertIn("1\\. alpha → **No, wait**", h.page())
         h.tap(1, "back")                     # too late
         self.assertEqual((h.item(1)["state"], len(h.got)), ("sent", 1))
         self.assertEqual(len([v for v in h.box.values() if v[1] == 1000]), 1)               # no message about the answer
-        h.press("dg:yes:unknown", 5001)      # a button from last week
+        h.press("dg:o0-1234:unknown", 5001)  # a button from last week
         self.assertEqual(h.box[5001][3] if 5001 in h.box else [], [])
+        h.final("beta", "Shall I stop?", "Shall I stop?")
+        old = h.box[h.item(2)["msg"]][3][0][0]["callback_data"]
+        h.item(2)["options"] = ["Delete everything"]
+        h.press(old, h.item(2)["msg"])       # the button still shows another text
+        self.assertEqual((h.item(2)["state"], h.keys(2)[0], h.st["asks"]["mail"]), ("open", "Delete everything", []))
+
+    def test_suggested_answers(self):
+        """A small model reads the message of the question. It is slow, it can fail, and it does not decide who waits."""
+        import questions
+        h = self.digest_hub()
+        real = {"kind": "question", "about": "The shop has no labels", "options": ["Yes, print them", "Tomorrow"]}
+        h.reply = real
+        h.final("alpha", "The labels are ready, password: hunter2. " + "A long report. " * 80 + "\n\nShall I print them?", "Shall I print them?", "waits")
+        self.assertEqual(h.keys(1)[:2], ["Yes, print them", "Tomorrow"])
+        self.assertIn("**1\\. alpha**  \n*The shop has no labels*\n\n> [Shall I print them?](tg://", h.page())
+        self.assertEqual(len(h.asked), 1)
+        for part in ("The agent is called: alpha", "What it waits for: Shall I print them?", "The labels are ready", "Shall I print them?"):
+            self.assertIn(part, h.asked[0])
+        self.assertNotIn("hunter2", h.asked[0])
+        h.turn(3)
+        self.assertEqual((len(h.asked), "read" in h.item(1)), (1, False))        # once
+        h.digest_model = lambda text: h.asked.append(text) or 1 / 0
+        h.final("beta", "Shall I pay?", "Shall I pay?")
+        self.assertEqual((h.keys(2), h.thinking), (["✍️ My own answer", "🕓 Later", "🗑 Remove"], False))            # without suggestions everything else works
+        h.turn(3)
+        self.assertEqual(len(h.asked), 2)                    # not again and again
+        for _ in range(5):
+            h.item(2)["think"] = 0
+            h.turn()
+        self.assertEqual(len(h.asked), 4)                    # three attempts
+        h.item(2)["tries"] = 1
+        h.digest_model = lambda text: h.asked.append(text) or real
+        h.item(2)["think"] = 0
+        h.turn()
+        self.assertEqual(h.keys(2)[0], "Yes, print them")
+        h.answers_model, count = "off", len(h.asked)
+        h.final("gamma", "Shall I call Bob?", "Shall I call Bob?")
+        self.assertEqual((h.keys(3)[0], len(h.asked)), ("✍️ My own answer", count))
+        accept = questions.accept
+        self.assertEqual(accept({"kind": "question", "about": " a\nb ", "options": ["Yes,  do", "yes do!", "", "x" * 60, "“No”", "Later", "Never"]}), {"kind": "question", "about": "a b", "options": ["Yes, do", "No", "Later"]})
+        self.assertEqual(accept({"kind": "todo", "options": ["Done", "No"]}), {"kind": "todo", "about": "", "options": ["Done"]})
+        self.assertEqual(accept({"kind": "?", "about": None, "options": "Yes"}), {"kind": "question", "about": "", "options": []})
+        self.assertLess(len(questions.request("a", "b", "c", "d" * 90000)), 7300)
+
+    def test_answer_that_is_given_while_the_model_reads(self):
+        h = self.digest_hub(("alpha",))
+        late = []
+        h.spawn = lambda f, *a, **k: late.append((f, a))
+        h.final("alpha", "Shall I print them?", "Shall I print them?")
+        h.turn(3)
+        self.assertEqual((len(late), h.keys(1)), (1, []))    # one at a time; the buttons come with its answer
+        h.digest_heard(1000, hub.time.time())
+        (work, args), = late
+        work(*args)
+        h.turn()
+        self.assertEqual((h.item(1)["state"], h.keys(1), h.thinking), ("closed", [], False))
+
+    def test_what_is_no_question(self):
+        h = self.digest_hub()
+        h.reply = {"kind": "todo", "about": "Seven messages were not delivered", "options": ["Done"]}
+        h.final("alpha", "Pass on the seven messages by hand.", "Pass on the seven messages by hand")
+        h.reply = {"kind": "none", "about": "", "options": []}
+        h.final("beta", "The letter is with Bob, I wait for his answer.", "wait for the answer of Bob")
+        self.assertIn("**📋 Nobody waits for your answer**\n\n**🛠 Only you can do this: 1**\n\n**1\\. alpha**  \n*Seven messages were not delivered*\n\n> [Pass on the seven messages by hand](", h.page())
+        self.assertNotIn("beta", h.page().split("✅")[0])
+        self.assertEqual(h.keys(1), [])
+        h.item(1)["at"] -= 61                # nothing in the message shows that it asks: it gets a line of its own
+        h.turn(2)
+        self.assertEqual(h.box[h.item(1)["msg"]][2], "🛠 **Pass on the seven messages by hand**")
+        self.assertEqual(h.keys(1), ["Done", "✍️ My own answer", "🕓 Later", "🗑 Remove"])
+        h.final("gamma", "I wait for Bob. Or shall I call him?", "Shall I call him?")
+        self.assertIn("**📋 Waiting for your answer: 1**\n\n**3\\. gamma**", h.page())        # it asks, whatever the model says
+        h.write("1 done")
+        h.press("dg:go:70")
+        self.assertEqual(h.got, [("alpha", "done")])
+
+    def test_own_answer(self):
+        h = self.digest_hub(("alpha", "beta"))
+        h.final("alpha", "Shall I start?", "Shall I start?")
+        h.final("beta", "Red or blue?", "Red or blue?")
+        h.tap(1, "own")
+        prompt = max(h.box)
+        sent = [p for m, p in self.calls if m == "sendRichMessage"][-1]
+        self.assertEqual((sent["message_thread_id"], sent["reply_parameters"]["message_id"], sent["reply_markup"]["force_reply"]), (1000, h.item(1)["msg"], True))
+        self.assertTrue(sent["reply_parameters"]["quote_rich_texts"])
+        h.tap(1, "own")                      # again: the first one goes away
+        self.assertNotIn(prompt, h.box)
+        prompt = max(h.box)
+        h.write("only after lunch", 90, thread=None, reply_to_message={"message_id": prompt, "text": "Write"})                # in the common list
+        h.turn()
+        self.assertEqual((h.got, h.item(1)["state"], prompt in h.box), ([("alpha", "only after lunch")], "sent", False))
+        self.assertIn("💬 only after lunch", [v[2] for v in h.box.values() if v[1] == 1000])           # in its topic it can be seen too
+        h.tap(2, "own")
+        h.write("green", 91, thread=1001, reply_to_message={"message_id": max(h.box), "text": "Write"})
+        h.turn()
+        self.assertEqual(h.got[-1], ("beta", "green"))
+        self.assertEqual([v[2] for v in h.box.values() if v[1] == 1001 and "green" in v[2]], [])       # his own message stands there already
 
     def test_postpone_and_remove(self):
         h = self.digest_hub()
@@ -1558,10 +1649,10 @@ class T(unittest.TestCase):
         first, second = h.item(1), h.item(2)
         self.assertIn("**2\\. alpha**\n\n> [Which color for the logo?](tg://resolve?domain=bot&post=%d&thread=1000)" % second["num"], h.page())
         self.assertRegex(h.page(), r"Earlier, not answered: \[\d\d:\d\d\]\(tg://resolve\?domain=bot&post=%d&thread=1000\)" % first["num"])
-        h.tap(1, "yes")
+        h.choose(1, "Yes, do it")
         h.st["asks"]["mail"][0]["after"] -= 20
         h.turn()
-        self.assertRegex(h.got[0][1], r'Answer to your question of \d\d:\d\d \("Shall I update the shop tonight\?"\): Yes\.')
+        self.assertRegex(h.got[0][1], r'Answer to your question of \d\d:\d\d \("Shall I update the shop tonight\?"\): Yes, do it')
         self.assertEqual(h.item(2)["state"], "open")
         h.final("alpha", "Now all of it. The color for the logo: which one do you want?", "The color for the logo: which one do you want?")
         self.assertEqual([x["n"] for x in h.digest_open()], ["2"])       # repeated: the number stays, the buttons are under the newer message
@@ -1577,14 +1668,14 @@ class T(unittest.TestCase):
         for text in ("Решения, которые жду от вас, не изменились. Они в `a.md`.", "Нового вопроса к вам нет, жду ответа по списку выше.", "My question about the shop still stands."):
             h.final("alpha", text, text)
             self.assertEqual([(x["n"], x["msg"]) for x in h.digest_open()], [("2", first)], text)
-        self.assertEqual(h.keys(2)[0], "✅ As you advise")
+        self.assertEqual(h.keys(2)[0], "Yes, do it")
         h.final("alpha", "The two decisions above are still open. And one more: which color?", "Which color?")
         self.assertEqual(len(h.digest_open()), 2)            # this one asks something
         h.final("alpha", "The report. " * 90 + "\n\n**I have put all open questions into one list.** I recommend yes to all three, one line is enough.\n\n1. The shop.\n2. The color.\n3. The logo.", "answer the three points")
         x, = h.digest_open()                 # the older ones stand there too
-        self.assertTrue(h.box[x["msg"]][2].startswith("==**I have put all open questions into one list.**=="))
+        self.assertTrue(h.box[x["msg"]][2].startswith("> **I have put all open questions into one list.**"))
         self.assertIn("> [I have put all open questions into one list.](tg://", h.page())
-        self.assertEqual((x["yes"], [b["text"] for b in h.box[first][3] for b in b]), ("advice", []))
+        self.assertEqual(h.box[first][3], [])
         self.assertNotIn("Earlier", h.page())
 
     def test_claude_code_judges_after_the_answer(self):
@@ -1652,7 +1743,8 @@ class T(unittest.TestCase):
         h.turn(3)
         self.assertEqual(h.got, [("alpha", "yes"), ("beta", "no, wait")])
         self.assertIn("✅ Sent.", h.box[shown][2])
-        self.assertIn("> 💬 no, wait", [v[2] for v in h.box.values() if v[1] == 1001])        # what he has said stands in the topic too
+        self.assertIn("💬 no, wait", [v[2] for v in h.box.values() if v[1] == 1001])          # what he has said stands in the topic too, as a reply to the words of the question
+        self.assertEqual([p["reply_parameters"]["quote_rich_texts"] for m, p in self.calls if m == "sendRichMessage" and "💬 no, wait" in p["rich_message"]["markdown"]], [["> **Shall I go on with beta?**"]])
         self.assertEqual(h.keys(1), [])
         self.assertIn("**📋 Waiting for your answer: 2**", h.page())
         h.write("3 yes", 71)
@@ -1748,7 +1840,7 @@ class T(unittest.TestCase):
             for _ in range(n):
                 h.turn()
                 for sid in h.st["asks"]["woken"]:
-                    h.st["asks"]["woken"][sid] -= 9      # some seconds later
+                    h.st["asks"]["woken"][sid] -= 21     # some seconds later
                     h.rows[sid].update(pid=1, status="busy")
         h.turn(5)
         self.assertEqual(len(h.got), 1)      # one after another: a new process takes its memory in some seconds
@@ -1757,9 +1849,9 @@ class T(unittest.TestCase):
         hub.free_memory = lambda: 4.0
         turns(2)
         self.assertEqual(len(h.got), 5)      # there is room
-        hub.free_memory = lambda: 1.0
+        hub.free_memory = lambda: 0.5
         turns(3)
-        self.assertEqual(len(h.got), 5)
+        self.assertEqual(len(h.got), 5)      # and now there is none
         for sid in h.st["asks"]["woken"]:    # they have finished
             h.st["asks"]["woken"][sid] -= 100
             h.rows[sid]["status"] = "idle"
@@ -1801,7 +1893,7 @@ class T(unittest.TestCase):
         self.assertEqual((h2.st["asks"]["topic"], h2.st["asks"]["name"], h2.st["asks"]["items"], "digest" in h2.st), (77, "My list", [], False))
         h = self.digest_hub(("alpha",))
         h.st["asks"]["items"].append({"n": "320", "id": "old-1", "topic": 1000, "state": "open", "old": hub.time.time(), "needs": "Pay the bill?", "words": "Pay the bill?", "at": 5, "msg": None, "num": None,
-                                      "until": 0, "done": 0, "answer": "", "note": "", "yes": None, "hot": False})
+                                      "until": 0, "done": 0, "answer": "", "note": "", "hot": False})
         h.turn()
         self.assertIn("Nobody waits", h.page())
         h.write("320 paid")
@@ -1843,7 +1935,7 @@ class T(unittest.TestCase):
         h.st["asks"]["list"] = None
         h.turn()
         self.assertIsNone(h.st["asks"]["topic"])             # it does not come back by itself
-        self.assertEqual(h.keys(2), ["🕓 Later", "🗑 Remove"])           # the buttons work without the list
+        self.assertEqual(h.keys(2)[-2:], ["🕓 Later", "🗑 Remove"])           # the buttons work without the list
         h.on_message(self.msg(75, 1000, text="/digest"))
         h.settle()
         home = h.st["asks"]["topic"]
