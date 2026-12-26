@@ -57,7 +57,8 @@ INBOX = os.path.join(BASE, "inbox")
 HUBS, LOCK = [], threading.RLock()       # several bots in one process share the sessions
 SYNC_S = 3
 PACE_S = 0.35             # between two calls of sender()
-A_MINUTE = {"send": 25, "edit": 8, "draft": 20, "other": 25}       # calls of each kind to one chat. Too many edits cost a ban of three hours
+A_MINUTE = {"send": 25, "edit": 20, "draft": 20, "other": 25}      # calls of each kind to one chat
+A_QUARTER = {"edit": 120}  # and in a quarter of an hour: hundreds of edits cost a ban of three hours, some at once for taps on buttons do not
 CARD_S = 300              # so often it is looked at whether the settings were changed on the computer, for the pinned summary of a session
 OPEN_S = 20               # an idle connection is not used again after this time
 DRAFT_REFRESH_S = 4       # the timer in the status line ticks; a draft itself lives ~30 s
@@ -876,7 +877,7 @@ class Hub(Groups):
         self.live = {}          # sessionId -> runtime-only data (draft, activity)
         self.calls = {}         # key -> (method, params, done, attempts, time of the next one): the latest call wins
         self.flood = {}         # (chat, kind of call) -> time before which Telegram accepts no such call
-        self.made, self.a_minute = [], dict(A_MINUTE)            # made: [(time, chat, kind)] of the last minute, see may_call()
+        self.made, self.a_minute = [], dict(A_MINUTE)            # made: [(time, chat, kind)] of the last quarter of an hour, see may_call()
         self.ban, self.calm = 0, 0           # until when Telegram takes no messages for the owner, if it is more than some minutes; then half an hour of half the calls
         self.down = False       # the last call did not reach Telegram
         self.wake, self.todo = threading.Event(), threading.Event()      # for sender() and worker()
@@ -1038,7 +1039,7 @@ class Hub(Groups):
             if spot == (self.owner, "send") and self.flood[spot] > time.time() + 300:
                 self.ban = self.flood[spot]
         if chat:
-            self.made = [x for x in self.made if x[0] > time.time() - 60] + [(time.time(), *spot)]
+            self.made = [x for x in self.made if x[0] > time.time() - 900] + [(time.time(), *spot)]
         if not r.get("ok") and method != "getUpdates" and not unchanged(r):
             self.log("tg", method, r.get("description"))
         return r
@@ -1254,8 +1255,8 @@ class Hub(Groups):
     def may_call(self, method, chat, room=0):
         """Telegram limits every kind of call for itself: when it takes no edits, new messages still arrive. room: calls that are kept for others."""
         spot, now = (chat, kind_of(method)), time.time()
-        most = self.a_minute[spot[1]] // (2 if now < self.calm else 1)
-        return self.flood.get(spot, 0) <= now and sum(x[1:] == spot and x[0] > now - 60 for x in self.made) < most - room
+        most, made = self.a_minute[spot[1]] // (2 if now < self.calm else 1), [x[0] for x in self.made if x[1:] == spot]
+        return self.flood.get(spot, 0) <= now and sum(at > now - 60 for at in made) < most - room and len(made) < max(self.a_minute[spot[1]], A_QUARTER.get(spot[1], 10 ** 6))
 
     def flush(self):
         """Send one message or make one delayed call. False: nothing can be sent now."""
@@ -2558,6 +2559,13 @@ class Hub(Groups):
             d["at"] = 0                      # show it in the list at once
             self.digest_show(now)
             self.save()
+
+    def digest_tap(self, data):
+        """The note that Telegram shows at once after a tap on a suggested answer: the button itself changes some seconds later."""
+        what, _, key = data[3:].partition(":") if re.match(r"dg:o\d", data) else ("", "", "")
+        x = self.digest_item(key) if key else None
+        option = next((text for i, text in enumerate(x.get("options") or []) if what == "o%d-%s" % (i, tag(text))), None) if x else None
+        return option and (self.t("In %d seconds I send: %s") % (UNDO_S, option) if x["state"] == "open" else self.t("Answered already: %s") % (x["answer"] or "✅"))
 
     def digest_own(self, x):
         """A message that opens the input field. The reply to it answers this question, wherever it is written: on Android a link opens the common
@@ -3972,7 +3980,8 @@ class Hub(Groups):
             self.texts = {**dict(list(self.texts.items())[-100:]), t["message_id"]: plain(t)}
         q, m, g = u.get("callback_query"), u.get("message") or {}, u.get("stopped_message_generation")
         if q and (q.get("from") or {}).get("id") == self.owner:
-            self.api("answerCallbackQuery", _read=10, callback_query_id=q["id"])     # valid only for some seconds
+            note = self.digest_tap(q.get("data") or "")
+            self.api("answerCallbackQuery", _read=10, callback_query_id=q["id"], **({"text": note[:190]} if note else {}))     # valid only for some seconds
         mine = lambda x: x.get("chat", {}).get("id") == self.owner
         press = g if g else m if not m.get("forward_origin") and ((m.get("text") or "").split("@")[0].split() or [""])[0].lower() == "/stop" else {}
         topic = self.topic_of(press)

@@ -654,6 +654,8 @@ TEXTS = {
     "Tomorrow": "Завтра",
     "In 3 days": "Через 3 дня",
     "In a week": "Через неделю",
+    "In %d seconds I send: %s": "Через %d секунд отправлю: %s",
+    "Answered already: %s": "Уже отвечено: %s",
     "✍️ My own answer": "✍️ Свой ответ",
     "✍️ Write your answer. It goes to this question.": "✍️ Напиши ответ, он уйдёт на этот вопрос.",
     "Your answer": "Твой ответ",

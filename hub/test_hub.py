@@ -588,6 +588,13 @@ class T(unittest.TestCase):
         for _ in range(200):
             h.flush()
         self.assertEqual(count()["editMessageText"], 2 * hub.A_MINUTE["edit"])
+        for n in range(6):                   # some minutes more
+            h.made = [(at - 40, *x) for at, *x in h.made]
+            for i in range(20):
+                h.later(("msg", 1, 1000 * n + i), "editMessageText", chat_id=1, message_id=1000 * n + i, text="z")
+            for _ in range(21):
+                h.flush()
+        self.assertEqual(count()["editMessageText"], hub.A_QUARTER["edit"])
 
     def test_flood_limit(self):
         import time
@@ -1467,7 +1474,11 @@ class T(unittest.TestCase):
     def test_answer_with_a_button(self):
         h = self.digest_hub()
         h.final("alpha", "Shall I start? I recommend yes.", "Shall I start? I recommend yes.")
+        data = h.box[h.item(1)["msg"]][3][0][0]["callback_data"]
+        h.accept({"update_id": 1, "callback_query": {"id": "q", "from": {"id": 1}, "data": data, "message": {"message_id": h.item(1)["msg"], "chat": {"id": 1}}}})
+        self.assertEqual([p.get("text") for m, p in self.calls if m == "answerCallbackQuery"], ["In 10 seconds I send: Yes, do it"])          # at once
         h.choose(1, "Yes, do it")
+        self.assertEqual(h.digest_tap(data), "Answered already: Yes, do it")
         self.assertEqual((h.got, h.keys(1)), ([], ["↩️ Take back: Yes, do it"]))
         h.tap(1, "back")                     # it was pressed by mistake
         self.assertEqual((h.item(1)["state"], h.keys(1)[1], h.st["asks"]["mail"]), ("open", "No, wait", []))
