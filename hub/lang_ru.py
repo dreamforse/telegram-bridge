@@ -531,6 +531,8 @@ TEXTS = {
     "⏳ Telegram takes no messages from the bot until %s. The sessions work, nothing is lost.":
         "⏳ Telegram не принимает сообщения от бота до %s. Сессии работают, ничего не потеряно.",
     "The last answer:": "Последний ответ:",
+    "❓ **This waits for your answer.** Tap the quote above: the question is marked in the message.":
+        "❓ **Это ждёт твоего ответа.** Нажми на цитату выше: вопрос подсветится в самом сообщении.",
     "*The state and the used context: /info*": "*Состояние и занятый контекст: /info*",
     "✅ As you advise": "✅ Как советуешь",
     "➕ It is a new task": "➕ Это новая задача",

@@ -146,11 +146,12 @@ What limits a group session:
 
 Many sessions ask you something, and the questions drown in their topics. Two things help:
 
-- **The question stands alone.** If a long answer ends with a question, the hub sends this part as a message of its own, with buttons under it:
+- **The question stands alone and is highlighted.** If a long answer ends with a question, the hub sends this part as a message of its own, marks
+  the questions in it with a highlighter and puts buttons under it:
   "✅ Yes" or "✅ As you advise" when such an answer fits, "🕓 Later" (tomorrow, in 3 or 7 days) and "🗑 Remove". An answer given with a button
   leaves after 10 seconds, until then you can take it back. Or just write in the topic: that closes the question too.
-- **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line shows the question in the words of the session
-  and is a link to that message. The list keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of
+- **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line quotes the session, and the question in the
+  quote is the link to that message. The list keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of
   its topic. Topics of waiting sessions also get the icon ❓.
 
 You can answer from the list as well, in one message: `1. yes; 2. I pay it myself; 5-7. later`, or every answer on a line of its own. Leave out
@@ -170,7 +171,9 @@ Any session can show you the list. `python hub/send.py --install-skill` teaches 
 hub/send.py --digest --print` prints it with the links.
 
 How the links work: Telegram opens a message of a private chat by its number in **your** account, and the Bot API tells only the number in the
-account of the bot. A new topic shows a number of your account, so the hub makes a topic right before such a message and deletes it at once.
+account of the bot. A new topic shows a number of your account, so the hub makes a topic right before such a message and deletes it at once. If
+a message was sent without that, the hub adds a short one that replies to it: the link leads there, and a tap on its quote marks the words in
+the message itself.
 
 ## Files from sessions
 

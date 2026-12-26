@@ -1314,7 +1314,7 @@ class Hub(Groups):
             return
         extra = {"reply_markup": {"inline_keyboard": x["kb"]}} if x.get("kb") else {}
         if x.get("reply"):
-            extra["reply_parameters"] = {"message_id": x["reply"], "allow_sending_without_reply": True}
+            extra["reply_parameters"] = {"message_id": x["reply"], "allow_sending_without_reply": True, **({"quote_rich_texts": x["quote"]} if x.get("quote") else {})}
         number = self.next_message() if x.get("exact") else None
         r = self.api("sendRichMessage" if rich else "sendMessage", disable_notification=x["silent"], **x["to"], **extra,
                      **({"rich_message": {"markdown": x["md"]}} if rich else {"text": x["text"]}))
@@ -1322,7 +1322,10 @@ class Hub(Groups):
             self.later(("gone", number - 1), "deleteForumTopic", chat_id=self.owner, message_thread_id=number - 1)
         code, why = r.get("error_code"), str(r.get("description"))
         if r.get("ok"):
-            self.delivered(x, r["result"]["message_id"], number)
+            self.delivered(x, r["result"]["message_id"], number, (r["result"].get("rich_message") or {}).get("blocks"))
+        elif x.get("quote") and code == 400:
+            x.pop("quote")                   # the message has changed or is not there any more
+            return
         elif code in (401, 429) or r.get("unsent"):
             return                           # certainly not sent
         elif code is None or code >= 500:
@@ -1364,8 +1367,8 @@ class Hub(Groups):
         topic = (r.get("result") or {}).get("message_thread_id")
         return topic + 1 if topic else None
 
-    def delivered(self, x, msg, number=None):
-        """number: that of the message in the account of the owner, see next_message()"""
+    def delivered(self, x, msg, number=None, blocks=None):
+        """number: that of the message in the account of the owner, see next_message(); blocks: the message as Telegram has stored it"""
         topic, d = x["topic"], self.st["asks"]
         if topic and not self.group_of(topic):       # a reply goes to the session of the message, wherever it is written
             self.st["msgs"] = dict(list(self.st["msgs"].items())[-1500:], **{str(msg): topic})
@@ -1381,7 +1384,11 @@ class Hub(Groups):
             if topic > 0:
                 self.later(("pin", topic), "pinChatMessage", chat_id=self.owner, message_id=msg, disable_notification=True)
         if ln and x.get("final") and (ln.get("final") or {}).get("id") == x["final"]:
-            ln["final"].update(msg=msg, num=number)
+            ln["final"].update(msg=msg, num=number, **({} if number or "text" not in ln["final"] else {"rich": questions.texts(blocks)[-12:]}))
+        q = self.digest_item(x["point"]) if x.get("point") else None
+        if q:
+            q.update(msg=msg, num=number, keys=q["yes"] or "-")
+            self.digest_buttons(q)           # it may have been answered in the meantime
         if ln and ln["ask"] and x.get("ask") == [ln["ask"]["n"], ln["ask"]["i"]]:
             ln["ask"].update(msg=msg, num=number)
         if x.get("perm"):
@@ -1412,7 +1419,7 @@ class Hub(Groups):
             return ""
         xs = [x for x in self.st["outbox"] if x["topic"] == topic and x.get("of")]
         text = "\n\n".join(x["md"] for x in xs if x["of"] == xs[-1]["of"])
-        text = re.sub(r"(?m)\*\*|`|^#+ |</?(?:details|summary)>", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text))
+        text = re.sub(r"(?m)\*\*|==|`|^#+ |</?(?:details|summary)>", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text))
         return self.t("⏳ Telegram takes no messages from the bot until %s. The sessions work, nothing is lost.") % time.strftime("%H:%M", time.localtime(self.ban + 30)) + (
             "\n\n" + self.t("The last answer:") + "\n\n" + (text if len(text) < 3000 else "…" + text[-3000:]) if text else "")
 
@@ -2125,7 +2132,7 @@ class Hub(Groups):
             self.say(topic, report, silent=True, of=str(entry.get("uuid")))
         f = ln["final"] = {"id": str(entry.get("uuid")), "at": unix(entry.get("timestamp")) or time.time(), "msg": None, "num": None, "text": question[-4000:]}
         guess = questions.ask(f["text"], None, None, True) if asks else None               # with buttons at once: every later change is an edit
-        self.say(topic, question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], of=f["id"], exact=asks,
+        self.say(topic, questions.mark(question) if asks else question, silent=sound != "all" and not (sound == "need" and asks), final=f["id"], of=f["id"], exact=asks,
                  buttons=self.digest_keys(f["id"], guess["yes"]) if guess else None)
         f["keys"] = guess["yes"] or "-" if guess else None
 
@@ -2136,6 +2143,7 @@ class Hub(Groups):
         with self.lock:
             now, d = time.time(), self.st["asks"]
             self.digest_numbers()
+            self.digest_point(now)
             for sid, ln in list(self.st["links"].items()):
                 if ln["topic"] > 0:
                     self.digest_judge(sid, ln, self.sessions.get(sid) or {}, now)
@@ -2150,6 +2158,18 @@ class Hub(Groups):
             self.digest_show(now)
             self.save()
 
+    def digest_point(self, now):
+        """A question whose message has no exact number gets a short message in its topic that replies to it: the link leads there, and a tap on the
+        quote marks these words in the message itself. One in every pass of the loop."""
+        for x in self.digest_open():
+            if x["msg"] and not x["num"] and not x.get("point") and not x["id"].startswith("w:") and now - x["at"] > 60:
+                quote_, x["point"] = questions.best(x.pop("rich", None), x["needs"], x["words"]), True
+                old, x["keys"] = x["msg"], None
+                self.later(("keys", old), "editMessageReplyMarkup", chat_id=self.owner, message_id=old, reply_markup={"inline_keyboard": []})
+                self.say(x["topic"], self.t("❓ **This waits for your answer.** Tap the quote above: the question is marked in the message."), silent=True, reply_to=old, point=x["id"],
+                         exact=True, buttons=self.digest_keys(x["id"], x["yes"]), quote=[quote_] if quote_ else None)
+                return
+
     def digest_numbers(self):
         """The exact numbers of questions that were sent without one, because nothing in their words showed that they ask. shift: how far the
         numbers of the owner's account are ahead, from which to which message. It only grows, so between two equal measurements it is known."""
@@ -2157,6 +2177,7 @@ class Hub(Groups):
         for x in self.digest_open() if s else []:
             if x["msg"] and not x["num"] and s[1] <= x["msg"] <= s[2]:
                 x["num"] = x["msg"] + s[0]
+                x.pop("rich", None)
 
     def digest_judge(self, sid, ln, row, now):
         """Does this session wait for the owner? A window with buttons, or a last answer after which Claude Code calls the session blocked."""
@@ -2181,7 +2202,8 @@ class Hub(Groups):
         if again and not whole and any(not x["id"].startswith("w:") for x in self.digest_open(ln["topic"])):
             return                           # only a reminder: the question itself stays in the list
         if new and not questions.alike(ln.get("dropped"), new["needs"]):     # dropped: the owner has removed this question
-            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], "keys": f.get("keys"), **new}, whole)
+            self.digest_add(ln, {"id": f["id"], "at": f["at"], "msg": f["msg"], "num": f["num"], "keys": f.get("keys"), "rich": f.pop("rich", None), **new}, whole)
+        f.pop("rich", None)
 
     def digest_add(self, ln, new, whole=False):
         """A new question: {id, at, msg, num: its message, needs: the question as Claude Code gives it, words: as the session asks it, note: the
@@ -2309,9 +2331,10 @@ class Hub(Groups):
         for topic, xs in sorted(by.items(), key=lambda i: int(i[1][-1]["n"])):
             x = xs[-1]
             hot = x["hot"] and now - x["at"] < 18 * 3600         # "today" of yesterday is over
-            text = "**%s\\. %s%s**  \n[%s](%s)" % (x["n"], "🔥 " if hot else "", md(self.topic_name(topic)), md(questions.short(x["words"], 230)), url(x))
-            text += "  \n*%s*" % md(questions.short(x["note"], 140)) if x["note"] else ""
-            text += "  \n" + self.t("Earlier, not answered: %s") % " · ".join("[%s](%s)" % (clock(self.t, stamp(y["at"])), url(y)) for y in xs[:-1][-5:]) if xs[:-1] else ""
+            text = "**%s\\. %s%s**\n\n> %s" % (x["n"], "🔥 " if hot else "", md(self.topic_name(topic)), questions.excerpt(
+                x["words"], 250, lambda t: "[%s](%s)" % (md(t), url(x)), md))
+            text += "\n\n*%s*" % md(questions.short(x["note"], 140)) if x["note"] else ""
+            text += "\n\n" + self.t("Earlier, not answered: %s") % " · ".join("[%s](%s)" % (clock(self.t, stamp(y["at"])), url(y)) for y in xs[:-1][-5:]) if xs[:-1] else ""
             room -= len(text.encode("utf-8")) + 2
             out, rest = (out + [text], rest) if room > 0 else (out, rest + 1)
         out = [self.t("**📋 Waiting for your answer: %d**") % len(by) if by else self.t("**📋 Nobody waits for your answer**")] + out

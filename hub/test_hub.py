@@ -617,7 +617,7 @@ class T(unittest.TestCase):
         self.net = lambda m, p: {"ok": False, "error_code": 429, "parameters": {"retry_after": 11900}, "description": "Too Many Requests"} if m.startswith("editMessage") else net(m, p)
         h.final("beta", "The report. " * 90 + "\n\nShall I stop? I recommend yes.", "Shall I stop?")
         msg = h.item(2)["msg"]
-        self.assertEqual(h.box[msg][2], "Shall I stop? I recommend yes.")
+        self.assertEqual(h.box[msg][2], "==Shall I stop?== I recommend yes.")
         self.assertEqual([b["text"] for b in h.box[msg][3][0]], ["✅ As you advise", "🕓 Later", "🗑 Remove"])       # they came with the message
         h.st["asks"]["at"] -= 700
         h.digest_watch()
@@ -655,7 +655,7 @@ class T(unittest.TestCase):
         h.settle()
         first = sent()
         self.assertTrue(first[0].startswith("Report 3."))    # where he has written
-        self.assertEqual(first[1], "**Shall I go on with 3?**")
+        self.assertEqual(first[1], "==**Shall I go on with 3?**==")
         self.assertEqual(len(first), 12)                     # two messages of every session, the folded ones wait
         self.assertEqual({p["disable_notification"] for m, p in self.calls[-20:] if m == "sendRichMessage"}, {True})
         for x in h.st["outbox"]:
@@ -1269,7 +1269,8 @@ class T(unittest.TestCase):
                     h.topics.add(h.count["owner"])
                     return {"message_thread_id": h.count["owner"]}
                 h.box[h.count["bot"]] = [h.count["owner"], topic, (p.get("rich_message") or {}).get("markdown") or p.get("text"), (p.get("reply_markup") or {}).get("inline_keyboard", [])]
-                return {"message_id": h.count["bot"]}
+                lines = [x for x in h.box[h.count["bot"]][2].split("\n") if x.strip()]
+                return {"message_id": h.count["bot"], "rich_message": {"blocks": [{"type": "paragraph", "text": x} for x in lines]}}
             return {"ok": True, "result": True}
         self.net, h.spawn = net, lambda f, *a, **k: f(*a, **k)
         h.job = lambda sid: h.jobs.get(sid, {})
@@ -1364,9 +1365,9 @@ class T(unittest.TestCase):
         self.assertIn("**📋 Waiting for your answer: 2**", h.page())
         self.assertNotIn("beta", h.page())
         mine = [(k, v) for k, v in h.box.items() if v[1] == 1000]
-        self.assertEqual([v[2] for _, v in mine], [report.strip(), "Shall I install the update tonight?"])                 # two messages, nothing is copied
+        self.assertEqual([v[2] for _, v in mine], [report.strip(), "==Shall I install the update tonight?=="])                 # two messages, nothing is copied
         msg, (number, _, _, keys) = mine[1]
-        self.assertIn("**1\\. 🔥 alpha**  \n[Shall I install the update tonight?](tg://resolve?domain=bot&post=%d&thread=1000)  \n*tests passed; waits for a yes*" % number, h.page())
+        self.assertIn("**1\\. 🔥 alpha**\n\n> [Shall I install the update tonight?](tg://resolve?domain=bot&post=%d&thread=1000)\n\n*tests passed; waits for a yes*" % number, h.page())
         self.assertEqual([b["text"] for b in keys[0]], ["✅ Yes", "🕓 Later", "🗑 Remove"])
         self.assertEqual(h.keys(2), ["🕓 Later", "🗑 Remove"])          # there is nothing to say yes to
         self.assertEqual(h.topics, {600, 1000, 1001, 1002})             # nothing is left of the measurement
@@ -1392,6 +1393,59 @@ class T(unittest.TestCase):
         h.final("alpha", "The report. " * 90 + "\n\nShall I?", "Shall I?")
         x = h.item(1)
         self.assertLessEqual(x["num"], h.box[x["msg"]][0])               # never a later message
+
+    def test_questions_are_highlighted(self):
+        import questions
+        for text, want in (("Done. Shall I start? I recommend yes.", "Done. ==Shall I start?== I recommend yes."), ("**Start now?** I recommend yes.", "==**Start now?**== I recommend yes."),
+                           ("**What I need**\n1. Pay `x?` now?\n2. Call [Bob](https://a.b/?c)\n3. Why?", "**What I need**\n1. ==Pay `x?` now?==\n2. Call [Bob](https://a.b/?c)\n3. ==Why?=="),
+                           ("May I write:\n1. one;\n2. two?", "==May I write:==\n1. one;\n2. two?"), ("Разрешаете до 30.12: копию и ключ?", "==Разрешаете до 30.12: копию и ключ?=="),
+                           ("> Bob, when?\n\n| a? |\n|---|\n\n```\nb?\n```\n\n# Why?", None), ("Take a==b?", None), ("**Two things. Start?** Yes.", None), ("Nothing here.", None), ("It costs $5. Pay?", None)):
+            self.assertEqual(questions.mark(text), want or text)
+            self.assertEqual(questions.mark(text).replace("==", ""), text.replace("==", ""))
+
+    def test_quote_in_the_list(self):
+        import questions
+        show = lambda words, size=250: questions.excerpt(words, size, "[{}]".format, str)
+        self.assertEqual(show("Shall I start? I recommend yes. And pay?"), "[Shall I start?] I recommend yes. [And pay?]")
+        self.assertEqual(show("What I need from you: Start today? Pay the bill."), "What I need from you: [Start today?] Pay the bill.")
+        self.assertEqual(show("Allow until 30.12: a copy and a key?"), "[Allow until 30.12: a copy and a key?]")
+        self.assertEqual(show("Pay the bill by noon"), "[Pay the bill by noon]")
+        self.assertEqual(show("All in one list. The first is the shop."), "[All in one list.] The first is the shop.")
+        self.assertTrue(show("What waits for you: " + "one more thing. " * 12 + "Which of them first?").startswith("What waits for you: one more thing."))
+        self.assertRegex(show("Some long story. " * 12 + "It needs a line in the file. Add it?"), r"^….*It needs a line in the file\. \[Add it\?\]$")
+        self.assertLess(len(show("Shall I " + "do this " * 100 + "?", 200)), 220)
+        self.assertEqual(show("Why?"), "[Why?]")
+        rich = ["All is in the folder, start with the file about the shop and the bill.", ["Shall I pay ", {"type": "bold", "text": "the bill"}, "?"], "Which shop first?"]
+        self.assertIs(questions.best(rich, "Which shop first?", "Shall I pay the bill? Which shop first?"), rich[1])
+        self.assertIs(questions.best(rich, "look into the folder with the file"), rich[0])
+        self.assertIs(questions.best(rich[:1] + rich[2:], "xyz"), rich[2])
+        self.assertIsNone(questions.best([], "a"))
+
+    def test_question_without_a_number_gets_a_pointer(self):
+        """The link of a line always leads to a message, and the quote of this message to the words themselves."""
+        h = self.digest_hub(("alpha",))
+        h.final("alpha", "The report. " * 90 + "\n\nThe logo is ready in red and in blue.\n\nBoth files are there.", "Choose the logo: red or blue")
+        x = h.item(1)
+        old = x["msg"]
+        self.assertIsNone(x["num"])
+        x["at"] -= 61
+        h.turn(2)
+        self.assertNotEqual(x["msg"], old)
+        self.assertEqual((h.box[x["msg"]][0], h.keys(1)[-1], h.box[old][3]), (x["num"], "🗑 Remove", []))         # the buttons have moved
+        sent = [p for m, p in self.calls if m == "sendRichMessage" and p.get("reply_parameters")][-1]
+        self.assertEqual((sent["reply_parameters"]["message_id"], sent["reply_parameters"]["quote_rich_texts"], sent["disable_notification"]), (old, ["The logo is ready in red and in blue."], True))
+        self.assertIn("post=%d&thread=1000" % x["num"], h.page())
+        self.assertNotIn("rich", x)
+        count = len(h.box)
+        h.turn(3)
+        self.assertEqual(len(h.box), count)                  # once
+        h.tap(1, "late")
+        self.assertIn("Tomorrow", h.keys(1))
+        h.st["outbox"].append({"topic": 1000, "to": h.where(1000), "md": "x", "silent": True, "reply": old, "quote": ["not there"]})
+        net = self.net
+        self.net = lambda m, p: {"ok": False, "error_code": 400, "description": "QUOTE_TEXT_INVALID"} if "quote_rich_texts" in p.get("reply_parameters", {}) else net(m, p)
+        h.settle()
+        self.assertEqual((h.st["outbox"], h.box[max(h.box)][2]), ([], "x"))          # without the quote it still arrives
 
     def test_number_that_is_known_later(self):
         h = self.digest_hub(("alpha", "beta"))
@@ -1498,7 +1552,7 @@ class T(unittest.TestCase):
         h.final("alpha", "I am ready with the copies.", None, "ready", state="done")
         self.assertIn("**📋 Waiting for your answer: 1**", h.page())            # one line for every session
         first, second = h.item(1), h.item(2)
-        self.assertIn("**2\\. alpha**  \n[Which color for the logo?](tg://resolve?domain=bot&post=%d&thread=1000)" % second["num"], h.page())
+        self.assertIn("**2\\. alpha**\n\n> [Which color for the logo?](tg://resolve?domain=bot&post=%d&thread=1000)" % second["num"], h.page())
         self.assertRegex(h.page(), r"Earlier, not answered: \[\d\d:\d\d\]\(tg://resolve\?domain=bot&post=%d&thread=1000\)" % first["num"])
         h.tap(1, "yes")
         h.st["asks"]["mail"][0]["after"] -= 20
@@ -1525,6 +1579,7 @@ class T(unittest.TestCase):
         h.final("alpha", "The report. " * 90 + "\n\n**I have put all open questions into one list.** I recommend yes to all three, one line is enough.\n\n1. The shop.\n2. The color.\n3. The logo.", "answer the three points")
         x, = h.digest_open()                 # the older ones stand there too
         self.assertTrue(h.box[x["msg"]][2].startswith("**I have put all"))
+        self.assertIn("> [I have put all open questions into one list.](tg://", h.page())
         self.assertEqual((x["yes"], [b["text"] for b in h.box[first][3] for b in b]), ("advice", []))
         self.assertNotIn("Earlier", h.page())
 
@@ -1560,15 +1615,15 @@ class T(unittest.TestCase):
         h.settle()
         h.turn()
         page = h.page()
-        self.assertIn("**1\\. alpha**  \n[Red or blue?](tg://resolve?domain=bot&post=%d&thread=1000)" % h.box[a["ask"]["msg"]][0], page)
-        self.assertIn("**2\\. beta**  \n[It asks for a permission.](tg://resolve?domain=bot&post=%d&thread=1001)" % h.box[b["perm"]["msg"]][0], page)
+        self.assertIn("**1\\. alpha**\n\n> [Red or blue?](tg://resolve?domain=bot&post=%d&thread=1000)" % h.box[a["ask"]["msg"]][0], page)
+        self.assertIn("**2\\. beta**\n\n> [It asks for a permission.](tg://resolve?domain=bot&post=%d&thread=1001)" % h.box[b["perm"]["msg"]][0], page)
         self.assertNotIn("🕓", str(h.box[a["ask"]["msg"]][3]))          # the window has its own buttons
         h.write("1 red; 2 yes")
         self.assertIn("Question 1, 2 has buttons", h.box[max(h.box)][2])
         h.answer("alpha", a, "Red")
         h.turn()                             # between two questions of the window
         h.turn()
-        self.assertIn("**1\\. alpha**  \n[Big or small?]", h.page())
+        self.assertIn("**1\\. alpha**\n\n> [Big or small?]", h.page())
         rows, h.sessions = h.sessions, {}    # the list of sessions was not available for a moment
         h.turn()
         h.sessions = rows

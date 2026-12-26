@@ -2,6 +2,8 @@
 (ask()), and what the owner has answered by numbers (parse_answers())."""
 import re
 
+from groups import rich_plain
+
 LONG = 900                # characters: a longer answer does not fit on the screen of a phone
 PART = 1500               # the longest question that gets a message of its own
 ADVICE = re.compile(r"\b(?:рекоменд|совету)|\bi(?: would|.d)? (?:recommend|suggest|advise)\b|\brecommended\b|\bmy advice\b", re.I)
@@ -108,9 +110,87 @@ def bare(text):
     return flat(re.sub(r"(?m)\*\*|`|^\s*(?:#+|>|[-*+]|\d{1,3}[.)])\s+", "", str(text or "")))
 
 
+def sentences(text):
+    """"Until 30.12: …" is one sentence."""
+    return re.split(r"(?<=[.!?…»\")*])\s+(?=[^\Wa-zа-яё_]|[«\"(—–*`-])", text)
+
+
 def asked(text):
-    """The sentences with a question mark. "Until 30.12: …" is one sentence."""
-    return [x for x in re.split(r"(?<=[.!?…»\")])\s+(?=[^\Wa-zа-яё_]|[«\"(—–-])", text) if "?" in x]
+    """The sentences with a question mark."""
+    return [x for x in sentences(text) if "?" in x]
+
+
+def mark(text):
+    """Highlight the questions in a message: ==text== is a marker in the Markdown of Telegram. Nothing else is changed, and a sentence whose own
+    markup would be cut stays as it is."""
+    if "==" in text or "$" in text:
+        return text
+    whole = lambda x: all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and "](" not in re.sub(
+        r"\[[^\]]*\]\([^)\s]*\)", "", x)
+    out, code, left = [], False, 12
+    for line in text.split("\n"):
+        code = code != line.lstrip().startswith("```")
+        head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
+        if code or line.lstrip().startswith(("|", ">", "#", "```")) or "?" not in line or not asking(line):
+            out.append(line)
+            continue
+        parts = sentences(line[len(head):])
+        for i, x in enumerate(parts):
+            bare_x = re.sub(r"`[^`]*`|\]\([^)]*\)|https?://\S+", "", x)
+            if left and "?" in bare_x and whole(x) and len(x) < 700:
+                parts[i], left = "==%s==" % x.strip(), left - 1
+        out.append(head + " ".join(parts) if any(x.startswith("==") for x in parts) else line)
+    asks = [i for i, x in enumerate(out) if "==" in x]
+    if len(asks) == 1 and "==" not in text and ITEM.match(out[asks[0]]):         # "May I: 1. … 2. …?": the question is the line that begins with it
+        i = asks[0]
+        while i > 0 and (not out[i].strip() or ITEM.match(out[i]) or out[i][:1] in " \t"):
+            i -= 1
+        lead = out[i].strip()
+        if lead.endswith((":", ":**")) and whole(lead) and not lead.startswith(("#", "|", ">")):
+            out[asks[0]] = out[asks[0]].replace("==", "")
+            out[i] = "==%s==" % lead
+    return "\n".join(out)
+
+
+def excerpt(words, size, link, plain):
+    """The words of a session for the list. The questions in them are links, the rest is plain. link, plain: text -> Markdown"""
+    parts = sentences(words)
+    first = next((i for i, x in enumerate(parts) if "?" in x), 0)
+    before, out = " ".join(parts[:first]), []
+    if len(before) > 130:                    # its heading and what it is about; or for "Shall I add it?" the words right before
+        before = short(before, 130) if ":" in before[:60] else "…" + before[-120:].split(" ", 1)[-1] if len(parts[first]) < 40 else ""
+    title = re.match(r"([^:?]{3,70}:)\s+(?=[^\Wa-zа-яё_]|[«\"])", parts[first])
+    if title:                                # "What I need from you: Start today?"
+        before, parts[first] = (before + " " + title[1]).strip(), parts[first][title.end():]
+    out, room = [plain(before)] if before else [], size - len(before)
+    for i, x in enumerate(parts[first:]):
+        if i and room < 30:
+            out.append("…")
+            break
+        cut = short(x, max(room, 120) if not i else room)
+        out.append(link(cut) if "?" in x or not i else plain(cut))
+        room -= len(cut) + 1
+        if cut != flat(x):
+            break
+    return " ".join(out)
+
+
+def texts(blocks):
+    """The paragraphs of a message as Telegram has stored it. A reply can quote them only with the same formatting."""
+    out = []
+    for b in blocks or []:
+        out += [b["text"]] if b.get("type") in ("paragraph", "heading") and b.get("text") else []
+        for i in b.get("items") or [] if b.get("type") == "list" else []:
+            out += texts(i.get("blocks"))
+    return out
+
+
+def best(rich, needs, words=""):
+    """The paragraph that holds the question: the first one with a question mark that belongs to it, or the one that is most like it. Or None."""
+    want, known = stems(needs + " " + words), [(x, stems(rich_plain(x))) for x in rich or [] if 0 < len(rich_plain(x)) < 1000]
+    asks = [x for x, has in known if "?" in rich_plain(x) and len(has & want) >= 0.6 * len(has)]
+    like = max(known, key=lambda i: len(i[1] & stems(needs)), default=None)
+    return asks[0] if asks else like and (like[0] if like[1] & stems(needs) else known[-1][0])
 
 
 def ask(text, needs, note, waits):
@@ -201,14 +281,6 @@ INTRO = re.compile(r"\A(?:мои )?(?:ответы?|answers?):\s*", re.I)
 FIRST = re.compile(r"(?:(?:^|[\s,;.])" + WORDS + "|" + FACE + r")\s*\Z", re.I)                         # "yes 1, no 2"
 HEADING = re.compile(r"(?:\A|[.;,\n] ?)[^\d\n:.;,]{1,60}:(?: ?|\n(?=" + ONE + JOIN + "))" + LIST + r" ?(?:[;.\n]|\Z|, ?(?!\d))", re.I)      # "Yes: 1, 2. No: 3"
 INSIDE = re.compile(r"(?<![\w.,:№#-])(\d{1,3}) (?:не |not )?(?:" + FACE + "|" + WORDS + r"|(?:согласен|согласна|разрешаю|запрещаю|agree|approve|allow)(?!\w))", re.I)
-
-
-BACK = re.compile(r"\?[\s)\U0001F300-\U0001FAFF]*\Z|\A\W*(?:я )?(?:не ?поня(?:л|ла|тно)|уточни|поясни|объясни|explain|i (?:do not|don.t) understand)", re.I)
-
-
-def asks_back(text):
-    """"Is the text ready?", "I do not understand": the owner needs an answer himself, his decision is still open."""
-    return bool(BACK.search(text.strip()))
 
 
 def parse_answers(text, known):
