@@ -222,7 +222,7 @@ def ask(text, needs, note, waits):
         needs = words
     if not words or not needs or IDLE.match(needs):
         return None
-    if len(words) > 120 and not needs[:40] in words[:120] and SOON.search(note) and not SOON.search(words[:200]):          # the deadline stands above the question
+    if len(words) > 120 and not needs[:40] in words[:120] and SOON.search(note) and note[:40] not in words and not SOON.search(words[:200]):          # the deadline stands above the question
         words, note = note, ""
     news = stems(note) - stems(words)
     return {"needs": needs[:600], "words": words[:600], "note": note[:200] if len(news) > max(2, len(stems(note)) / 3) and not note.startswith("<") else "",
