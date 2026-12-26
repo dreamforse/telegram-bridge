@@ -589,7 +589,7 @@ class T(unittest.TestCase):
             h.flush()
         self.assertEqual(count()["editMessageText"], 2 * hub.A_MINUTE["edit"])
         for n in range(6):                   # some minutes more
-            h.made = [(at - 40, *x) for at, *x in h.made]
+            h.made = [(at - 61, *x) for at, *x in h.made]
             for i in range(20):
                 h.later(("msg", 1, 1000 * n + i), "editMessageText", chat_id=1, message_id=1000 * n + i, text="z")
             for _ in range(21):
