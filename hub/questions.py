@@ -13,11 +13,11 @@ WHICH = re.compile(r"\b(?:кто|кого|кому|кем|что|чего|чем
 TELL = re.compile(r"\b(?:ответ|назов|назв|выбер|выбра|реши|решен|напиш|напис|скаж|сказа|подтверд|уточн|жду|choose|pick|tell|answer|reply|confirm|decide|say|name)", re.I)
 SOON = re.compile(r"срочн|\bсегодня\b|\bдо \d{1,2}[:.]\d\d|\bдо (?:конца дня|вечера|ночи|утра)\b|\burgent|\basap\b|\btoday\b|\btonight\b", re.I)
 IDLE = re.compile(r"\W*(?:чем (?:займ|могу|помочь)|что (?:делаем|сделать|дальше)|how can i help|what (?:would you like|shall we|can i|should we work))", re.I)
-WAITS = re.compile(r"needs input|\bжд(?:у|ём|ут|ёт|ет) (?:от )?(?:ваш|вас|тво|теб)|\bнуж(?:ен|на|но|ны) (?:от (?:вас|тебя)|ваш|тво)|\bза (?:вами|тобой)\b|"
+WAITS = re.compile(r"needs input|\bжд(?:у|ём|ут|ёт|ет) (?:от )?(?:ваш|вас|тво|теб)|\bжд(?:у|ём) (?:\w+ ){0,2}(?:слов|ответ|решени|[«\"]?да\b)|\bнуж(?:ен|на|но|ны) (?:\w+ ){0,2}(?:от (?:вас|тебя)|ваш|тво)|\bза (?:вами|тобой)\b|"
                    r"(?:^|[.!?:*] ?)от (?:вас|тебя)\b|\bбез (?:вашего|твоего) |\bвопрос\w* к (?:вам|тебе)\b|\b(?:напишите?|скажите?|ответ[ьи]т?е?) мне\b|"
                    r"(?:^|[.!?:*] ?)(?:решите?|подтвердите?|выберите?|разрешите)\b|waiting for you|\bi need (?:your|you to)|\blet me know\b|\btell me\b|"
                    r"\b(?:совету|рекоменду)\w+ [«\"]?да\b|\bi (?:recommend|suggest|advise) [\"“]?yes\b|\bplease (?:confirm|decide|choose|approve)|\byour (?:decision|approval|call)\b", re.I | re.M)
-TITLE = re.compile(r"\W*(?:[^\n]{0,40}\bвопрос|(?:что )?нужн\w+ (?:от )?(?:вас|тебя|ваш|тво)|(?:от )?(?:вас|тебя)[^\n.:]{0,30} нужн|жд[уёеа]\w* (?:от )?(?:ваш|вас|тво|теб)|"
+TITLE = re.compile(r"\W*(?:[^\n]{0,40}\bвопрос|(?:что )?нужн\w+ (?:\w+ ){0,2}(?:от )?(?:вас|тебя|ваш|тво)|(?:от )?(?:вас|тебя)[^\n.:]{0,30} нужн|жд[уёеа]\w* (?:от )?(?:ваш|вас|тво|теб)|"
                    r"(?:что )?(?:остал\w+ )?за (?:вами|тобой)|[^\n]{0,40}\bquestions?\b|(?:needed|what i need) from you|i need (?:your|you to)|waiting for you)", re.I)
 AGAIN = re.compile(r"\bвыше\b|\bв силе\b|\bне (?:изменил|поменял)|\bнов\w+ вопрос\w* (?:к \w+ )?нет\b|\b(?:из|в) прошл\w+ (?:отч[её]т|сообщени|ответ)|"
                    r"\babove\b|\bstill stand|\bunchanged\b|\bno new question|\bhave not changed\b", re.I)
@@ -123,9 +123,9 @@ def asked(text):
 def mark(text):
     """Highlight the questions in a message: ==text== is a marker in the Markdown of Telegram. Nothing else is changed, and a sentence whose own
     markup would be cut stays as it is."""
-    if "==" in text or "$" in text:
+    if "==" in text:
         return text
-    whole = lambda x: all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and "](" not in re.sub(
+    whole = lambda x: "$" not in x and all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and "](" not in re.sub(
         r"\[[^\]]*\]\([^)\s]*\)", "", x)
     out, code, left = [], False, 12
     for line in text.split("\n"):
@@ -141,6 +141,15 @@ def mark(text):
                 parts[i], left = "==%s==" % x.strip(), left - 1
         out.append(head + " ".join(parts) if any(x.startswith("==") for x in parts) else line)
     asks = [i for i, x in enumerate(out) if "==" in x]
+    code = False
+    for i, line in enumerate(out if not asks else []):           # "Only your yes is needed.": a question without its mark
+        code = code != line.lstrip().startswith("```")
+        head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
+        parts = sentences(line[len(head):])
+        k = next((k for k, x in enumerate(parts) if (WAITS.search(x) or TITLE.match(x)) and whole(x) and len(x) < 400), None)
+        if k is not None and not code and not line.lstrip().startswith(("|", ">", "#", "```")):
+            parts[k] = "==%s==" % parts[k].strip()
+            return "\n".join(out[:i] + [head + " ".join(parts)] + out[i + 1:])
     if len(asks) == 1 and "==" not in text and ITEM.match(out[asks[0]]):         # "May I: 1. … 2. …?": the question is the line that begins with it
         i = asks[0]
         while i > 0 and (not out[i].strip() or ITEM.match(out[i]) or out[i][:1] in " \t"):

@@ -1399,7 +1399,9 @@ class T(unittest.TestCase):
         for text, want in (("Done. Shall I start? I recommend yes.", "Done. ==Shall I start?== I recommend yes."), ("**Start now?** I recommend yes.", "==**Start now?**== I recommend yes."),
                            ("**What I need**\n1. Pay `x?` now?\n2. Call [Bob](https://a.b/?c)\n3. Why?", "**What I need**\n1. ==Pay `x?` now?==\n2. Call [Bob](https://a.b/?c)\n3. ==Why?=="),
                            ("May I write:\n1. one;\n2. two?", "==May I write:==\n1. one;\n2. two?"), ("Разрешаете до 30.12: копию и ключ?", "==Разрешаете до 30.12: копию и ключ?=="),
-                           ("> Bob, when?\n\n| a? |\n|---|\n\n```\nb?\n```\n\n# Why?", None), ("Take a==b?", None), ("**Two things. Start?** Yes.", None), ("Nothing here.", None), ("It costs $5. Pay?", None)):
+                           ("> Bob, when?\n\n| a? |\n|---|\n\n```\nb?\n```\n\n# Why?", None), ("Take a==b?", None), ("The plan is ready. I need your approval for the night. All is safe.", "The plan is ready. ==I need your approval for the night.== All is safe."),
+                           ("**What I need from you:**\n1. Pay the bill\n2. Call Bob", "==**What I need from you:**==\n1. Pay the bill\n2. Call Bob"), ("Жду одно слово: да.", "==Жду одно слово: да.=="), ("Нужно три ваших решения. Советую «да».", "==Нужно три ваших решения.== Советую «да»."),
+                           ("**Two things. Start?** Yes.", None), ("Nothing here.", None), ("It costs $5. Pay?", "It costs $5. ==Pay?=="), ("Pay $5?", None)):
             self.assertEqual(questions.mark(text), want or text)
             self.assertEqual(questions.mark(text).replace("==", ""), text.replace("==", ""))
 
@@ -1578,7 +1580,7 @@ class T(unittest.TestCase):
         self.assertEqual(len(h.digest_open()), 2)            # this one asks something
         h.final("alpha", "The report. " * 90 + "\n\n**I have put all open questions into one list.** I recommend yes to all three, one line is enough.\n\n1. The shop.\n2. The color.\n3. The logo.", "answer the three points")
         x, = h.digest_open()                 # the older ones stand there too
-        self.assertTrue(h.box[x["msg"]][2].startswith("**I have put all"))
+        self.assertTrue(h.box[x["msg"]][2].startswith("==**I have put all open questions into one list.**=="))
         self.assertIn("> [I have put all open questions into one list.](tg://", h.page())
         self.assertEqual((x["yes"], [b["text"] for b in h.box[first][3] for b in b]), ("advice", []))
         self.assertNotIn("Earlier", h.page())
