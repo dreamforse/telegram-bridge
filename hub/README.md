@@ -32,6 +32,9 @@ see the [main page](../README.md).
 Other slash commands, such as `/compact`, `/context`, `/goal`, `/loop` or `/recap`, go to the session, and their output comes
 back to the chat. The hub closes windows that work only in the terminal, such as `/config`, and tells you about it.
 
+A message that begins with `!`, such as `! python check.py`, runs as a command of the shell, as if you had typed it into the session. The hub
+types it once. If that does not work, it says so and never repeats it by itself: a command that changes something must not run twice.
+
 ## How it behaves
 
 - **New sessions.** In the topics layout, a background session started on the computer gets a topic by itself.
@@ -147,10 +150,11 @@ What limits a group session:
 
 Many sessions ask you something, and the questions drown in their topics. Three things help:
 
-- **The question stands alone, in a frame.** If a long answer ends with a question, the hub sends this part as a message of its own. The questions
-  in it are framed and bold.
+- **The question stands alone and is highlighted.** If a long answer ends with a question, the hub sends this part as a message of its own. The
+  questions in it have a coloured background, like a selected quote.
 - **Suggested answers.** A small model reads this one message and writes up to three answers that fit exactly this question, for example "Yes,
-  install it tonight" and "Not before Monday". A button sends the text that stands on it, after 10 seconds in which you can take it back. Under them:
+  install it tonight" and "Not before Monday". The message waits some seconds for them and comes with its buttons. A button sends the text that
+  stands on it, after 10 seconds: a second tap within this time cancels it. Under them:
   "✍️ My own answer" opens the input field, "🕓 Later" (tomorrow, in 3 or 7 days), "🗑 Remove". Or just write in the topic: that closes the
   question too.
 - **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line says what the matter is and quotes the session,
@@ -162,6 +166,8 @@ You can answer from the list as well, in one message: `1. yes; 2. I pay it mysel
 the numbers that you do not want to answer now. The hub shows what goes where and sends it after you press the button. If your message has more
 than one reading, it asks. No agent reads this topic, only the hub: it understands numbers and buttons. In the topic of the session your answer
 then stands as a reply that quotes the question.
+
+When you answer the newest question of a session, its older ones leave the list: a session repeats what it still needs.
 
 Sleeping sessions wake up one after another, more of them at a time while there is free memory. If a session waits for a permission, your answer waits too: a text would refuse the request.
 

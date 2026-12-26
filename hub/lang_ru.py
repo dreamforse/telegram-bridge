@@ -523,7 +523,6 @@ TEXTS = {
     "[📋 Waiting for your answer: %d](%s)": "[📋 Ждут твоего ответа: %d](%s)",
     "in the topic itself": "в самом чате",
     "…and %d more. They come up when you have answered these.": "…и ещё %d. Появятся здесь, когда ответишь на эти.",
-    "↩️ Take back: %s": "↩️ Вернуть: %s",
     "✅ Answered: %d": "✅ Отвечено: %d",
     "🕓 While Telegram took no messages from the bot: %d": "🕓 Пока Telegram не принимал сообщения от бота: %d",
     "⏳ Telegram takes no messages from the bot until %s. The sessions work, nothing is lost.":
@@ -654,8 +653,12 @@ TEXTS = {
     "Tomorrow": "Завтра",
     "In 3 days": "Через 3 дня",
     "In a week": "Через неделю",
-    "In %d seconds I send: %s": "Через %d секунд отправлю: %s",
+    "In %d seconds I send: %s. Tap again to cancel.": "Через %d секунд отправлю: %s. Ещё одно нажатие отменит.",
+    "Cancelled, nothing was sent.": "Отменено, ничего не отправил.",
+    "This question is closed. If it still matters, write in the topic.": "Этот вопрос уже закрыт. Если он ещё важен, напиши в теме.",
     "Answered already: %s": "Уже отвечено: %s",
+    "⚠️ I have not run this command: I could not type it into the session. I never repeat commands by myself, so that nothing runs twice. Send it again:\n\n%s":
+        "⚠️ Эту команду я не запустил: не смог напечатать её в сессию. Сам я команды не повторяю, чтобы ничего не выполнилось дважды. Отправь её ещё раз:\n\n%s",
     "✍️ My own answer": "✍️ Свой ответ",
     "✍️ Write your answer. It goes to this question.": "✍️ Напиши ответ, он уйдёт на этот вопрос.",
     "Your answer": "Твой ответ",

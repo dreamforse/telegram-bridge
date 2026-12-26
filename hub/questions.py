@@ -124,82 +124,44 @@ def asked(text):
     return [x for x in sentences(text) if "?" in x]
 
 
-def points(text):
-    """Markdown -> [(kind, lines)]: "text" is a paragraph, "point" one point of a list with all that is indented under it, "gap" the empty lines
-    between them, "fixed" everything that stays as it is: code, tables, quotes and headings."""
-    out, code = [], False
+def mark(text):
+    """Highlight the questions in a message: ==text== is a marker in the Markdown of Telegram, a background like that of a selected quote. Nothing
+    else is changed, and a sentence whose own markup would be cut stays as it is."""
+    if "==" in text:
+        return text
+    whole = lambda x: "$" not in x and all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and "](" not in re.sub(
+        r"\[[^\]]*\]\([^)\s]*\)", "", x)
+    out, code, left = [], False, 12
     for line in text.split("\n"):
-        fence, last = line.lstrip().startswith("```"), out[-1] if out else (None, [])
-        if code or fence:
-            inside = last[0] == "point" and (code == "in" or line[:1] in " \t")
-            (last[1].append(line) if inside or code else out.append(("fixed", [line])))
-            code = (not code and ("in" if inside else "own")) if fence else code
-        elif not line.strip():
-            out.append(("gap", [line])) if last[0] != "gap" else last[1].append(line)
-        elif line[:1] in " \t" and (last[0] == "point" or last[0] == "gap" and len(out) > 1 and out[-2][0] == "point"):
-            if last[0] == "gap":             # a second paragraph of the same point
-                gap = out.pop()[1]
-                out[-1][1].extend(gap)
-            out[-1][1].append(line)
-        elif ITEM.match(line):
-            out.append(("point", [line]))
-        elif line.startswith(("|", ">", "#", "<")) or re.fullmatch(r"\s*(?:-{3,}|\*{3,}|_{3,})\s*", line):
-            out[-1][1].append(line) if last[0] == "fixed" else out.append(("fixed", [line]))
-        elif last[0] in ("text", "point"):
-            last[1].append(line)
-        else:
-            out.append(("text", [line]))
-    return out
-
-
-def strong(line, loud):
-    """The sentences of a line that loud() accepts in bold. One whose own markup would be cut stays as it is."""
-    head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
-    parts = sentences(line[len(head):])
-    for i, x in enumerate(parts):
-        words = x.strip().replace("**", "")
-        whole = all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__", "==")) and x.count("[") == x.count("]") and x.count("(") == x.count(")")
-        if whole and re.search(r"\w", words) and words[0] not in "* " and words[-1] not in "* " and loud(re.sub(r"`[^`]*`|\]\([^)]*\)|https?://\S+", "", x)):
-            parts[i] = "**%s**" % words
-    return head + " ".join(parts)
-
-
-def frame(text):
-    """Put the questions of a message into a frame and in bold. The frame is a block quote: the marker of Telegram (==text==) is so pale that nobody
-    sees it in a dark theme. Only the paragraphs and the points that ask get one, and their words stay as they are."""
-    parts = points(text)
-    body, can = lambda i: "\n".join(parts[i][1]), [i for i, (kind, _) in enumerate(parts) if kind in ("text", "point")]
-    asks, loud, one, quiet = {i for i in can if "?" in body(i) and asking(body(i))}, lambda x: "?" in x, set(), set()
-    if not asks:                             # "Only your yes is needed.": a question without its mark
-        loud = lambda x: (bool(WAITS.search(x)) or bool(TITLE.match(x))) and not NONE.search(x)
-        asks = set([i for i in can if any(map(loud, sentences(bare(body(i)))))][:1])
-    i = 0
-    while i < len(parts):                    # a list belongs together with the line before it
-        run, first = [], i
-        while i < len(parts) and parts[i][0] in ("point", "gap"):
-            run += [i] if parts[i][0] == "point" else []
-            i += 1
-        i += not run and i == first
-        lead = next((k for k in range(first - 1, first - 3, -1) if k >= 0 and parts[k][0] != "gap"), None)
-        if not run or not asks & {lead, *run}:
+        code = code != line.lstrip().startswith("```")
+        head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
+        if code or line.lstrip().startswith(("|", ">", "#", "```")) or "?" not in line or not asking(line):
+            out.append(line)
             continue
-        words = body(lead).strip() if lead is not None else ""
-        if TITLE.match(words) or lead in asks and words.rstrip(" *").endswith(":") or len(asks & set(run)) > len(run) / 2:           # "What I need from you:"
-            asks |= set(run)
-        elif lead is not None and parts[lead][0] == "text" and words.rstrip(" *").endswith(":") and OPENS.search(words) and asks & set(run) == {run[-1]}:
-            asks |= {lead, *run}             # "May I: 1. … 2. …?" is one question
-            one, quiet = one | {lead}, quiet | set(run)
-    out, framed, code = [], False, False
-    for i, (kind, lines) in enumerate(parts):
-        inside = i in asks or kind == "gap" and i - 1 in asks and i + 1 in asks
-        if kind != "gap" and inside != framed and out and out[-1].strip():
-            out.append("")                   # otherwise the next line would still belong to the frame
-        for x in lines if inside else []:
-            code = code != x.lstrip().startswith("```")
-            x = x if code or i in quiet or x.lstrip().startswith("```") else strong(x, (lambda _: True) if i in one else loud)
-            out.append("> " + x if x.strip() else ">")
-        out += [] if inside else lines
-        framed = inside
+        parts = sentences(line[len(head):])
+        for i, x in enumerate(parts):
+            bare_x = re.sub(r"`[^`]*`|\]\([^)]*\)|https?://\S+", "", x)
+            if left and "?" in bare_x and whole(x) and len(x) < 700:
+                parts[i], left = "==%s==" % x.strip(), left - 1
+        out.append(head + " ".join(parts) if any(x.startswith("==") for x in parts) else line)
+    asks = [i for i, x in enumerate(out) if "==" in x]
+    code = False
+    for i, line in enumerate(out if not asks else []):           # "Only your yes is needed.": a question without its mark
+        code = code != line.lstrip().startswith("```")
+        head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
+        parts = sentences(line[len(head):])
+        k = next((k for k, x in enumerate(parts) if (WAITS.search(x) or TITLE.match(x)) and not NONE.search(x) and whole(x) and len(x) < 400), None)
+        if k is not None and not code and not line.lstrip().startswith(("|", ">", "#", "```")):
+            parts[k] = "==%s==" % parts[k].strip()
+            return "\n".join(out[:i] + [head + " ".join(parts)] + out[i + 1:])
+    if len(asks) == 1 and "==" not in text and ITEM.match(out[asks[0]]):         # "May I: 1. … 2. …?": the question is the line that begins with it
+        i = asks[0]
+        while i > 0 and (not out[i].strip() or ITEM.match(out[i]) or out[i][:1] in " \t"):
+            i -= 1
+        lead = out[i].strip()
+        if lead.endswith((":", ":**")) and OPENS.search(lead) and whole(lead) and not lead.startswith(("#", "|", ">")):
+            out[asks[0]] = out[asks[0]].replace("==", "")
+            out[i] = "==%s==" % lead
     return "\n".join(out)
 
 
@@ -238,14 +200,14 @@ def texts(blocks):
 
 
 def best(rich, needs, words=""):
-    """What a reply to the question quotes, or None: the question itself if it is the only one in its paragraph, see frame(), or the paragraph. It is
+    """What a reply to the question quotes, or None: the question itself if it is the only one in its paragraph, see mark(), or the paragraph. It is
     the first one with a question mark that belongs to the question, or the one that is most like it."""
     want, known = stems(needs + " " + words), [(x, stems(rich_plain(x))) for x in rich or [] if 0 < len(rich_plain(x)) < 1000]
     asks = [x for x, has in known if "?" in rich_plain(x) and len(has & want) >= 0.6 * len(has)]
     like = max(known, key=lambda i: len(i[1] & stems(needs)), default=None)
     found = asks[0] if asks else like and (like[0] if like[1] & stems(needs) else known[-1][0])
-    bold = [x for x in found if isinstance(x, dict) and x.get("type") == "bold" and "?" in rich_plain(x)] if isinstance(found, list) else []
-    return bold[0] if len(bold) == 1 and len(rich_plain(bold[0])) > 15 else found
+    marked = [x for x in found if isinstance(x, dict) and x.get("type") in ("marked", "bold") and "?" in rich_plain(x)] if isinstance(found, list) else []
+    return marked[0] if len(marked) == 1 and len(rich_plain(marked[0])) > 15 else found
 
 
 def ask(text, needs, note, waits):
