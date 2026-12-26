@@ -1738,13 +1738,32 @@ class T(unittest.TestCase):
         for name in names:
             h.final(name, "Shall I go on with %s?" % (name * 5), "Shall I go on with %s?" % (name * 5))
             h.rows[name].pop("pid")
+        self.addCleanup(setattr, hub, "free_memory", hub.free_memory)
+        self.assertGreaterEqual(hub.free_memory(), 0)
+        hub.free_memory = lambda: 1.0
         h.write("1-6 yes")
         h.press("dg:go:70")
-        h.turn(8)
+
+        def turns(n):
+            for _ in range(n):
+                h.turn()
+                for sid in h.st["asks"]["woken"]:
+                    h.st["asks"]["woken"][sid] -= 9      # some seconds later
+                    h.rows[sid].update(pid=1, status="busy")
+        h.turn(5)
+        self.assertEqual(len(h.got), 1)      # one after another: a new process takes its memory in some seconds
+        turns(4)
         self.assertEqual([sid for sid, _ in h.got], ["a", "b", "c"])
-        for sid in h.st["asks"]["woken"]:
+        hub.free_memory = lambda: 4.0
+        turns(2)
+        self.assertEqual(len(h.got), 5)      # there is room
+        hub.free_memory = lambda: 1.0
+        turns(3)
+        self.assertEqual(len(h.got), 5)
+        for sid in h.st["asks"]["woken"]:    # they have finished
             h.st["asks"]["woken"][sid] -= 100
-        h.turn(8)
+            h.rows[sid]["status"] = "idle"
+        h.turn(3)
         self.assertEqual(len(h.got), 6)
 
     def test_answers_after_a_crash_and_for_lost_sessions(self):

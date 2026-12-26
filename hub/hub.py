@@ -22,6 +22,7 @@ Config  ~/.claude/channels/session-hub/.env, written by setup.py, read at start:
         More bots: bots/<name>/.env next to it, with all settings of their own.
         SESSION_HUB_DIR (an environment variable) is another place for this folder.
 """
+import ctypes
 import glob
 import hashlib
 import importlib
@@ -420,6 +421,21 @@ def agents_text(t, flows, solo, now=None):
     if solo:
         out += [t("🤖 Agents")] + [line(a) for a in solo[:5]]
     return "\n".join(out)
+
+
+def free_memory():
+    """Gigabytes that programs can still take, 0 if it is not known."""
+    try:
+        if os.name == "nt":
+            class Status(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in (
+                    "total", "free", "total_file", "free_file", "total_virtual", "free_virtual", "extended")]
+            s = Status(size=ctypes.sizeof(Status))
+            return s.free / 2 ** 30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)) else 0
+        with open("/proc/meminfo", encoding="ascii") as f:
+            return int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) / 2 ** 20
+    except (OSError, TypeError, AttributeError):
+        return 0
 
 
 def kind_of(method):
@@ -2523,8 +2539,8 @@ class Hub(Groups):
         return sum([self.digest_take_back(x) for x in list(self.st["asks"]["items"]) if x["topic"] == topic])
 
     def digest_mail(self):
-        """Give one session its answers in every pass of the loop. Not more than three sleeping sessions are woken at a time: every one is a
-        process of several hundred megabytes. A text refuses the permission or the question with buttons that a session waits for, so it is
+        """Give one session its answers in every pass of the loop. Sleeping sessions wake up one after another, more than three at a time only
+        while there is free memory: every one is a process of several hundred megabytes. A text refuses the permission or the question with buttons that a session waits for, so it is
         held until the owner has decided there."""
         d, now = self.st["asks"], time.time()
         if not any(a["after"] <= now for a in d["mail"]):
@@ -2546,7 +2562,7 @@ class Hub(Groups):
                             self.t("🔐 **%s** waits for a permission first. Your answer goes there right after it.")) % md(ln["name"]), silent=True)
                     continue
                 if not row.get("pid") and all(a["plan"] for a in mine):                # a button does not wait
-                    if len(d["woken"]) >= 3:
+                    if len(d["woken"]) >= 10 or any(now - at < 8 for at in d["woken"].values()) or len(d["woken"]) >= 3 and free_memory() < 2.5:
                         continue
                     d["woken"][sid] = now
                 last = (ln.get("final") or {}).get("id")
