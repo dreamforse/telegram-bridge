@@ -1330,6 +1330,8 @@ class T(unittest.TestCase):
         self.assertIsNone(ask("Why did it fail? The disk was full.", None, "", False))                  # a question that it answers itself
         self.assertTrue(ask("1. Send the letter? I recommend yes.\n2. Pay today?", None, "", False))             # not blocked, but the owner has to answer
         self.assertTrue(ask("Разрешаете до 22:00?", "Разрешаете до 22:00?", "", True)["hot"])
+        x = ask("The list is ready. " * 8 + "Who goes there?", "Who goes there?", "подпись бессрочная; список готов", True)
+        self.assertEqual((x["words"], x["hot"]), ("Who goes there?", False))     # its own words, and nothing is urgent
         last = "If not, shall I ask for it today and ask them not to stop the server?"             # Claude Code gives only the last sentence
         self.assertTrue(ask("**Waiting for your yes**\n1. A try.\n2. %s.\n\nIs there a bill? %s" % ("Two lists of tasks and some templates " * 3, last), last, last, True)["words"].startswith("Waiting for your yes"))
         self.assertEqual(ask("The decisions that I need from you are the same.\n\nThey are in a file. Shall I send both letters?", "", "", True)["words"], "Shall I send both letters?")
@@ -1551,8 +1553,16 @@ class T(unittest.TestCase):
         h.turn(2)
         self.assertEqual(h.box[h.item(1)["msg"]][2], "🛠 **Pass on the seven messages by hand**")
         self.assertEqual(h.keys(1), ["Done", "✍️ My own answer", "🕓 Later", "🗑 Remove"])
+        h.reply = {"kind": "question", "about": "The letter to Bob", "options": []}
+        h.final("beta", "The letter is in the list. Nothing is needed from you now.", "decide about the letter to Bob")
+        self.assertEqual(h.digest_open(1001), [])            # it says so itself, that counts more
+        h.reply = {"kind": "todo", "about": "The bill", "options": ["Paid"]}
+        h.final("beta", "The bill is in the mail. About the copies nothing is needed from you.", "pay the bill")
+        self.assertEqual(len(h.digest_open(1001)), 1)
+        h.digest_close(h.digest_open(1001)[0])
+        h.reply = {"kind": "none", "about": "", "options": []}
         h.final("gamma", "I wait for Bob. Or shall I call him?", "Shall I call him?")
-        self.assertIn("**📋 Waiting for your answer: 1**\n\n**3\\. gamma**", h.page())        # it asks, whatever the model says
+        self.assertRegex(h.page(), r"^\*\*📋 Waiting for your answer: 1\*\*\n\n\*\*\d\\. gamma\*\*")        # it asks, whatever the model says
         h.write("1 done")
         h.press("dg:go:70")
         self.assertEqual(h.got, [("alpha", "done")])
@@ -1711,7 +1721,7 @@ class T(unittest.TestCase):
         h.turn()
         page = h.page()
         self.assertIn("**1\\. alpha**\n\n> [Red or blue?](tg://resolve?domain=bot&post=%d&thread=1000)" % h.box[a["ask"]["msg"]][0], page)
-        self.assertIn("**2\\. beta**\n\n> [It asks for a permission.](tg://resolve?domain=bot&post=%d&thread=1001)" % h.box[b["perm"]["msg"]][0], page)
+        self.assertIn("**2\\. beta**\n\n> [It asks for a permission: rm -rf x](tg://resolve?domain=bot&post=%d&thread=1001)" % h.box[b["perm"]["msg"]][0], page)
         self.assertNotIn("🕓", str(h.box[a["ask"]["msg"]][3]))          # the window has its own buttons
         h.write("1 red; 2 yes")
         self.assertIn("Question 1, 2 has buttons", h.box[max(h.box)][2])
@@ -1852,11 +1862,8 @@ class T(unittest.TestCase):
         hub.free_memory = lambda: 0.5
         turns(3)
         self.assertEqual(len(h.got), 5)      # and now there is none
-        for sid in h.st["asks"]["woken"]:    # they have finished
-            h.st["asks"]["woken"][sid] -= 100
-            h.rows[sid]["status"] = "idle"
-        h.turn(3)
-        self.assertEqual(len(h.got), 6)
+        turns(3)
+        self.assertEqual(len(h.got), 6)      # two minutes later: no answer waits for ever
 
     def test_answers_after_a_crash_and_for_lost_sessions(self):
         h = self.digest_hub()

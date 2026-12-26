@@ -7,7 +7,7 @@ from groups import rich_plain
 LONG = 900                # characters: a longer answer does not fit on the screen of a phone
 PART = 1500               # the longest question that gets a message of its own
 ADVICE = re.compile(r"\b(?:рекоменд|совету)|\bi(?: would|.d)? (?:recommend|suggest|advise)\b|\brecommended\b|\bmy advice\b", re.I)
-SOON = re.compile(r"срочн|\bсегодня\b|\bдо \d{1,2}[:.]\d\d|\bдо (?:конца дня|вечера|ночи|утра)\b|\burgent|\basap\b|\btoday\b|\btonight\b", re.I)
+SOON = re.compile(r"\bсрочн|\bсегодня\b|\bдо \d{1,2}[:.]\d\d|\bдо (?:конца дня|вечера|ночи|утра)\b|\burgent|\basap\b|\btoday\b|\btonight\b", re.I)
 IDLE = re.compile(r"\W*(?:чем (?:займ|могу|помочь)|что (?:делаем|сделать|дальше)|how can i help|what (?:would you like|shall we|can i|should we work))", re.I)
 WAITS = re.compile(r"needs input|\bжд(?:у|ём|ут|ёт|ет) (?:от )?(?:ваш|вас|тво|теб)|\bжд(?:у|ём) (?:\w+ ){0,2}(?:слов|ответ|решени|[«\"]?да\b)|\bнуж(?:ен|на|но|ны) (?:\w+ ){0,2}(?:от (?:вас|тебя)|ваш|тво)|\bза (?:вами|тобой)\b|"
                    r"(?:^|[.!?:*] ?)от (?:вас|тебя)\b|\bбез (?:вашего|твоего) |\bвопрос\w* к (?:вам|тебе)\b|\b(?:напишите?|скажите?|ответ[ьи]т?е?) мне\b|"
@@ -268,11 +268,10 @@ def ask(text, needs, note, waits):
         needs = words
     if not words or not needs or IDLE.match(needs):
         return None
-    if len(words) > 120 and not needs[:40] in words[:120] and SOON.search(note) and note[:40] not in words and not SOON.search(words[:200]):          # the deadline stands above the question
-        words, note = note, ""
     news = stems(note) - stems(words)
     return {"needs": needs[:600], "words": words[:600], "note": note[:200] if len(news) > max(2, len(stems(note)) / 3) and not note.startswith("<") else "",
             "hot": bool(SOON.search(short(words, 250) + " " + note)),
+            "calm": not part and bool(NONE.search((sentences(bare(text)) or [""])[-1])) and not AGAIN.search(words),              # "Nothing is needed from you now."
             "again": "?" not in part and bool(AGAIN.search(words)),          # "my questions above still stand": it asks nothing new
             "whole": bool(WHOLE.search(bare(part) or words))}                # "all open questions in one list": the older ones stand there too
 
@@ -304,7 +303,7 @@ SYSTEM = """A busy person runs many AI agents at once and answers them from a ph
 kind:
 - "question": the agent needs a decision, a permission or information from him.
 - "todo": nothing is to be decided, he only has to do something himself (pay, sign, pass on, press a button somewhere).
-- "none": the agent waits for nobody, or for somebody else, or only reports.
+- "none": the agent waits for nobody, or for somebody else, or only reports, or it says itself that it needs nothing from him now. Its own words count more than "What it waits for".
 
 about: one short sentence, at most 90 characters: which matter this is and why it needs him. Plain words for somebody who remembers nothing, no abbreviations of the agent, no file names, only facts from the message. Do not repeat the question itself.
 

@@ -514,6 +514,7 @@ TEXTS = {
         "- /model, /effort, /mode, /window — настройки этой сессии; вне темы — для новых.\n",
     "Answer to your question of %s (\"%s\"): %s": "Ответ на твой вопрос от %s («%s»): %s",
     "Earlier, not answered: %s": "Раньше и без ответа: %s",
+    "It asks for a permission: %s": "Просит разрешения: %s",
     "It asks for a permission.": "Просит разрешения.",
     "Question %s has buttons. Tap it in the list and press one of them.": "У вопроса %s свои кнопки. Нажми на него в списке и выбери там.",
     "This looks like an answer and not like a new task. Who is it for?": "Похоже на ответ, а не на новую задачу. Кому он?",

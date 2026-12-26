@@ -2227,8 +2227,8 @@ class Hub(Groups):
                 x.update(got, failed=False)
             else:                            # the other buttons come at once
                 x.update(failed=True, think=time.time() + 120 * x["tries"])
-            if x["state"] == "open" and x.get("kind") == "none" and "?" not in x["words"]:
-                self.digest_close(x)         # it waits for somebody else
+            if got and x["state"] == "open" and "?" not in x["words"] and (got["kind"] == "none" or x.get("calm") and got["kind"] == "question"):
+                self.digest_close(x)         # it waits for somebody else, or for nobody as it says itself
             self.digest_buttons(x)
             self.st["asks"]["at"] = 0
             self.save()
@@ -2261,7 +2261,9 @@ class Hub(Groups):
         w = (ln["ask"] or ln.get("perm")) if waiting else None
         key = "w:%s" % (w.get("id") or w["n"]) if w else None
         if w and w.get("msg"):
-            what = w["qs"][w["i"]].get("question") if w.get("qs") else self.t("It asks for a permission.")
+            screen = re.search(r"(?s)```\w*\n(.*?)\n```", w.get("text") or "")
+            what = w["qs"][w["i"]].get("question") if w.get("qs") else self.t("It asks for a permission: %s") % questions.short(screen[1], 150) if screen else (
+                self.t("It asks for a permission."))
             x = self.digest_item(key) or self.digest_add(ln, {"id": key, "at": now, "needs": what, "words": what, "note": "", "hot": False})
             x.update(state="open", msg=w["msg"], num=w.get("num") or (x["num"] if x.get("msg") == w["msg"] else None), words=questions.flat(what)[:600])         # the next question of the window
         for x in self.digest_open(ln["topic"]):
@@ -2284,7 +2286,7 @@ class Hub(Groups):
 
     def digest_add(self, ln, new, whole=False):
         """A new question: {id, at, msg, num: its message, quote: its words there, needs: the question as Claude Code gives it, words: as the session
-        asks it, note: the state of the work, hot, read: what the small model still has to read; then kind, about and options, see
+        asks it, note: the state of the work, hot, calm: it says that it needs nothing, read: what the small model still has to read; then kind, about and options, see
         questions.accept()}. If the session repeats a question, the buttons move to the newer message.
         whole: it has put all its open questions together, so the older messages are not needed any more."""
         d, x = self.st["asks"], dict({"topic": ln["topic"], "state": "open", "n": None, "until": 0, "answer": "", "done": 0}, **new)
@@ -2616,8 +2618,8 @@ class Hub(Groups):
         return sum([self.digest_take_back(x) for x in list(self.st["asks"]["items"]) if x["topic"] == topic])
 
     def digest_mail(self):
-        """Give one session its answers in every pass of the loop. Sleeping sessions wake up one after another, more than three at a time only
-        while there is free memory, and only one if there is none: every one is a process of several hundred megabytes that grows for some seconds. A text refuses the permission or the question with buttons that a session waits for, so it is
+        """Give one session its answers in every pass of the loop. Sleeping sessions wake up one after another, every two minutes if there is no
+        memory left: every one is a process of several hundred megabytes that grows for some seconds. A text refuses the permission or the question with buttons that a session waits for, so it is
         held until the owner has decided there."""
         d, now = self.st["asks"], time.time()
         if not any(a["after"] <= now for a in d["mail"]):
@@ -2640,7 +2642,7 @@ class Hub(Groups):
                     continue
                 if not row.get("pid") and all(a["plan"] for a in mine):                # a button does not wait
                     awake, free = list(d["woken"].values()), free_memory()
-                    if awake and (max(awake) > now - 20 or free < 1 or len(awake) >= 3 and free < 3 or len(awake) >= 8):
+                    if awake and now - max(awake) < (120 if free < 1 or len(awake) >= 3 and free < 3 or len(awake) >= 8 else 20):
                         continue
                     d["woken"][sid] = now
                 last = (ln.get("final") or {}).get("id")
