@@ -626,6 +626,21 @@ def drawable(s):
     return s if s.isascii() else "".join(c for c in s if c < "\x80" or wcwidth(c) or unicodedata.combining(c))
 
 
+def faint_as_blink(s):
+    """pyte does not know faint text, and only that tells the grey suggestion in the input box from a draft of the owner. So it becomes blinking text."""
+    def sgr(m):
+        out, codes = [], m[1].split(";")
+        while codes:
+            c = codes.pop(0)
+            if c in ("38", "48", "58") and codes:            # a color: "38;2;r;g;b" or "38;5;n"
+                n = 4 if codes[0] == "2" else 2
+                out, codes = out + [c] + codes[:n], codes[n:]
+            else:
+                out += ["5"] if c == "2" else ["22", "25"] if c == "22" else [c]
+        return "\x1b[%sm" % ";".join(out)
+    return re.sub(r"\x1b\[([\d;]+)m", sgr, s)
+
+
 def typed(screen, text):
     """The text stands in the input box, which is the last line with "❯". In an open dialog that line is
     "❯ 1. Yes": Enter there would confirm it."""
@@ -673,14 +688,17 @@ class Console:
         threading.Thread(target=self.reader, daemon=True).start()
 
     def reader(self):
+        rest = ""
         while True:
             try:
-                data = self.p.read(65536)
+                data = rest + self.p.read(65536)
             except Exception:
                 return                       # the client was closed
+            cut = re.search(r"\x1b(?:\[[\d;]*)?\Z", data)              # a sequence that comes in two parts
+            data, rest = (data[:cut.start()], cut[0]) if cut else (data, "")
             try:
                 with self.guard:
-                    self.stream.feed(drawable(data))
+                    self.stream.feed(drawable(faint_as_blink(data)))
             except Exception:
                 pass                         # a sequence that pyte does not know
 
@@ -693,9 +711,13 @@ class Console:
         except Exception:
             pass                             # the text may be typed already: this is not a failure
 
-    def text(self):
+    def text(self, own=False):
+        """own: without the grey suggestion, only what somebody has typed."""
         with self.guard:
-            return "\n".join(x.rstrip() for x in self.screen.display)
+            if not own:
+                return "\n".join(x.rstrip() for x in self.screen.display)
+            rows = (self.screen.buffer[y] for y in range(self.screen.lines))
+            return "\n".join("".join(" " if row[x].blink else row[x].data for x in range(self.screen.columns)).rstrip() for row in rows)
 
     def wait(self, test, sec):
         end = time.time() + sec
@@ -713,24 +735,24 @@ class Console:
     def clear(self):
         """Empty the input box. Nothing is pressed when it is empty, so an open request stays as it is."""
         for _ in range(60):
-            was = input_text(self.text())
+            was = input_text(self.text(True))
             if not was:
                 return True
             for key in "\x15\x7f":           # Ctrl+U clears a line, Backspace joins it with the previous one
-                if input_text(self.text()):
+                if input_text(self.text(True)):
                     self.p.write(key)
                     time.sleep(0.25)
-            if input_text(self.text()) == was:
+            if input_text(self.text(True)) == was:
                 return False
         return False
 
     def type(self, text, free):
         """Paste and press Enter, but only if the text is visible in the input box and free() finds no open dialog."""
-        draft = input_text(self.text())
+        draft = input_text(self.text(True))
         if draft and text[:1] in ("!", "/"):               # a command stands alone
             return False
         self.p.write("\x1b[200~" + text.replace("\x1b", "") + "\x1b[201~")
-        if not self.wait(lambda t: typed(t, text), 5) or not free() or not typed(self.text(), text):
+        if not self.wait(lambda _: typed(self.text(True), text), 5) or not free() or not typed(self.text(True), text):
             draft or self.clear()            # our text would hide the request that has just appeared
             return False
         self.press("\r")
@@ -1955,7 +1977,7 @@ class Hub(Groups):
         key = ln["perm"]["key"]
         with self.console(sid, 60) as c:
             c.wait(lambda t: "❯" in t, 10)
-            if input_text(c.text()).startswith("/"):         # the list of commands covers the answers
+            if input_text(c.text(True)).startswith("/"):         # the list of commands covers the answers
                 c.clear()
             ok = c.wait(lambda t: re.search(r"❯ 1\. Yes\s*$", t, re.M), 10) and self.need(sid, self.refresh().get(sid) or {})[1] == key
             if ok:
@@ -3035,8 +3057,8 @@ class Hub(Groups):
         if row.get("pid"):
             ln["pid"] = row["pid"]
             self.asleep.pop(sid, None)
-            if ln.get("lacks") == row["pid"] and row.get("status") == "idle":
-                ln.pop("lacks")              # one attempt; it does not write into a text that somebody is typing there
+            if ln.get("lacks") == row["pid"] and row.get("status") == "idle" and now > ln.get("lacks_at", 0):
+                ln["lacks_at"] = now + 300   # if somebody is typing there now, it does not write into his text and tries again later
                 self.spawn(self.ultracode_live, ln["topic"], True)
             return False
         since = self.asleep.setdefault(sid, now)
@@ -3314,6 +3336,7 @@ class Hub(Groups):
                 time.sleep(0.5)
             self.save()
             ln["ultra"] = [True, row["pid"]]
+            ln.pop("lacks", None)
             self.say(topic, self.t("⚡ Ultracode is on again, the session had lost it in its sleep.") if back else
                      self.t("⚡ **Ultracode is on** in this session, without a restart. It will use many more tokens.")
                      if on else self.t("⚡ I have sent the ultracode command, it will turn on after the current turn."), silent=back)

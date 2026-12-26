@@ -1062,7 +1062,7 @@ class T(unittest.TestCase):
                 c.now = c.now + s[6:-6] if s.startswith("\x1b[200~") else "" if s == "\x15" else c.now
                 c.enter = s == "\r"
             c.p = type("P", (), {"write": write})()
-            c.text, c.wait = lambda: box(c.now), lambda test, sec: test(box(c.now))
+            c.text, c.wait = lambda own=False: box(c.now), lambda test, sec: test(box(c.now))
             self.assertFalse(c.type("hello", lambda: False))
             self.assertEqual((c.now, c.enter), (left, False))
 
@@ -1174,7 +1174,7 @@ class T(unittest.TestCase):
         write()
         self.assertEqual([h.told().count(x) for x in ("stopped writing", "first", "second", "old answer")], [1, 1, 1, 0])
         screen = "● Ran it\n\n● Done:\n  - all is well\n\n✻ Worked for 3s · done\n" + "─" * 30 + "\n❯ "
-        h.console = lambda sid, rows=200: type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c: screen,
+        h.console = lambda sid, rows=200: type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c, own=False: screen,
                                                          "wait": lambda c, test, sec: test(screen)})()
         h.rows["s"].update(status="idle")
         write()
@@ -2912,7 +2912,7 @@ class T(unittest.TestCase):
         h.rows["s"].update(pid=1, status="waiting", waitingFor="permission prompt")
         h.job_, h.lines_, h.pressed = {"needs": "Bash: git status"}, [], []
         h.job, h.tail = lambda sid: h.job_, lambda sid, size=0: h.lines_
-        screen = type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c: "",
+        screen = type("C", (), {"__enter__": lambda c: c, "__exit__": lambda c, *a: None, "text": lambda c, own=False: "",
                                 "wait": lambda c, test, sec: bool(test("❯ 1. Yes\n  2. No")), "press": lambda c, k: h.pressed.append(k)})
         h.console = lambda *a: screen()
         h.buttons = lambda: [b[0]["callback_data"] for b in next(x["kb"] for x in reversed(h.st["outbox"]) if x.get("perm"))]
@@ -3001,13 +3001,28 @@ class T(unittest.TestCase):
         def console(shown):
             c = hub.Console.__new__(hub.Console)
             c.p = type("P", (), {"out": [], "write": lambda p, s: p.out.append(s)})()
-            c.text, c.wait = lambda: shown, lambda test, sec: test(shown)
+            c.text, c.wait = lambda own=False: shown, lambda test, sec: test(shown)
             return c
         for shown, free, want in ((box("1"), True, True), (box("1"), False, False), (dialog, True, False)):
             c = console(shown)
             c.p.out.clear()
             c.press = c.p.write
             self.assertEqual((c.type("1", lambda: free), "\r" in c.p.out), (want, want))
+
+    def test_grey_suggestion_is_no_draft(self):
+        """Claude Code shows in the empty input box what the owner could say next."""
+        import pyte
+        f = hub.faint_as_blink
+        self.assertEqual(f("\x1b[2mgrey\x1b[22m \x1b[38;2;1;2;3mcolor\x1b[0;2;48;5;2mx\x1b[m"), "\x1b[5mgrey\x1b[22;25m \x1b[38;2;1;2;3mcolor\x1b[0;5;48;5;2mx\x1b[m")
+        c, rule = hub.Console.__new__(hub.Console), "─" * 40
+        c.screen, c.guard = pyte.Screen(60, 8), hub.threading.Lock()
+        parts = ["hi\r\n%s\r\n❯\xa0\x1b[" % rule, "2mpay the bill", "\x1b[22m\r\n%s" % rule]
+        c.stream, sent = pyte.Stream(c.screen), iter(parts)
+        c.p = type("P", (), {"read": lambda p, n: next(sent)})()
+        c.reader()                           # the sequence came in two parts
+        self.assertEqual((hub.input_text(c.text()), hub.input_text(c.text(True))), ("pay the bill", ""))
+        c.stream.feed("\x1b[3;3Hyes, pay\x1b[K")
+        self.assertEqual(hub.input_text(c.text(True)), "yes, pay")
 
     def test_command_for_the_shell_is_typed_once_or_never(self):
         """A line "! command" had failed on a screen without an older message, stayed in the input box and ran minutes later for a second time."""
@@ -3024,7 +3039,7 @@ class T(unittest.TestCase):
 
         def write(key):
             box[0], box[1] = ("❯", "") if key == "\x7f" and not box[1] else (box[0], "" if key == "\x15" else box[1])
-        c.p, c.text = type("P", (), {"write": lambda p, s: write(s)})(), lambda: "%s\n%s %s\n%s" % (rule, *box, rule)
+        c.p, c.text = type("P", (), {"write": lambda p, s: write(s)})(), lambda own=False: "%s\n%s %s\n%s" % (rule, *box, rule)
         self.assertTrue(c.clear())
         self.assertEqual(box, ["❯", ""])                     # nothing is left for the next Enter
         box[1], c.press = "a draft", lambda key: self.fail("Enter")
@@ -3409,12 +3424,16 @@ class T(unittest.TestCase):
         self.assertEqual(typed, [])
         h.sessions["s"]["status"] = "idle"
         keep(now + 23), keep(now + 26)
-        self.assertEqual(typed, [(7, True)])                 # one attempt
+        self.assertEqual(typed, [(7, True)])                 # somebody may be typing there: not again and again
+        keep(now + 400)
+        self.assertEqual(len(typed), 2)
         h.ultra_seen("s", ln, True)
+        keep(now + 900)
+        self.assertEqual(len(typed), 2)
         h.ultra_seen("s", ln, False)         # in the same process: the owner
         self.assertEqual(ln["ultra"][0], False)
         h.sessions["s"] = {"pid": None}
-        keep(now + 30), keep(now + 40)
+        keep(now + 930), keep(now + 940)
         self.assertEqual(job["respawnFlags"], ["-n", "shop", "--model", "opus", "--effort", "max"])
         ln["ultra"] = [True, 6]
         h.choose(7, "effort", "ultracode-off")
