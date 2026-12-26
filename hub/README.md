@@ -158,7 +158,8 @@ Many sessions ask you something, and the questions drown in their topics. Three 
   "✍️ My own answer" opens the input field, "🕓 Later" (tomorrow, in 3 or 7 days), "🗑 Remove". Or just write in the topic: that closes the
   question too.
 - **`/digest` is one list of all sessions that wait for you**, in a topic of its own. Every line says what the matter is and quotes the session,
-  and the question in the quote is the link to that message. What only you can do yourself, like paying a bill, stands below the questions. The list
+  and the question in the quote is a link to its topic, where it is the last message. What only you can do yourself, like paying a bill, stands below
+  the questions. The list
   keeps itself up to date in its place; `/digest` or "⬇️ Send the list again" brings it to the end of its topic. Topics of waiting sessions also
   get the icon ❓.
 
@@ -171,8 +172,13 @@ When you answer the newest question of a session, its older ones leave the list:
 
 Sleeping sessions wake up one after another, more of them at a time while there is free memory. If a session waits for a permission, your answer waits too: a text would refuse the request.
 
-On an Android phone a link opens the message in the common list ("All") and not in its topic. The buttons work there. To answer in words,
-press "✍️ My own answer"; a short "yes" without that does not start a new session, the hub asks who it is for.
+If a session asks you to run a line such as `! python install.py yes`, the question gets the button "▶️ Run". The command comes word for word from the
+message, where you can read all of it, and runs in the session after 10 seconds, once. Read it first: it has all your rights. If the session waits for a
+permission at that moment or the hub was stopped, the command is not run later, the hub tells you. There is no button for commands that ask for a
+password, and none for a command that is masked in the message.
+
+What you write in the common list ("All") of a phone has no topic. To answer a question from there, press "✍️ My own answer"; a short "yes" without
+that does not start a new session, the hub asks who it is for.
 
 Which sessions wait is decided by Claude Code itself: the same state that `claude agents` shows. The small model reads only the last message of a
 session that waits, without tools and without your settings, and writes the reminder and the answers: about 3,000 tokens of Haiku for a question,
@@ -210,8 +216,9 @@ hostile program. Sessions of groups cannot send files. You can also run the comm
   id, memory and working folder stay. The job file is internal to Claude Code. If it cannot be used, and always in groups, the
   hub continues the conversation in a copy, moves the topic to it and removes the old session from the list. If the start of
   the copy is not confirmed, the hub tells you and does not send the message again, because it may already be running.
-  `/effort ultracode` is switched on in the live session and works together with any effort. After a restart the hub switches it on again
-  before it types your message; `/effort ultracode-off` ends it. `/fork` and a rewind of the conversation always make a new session.
+  `/effort ultracode` is switched on in the live session and works together with any effort; `/effort ultracode-off` ends it.
+- Claude Code holds ultracode only in the process, so a session would lose it in its sleep. The hub writes it into the start flags of the sleeping
+  session, also if you have switched it on in the terminal, and does the same with the effort of a session that has none of its own. `/fork` and a rewind of the conversation always make a new session.
 - Outgoing messages stay in `state.json` until Telegram accepts them. If it is unknown whether a message arrived, the hub
   repeats it at most twice. After other server errors it makes up to 6 attempts in about 5 minutes. Then the bot tells you that
   the message may be missing.

@@ -22,6 +22,7 @@ AGAIN = re.compile(r"\bвыше\b|\bв силе\b|\bне (?:изменил|по�
 WHOLE = re.compile(r"\b(?:все|всё) (?:\w+ ){0,3}(?:вопрос\w*|решени\w*)\b[^.!?]{0,60}\b(?:списк\w*|список|вместе|ниже|здесь)\b|\ball (?:\w+ ){0,2}questions\b[^.!?]{0,60}\b(?:list|below|here|together)\b|"
                    r"\bэтот список заменяет\b|\bthis list replaces\b", re.I)
 ITEM = re.compile(r"\s*(?:[-*+]|\d{1,3}[.)])\s")
+TYPING = re.compile(r"(?<![a-z])(?:put|passwd|password|login|signin|auth|tokens?|secrets?|credentials?|kinit|sudo|runas|ssh|pause)(?![a-z])", re.I)
 OPENS = re.compile(r"\b(?:ли|можно|разреш\w+|соглас\w+|подтвер\w+|may i|shall i|should i|can i|do you|is it ok|ok to)\b", re.I)
 
 
@@ -71,8 +72,26 @@ def blocks(text):
 
 def asking(text):
     """Does this part of an answer ask the owner something? Not a question mark in code, in a link, in a table or in the draft of a letter."""
+    if commands(text):                       # "Put this line in here: `! …`"
+        return True
     text = re.sub(r"(?s)```.*?(?:```|\Z)|`[^`\n]*`|\]\([^)\n]*\)|https?://\S+|(?m:^\s*[|>].*$)", " ", text)
     return "?" in text or any(waits(x) for line in text.splitlines() for x in sentences(line))
+
+
+def commands(text):
+    """The lines for the shell that a message shows in code: `! python check.py`. Only such that can be read completely: on one line and without
+    invisible characters. Not one that asks for a password or something else at the keyboard: from a button it would get an empty answer."""
+    found = []
+    for m in re.finditer(r"(?s)```[^\n]*\n(.*?)```|`([^`\n]+)`", text):
+        lines = [x.strip() for x in (m[1] or m[2] or "").splitlines() if x.strip()]
+        if lines and all(re.match(r"! +\S", x) and x.isprintable() and len(x) < 1000 and not re.search(r"<[\w-][^<>]*>", x) and not TYPING.search(x) for x in lines):          # no "! <command>"
+            found += [x for x in lines if x not in found]
+    return found[:3]
+
+
+def ends(text, size):
+    """The beginning and the end: the end of a command tells more than its middle."""
+    return text if len(text) <= size else text[:size // 3].rstrip() + "…" + text[-(size - size // 3 - 1):].lstrip()
 
 
 def waits(sentence):
@@ -129,8 +148,11 @@ def mark(text):
     else is changed, and a sentence whose own markup would be cut stays as it is."""
     if "==" in text:
         return text
-    whole = lambda x: "$" not in x and all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and "](" not in re.sub(
-        r"\[[^\]]*\]\([^)\s]*\)", "", x)
+    def whole(x):
+        x = re.sub(r"`[^`]*`", "", x)        # code is safe
+        return "$" not in x and all(x.count(m) % 2 == 0 for m in ("**", "`", "~~", "||", "__")) and x.count("[") == x.count("]") and x.count("(") == x.count(")") and (
+            "](" not in re.sub(r"\[[^\]]*\]\([^)\s]*\)", "", x))
+
     out, code, left = [], False, 12
     for line in text.split("\n"):
         code = code != line.lstrip().startswith("```")
@@ -150,7 +172,7 @@ def mark(text):
         code = code != line.lstrip().startswith("```")
         head = re.match(r"\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?", line)[0]
         parts = sentences(line[len(head):])
-        k = next((k for k, x in enumerate(parts) if (WAITS.search(x) or TITLE.match(x)) and not NONE.search(x) and whole(x) and len(x) < 400), None)
+        k = next((k for k, x in enumerate(parts) if (WAITS.search(x) or TITLE.match(x) or commands(x)) and not NONE.search(x) and whole(x) and len(x) < 400), None)
         if k is not None and not code and not line.lstrip().startswith(("|", ">", "#", "```")):
             parts[k] = "==%s==" % parts[k].strip()
             return "\n".join(out[:i] + [head + " ".join(parts)] + out[i + 1:])
@@ -216,7 +238,8 @@ def ask(text, needs, note, waits):
     ("Shall I …? I recommend yes"): the session has ended with the result of its work, but the owner still has to answer."""
     part = text[place(text) or 0:] if asking(text) else ""
     rows = [x for x in (bare(x) for x in part.splitlines() if x.strip() and x.lstrip()[0] not in "|>") if x]
-    if not waits and not any(ADVICE.search(x) or ADVICE.search(y) and "?" not in y for x, y in zip(rows, rows[1:] + [""]) if "?" in x):
+    sure = waits or any(ADVICE.search(x) or ADVICE.search(y) and "?" not in y for x, y in zip(rows, rows[1:] + [""]) if "?" in x)
+    if not sure and not commands(text):
         return None
     needs, note = bare(needs), bare(note)
     first = next((i for i, x in enumerate(rows) if "?" in x), 0)
@@ -233,6 +256,7 @@ def ask(text, needs, note, waits):
     news = stems(note) - stems(words)
     return {"needs": needs[:600], "words": words[:600], "note": note[:200] if len(news) > max(2, len(stems(note)) / 3) and not note.startswith("<") else "",
             "hot": bool(SOON.search(short(words, 250) + " " + note)),
+            "sure": bool(sure),              # otherwise only a command stands there: the small model says whether the owner has to run it
             "calm": not part and bool(NONE.search((sentences(bare(text)) or [""])[-1])) and not AGAIN.search(words),              # "Nothing is needed from you now."
             "again": "?" not in part and bool(AGAIN.search(words)),          # "my questions above still stand": it asks nothing new
             "whole": bool(WHOLE.search(bare(part) or words))}                # "all open questions in one list": the older ones stand there too
@@ -243,9 +267,10 @@ def brief(text):
     return bool(re.fullmatch(r"(?i)\W*(?:да|нет|ок|ага|угу|давай|yes|no|ok|okay|sure|\+)(?:\W+\w+){0,3}\W*|[\s+✅❌👍👎👌\ufe0f]+", text.strip()))
 
 
-def link(bot, topic, number):
-    """A message of a private chat by its number in the account of the owner. tg:// needs one request less than https:// on Android."""
-    return "tg://resolve?domain=%s&post=%d&thread=%d" % (bot, number, topic) if number else "https://t.me/%s/%d" % (bot, topic)
+def link(bot, topic):
+    """The topic of a session. A link to one message needs its number in the account of the owner, and the Bot API shows this number only for a new
+    topic. The hub has made one for every question and deleted it at once, but phones keep such topics as empty chats. So: never again."""
+    return "https://t.me/%s/%d" % (bot, topic)
 
 
 def next_number(last, used):
@@ -275,27 +300,35 @@ options: 2 or 3 answers that he would really give, in his own voice to the agent
 - Several questions in one message: every option answers all of them by their numbers: "1 and 2 yes, 3 no".
 - Each option must be clear without the message. It must not permit more than the agent asks for and must not promise anything in his name.
 - An empty list if only he knows the answer (a name, a date, a number, an explanation).
+- Do not offer to run a command: those in "run" get buttons of their own.
 - For a todo exactly one option, which reports that it is done and cannot be read as an order to do it. It begins with "Already" in that language: "Already paid the bill".
-Two good options are better than three."""
-SCHEMA = {"type": "object", "required": ["kind", "about", "options"], "additionalProperties": False, "properties": {
-    "kind": {"type": "string", "enum": ["question", "todo", "none"]}, "about": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}}
+Two good options are better than three.
+
+run: the numbers of the commands in the list under the message that the agent asks him to run right now. Not one for later, for a rollback or for the case that something goes wrong, not an example, and not one after which he has to type a password or a value himself. Empty without such a list."""
+SCHEMA = {"type": "object", "required": ["kind", "about", "options", "run"], "additionalProperties": False, "properties": {
+    "kind": {"type": "string", "enum": ["question", "todo", "none"]}, "about": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}},
+    "run": {"type": "array", "items": {"type": "integer"}}}}
 
 
-def request(name, needs, note, text):
-    """What the model gets. The question stands at the end of a message, what it is about at the beginning."""
+def request(name, needs, note, text, lines=None):
+    """What the model gets. The question stands at the end of a message, what it is about at the beginning. lines: the commands in it. The model only
+    chooses among them, the text of a command always comes from the message itself."""
     text = text if len(text) < 7000 else text[:2500] + "\n[…]\n" + text[-4500:]
-    return "The agent is called: %s\nState of its work: %s\nWhat it waits for: %s\n\nIts last message:\n%s" % (name, note or "?", needs or "?", text)
+    return "The agent is called: %s\nState of its work: %s\nWhat it waits for: %s\n\nIts last message:\n%s%s" % (
+        name, note or "?", needs or "?", text, "\n\nCommands in it:\n" + "\n".join("%d. %s" % i for i in enumerate(lines, 1)) if lines else "")
 
 
-def accept(got):
-    """The answer of the model -> {kind, about, options}. An option is sent word for word, so one that does not fit on a button is dropped."""
+def accept(got, count=0):
+    """The answer of the model -> {kind, about, options, run}. An option is sent word for word, so one that does not fit on a button is dropped.
+    count: how many commands there are."""
     kind = got.get("kind") if got.get("kind") in ("question", "todo", "none") else "question"
     options = {}
     for x in got.get("options") if isinstance(got.get("options"), list) else []:
         x = flat(x).strip("\"“”")
         if re.search(r"\w", x) and len(x) <= 48:
             options.setdefault(re.sub(r"\W+", " ", x.lower()).strip(), x)
-    return {"kind": kind, "about": short(got.get("about"), 120), "options": list(options.values())[:{"question": 3, "todo": 1, "none": 0}[kind]]}
+    return {"kind": kind, "about": short(got.get("about"), 120), "options": list(options.values())[:{"question": 3, "todo": 1, "none": 0}[kind]],
+            "run": [n for n in range(1, count + 1) if isinstance(got.get("run"), list) and n in got["run"]]}
 
 
 # ---- the answers of the owner ----------------------------------------------------
