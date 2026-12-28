@@ -2,7 +2,7 @@
 
 # telegram-bridge
 
-Control the Claude Code sessions on your Windows computer from Telegram: send prompts, answer questions, approve
+Control the Claude Code sessions on your Windows computer or Mac from Telegram: send prompts, answer questions, approve
 actions, review and undo changes.
 
 The bridge is a small Python service (the *hub*) that runs on the computer where Claude Code runs. It works with Claude
@@ -66,8 +66,8 @@ are kept.
 
 ## Requirements
 
-- Windows. The hub types into live sessions through the Windows pseudo console, so it does not work on Linux or macOS.
-- Python 3.10 or newer from python.org.
+- Windows or macOS. The hub types into live sessions through a pseudo terminal. Linux is not supported.
+- Python 3.10 or newer from python.org. The Python that comes with macOS is older.
 - Claude Code, signed in, in a version that has background sessions. The setup checks this.
 - A Telegram bot used only by the hub. Two programs cannot poll one bot.
 
@@ -85,6 +85,14 @@ cd telegram-bridge
 python -m pip install -r hub/requirements.txt
 python hub/setup.py
 python hub/hub.py
+```
+
+On a Mac, make an environment for the libraries first, outside of `Documents`, `Desktop` and `Downloads`. Activate it in every new terminal in which you
+run the commands of this page:
+
+```
+python3 -m venv ~/.claude/channels/session-hub/venv
+source ~/.claude/channels/session-hub/venv/bin/activate
 ```
 
 `setup.py` checks Claude Code, asks for the language, token, proxy, layout and project folder, and finds your Telegram id:
@@ -114,6 +122,20 @@ This creates the Task Scheduler task `Claude session hub` and starts it. The tas
 
 If you move the folder, run `install` again.
 
+### Autostart on a Mac
+
+`python hub/autostart.py install`, `restart` and `remove` work in the same way. `install` creates the agent `claude-session-hub` in `~/Library/LaunchAgents`. It starts
+the hub at sign-in, and again within a minute if it has ended. The Mac must be awake: a closed MacBook sleeps, and messages wait until it wakes up.
+
+macOS may not let a program without a window read `Documents`, `Desktop` and `Downloads`. If this repository is there, turn autostart on with `python hub/release.py`: the
+hub then runs from a copy next to its settings. If your project is there, macOS may ask for access, or the project has to be moved.
+
+| To do this | Run |
+|---|---|
+| Update | `git pull`, `python -m pip install -r hub/requirements.txt`, then `python hub/autostart.py restart`, or `python hub/release.py` if you use it |
+| Pause | `launchctl bootout gui/$(id -u)/claude-session-hub`. The hub starts again at the next sign-in |
+| Resume | `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/claude-session-hub.plist` |
+
 ## Groups
 
 Add the bot to a group yourself, and it starts to answer there. If someone else adds it, it stays silent and asks you first.
@@ -128,7 +150,7 @@ The hub gives a Telegram chat control over a program that can run commands on yo
 - **In the private chat only the owner is heard.** Messages are accepted only from the numeric Telegram id in `OWNER_ID`.
   Whoever gets into that Telegram account can run commands on your computer, so use two-step verification there.
 - **The bot token is a secret.** With it, someone can read incoming messages and write as the bot. It is stored in `.env`,
-  and `setup.py` lets only your Windows user read that file.
+  and `setup.py` lets only your user of the computer read that file.
 - **Text passes through Telegram** and is not end-to-end encrypted: prompts, answers, diffs and the files you send. The hub masks tokens, keys and
   passwords that it recognizes by pattern. This is not a guarantee.
 - **Permissions are those of Claude Code.** New sessions start in `auto` mode unless you change `HUB_PERMISSION_MODE`.
@@ -170,7 +192,7 @@ stop the task and run `python hub/hub.py` in a terminal: it prints start-up and 
 ## Tests
 
 The tests replace Telegram and Claude Code with stubs, so they do not prove that the hub works with a particular version of
-Claude Code. GitHub Actions runs them on Windows with Python 3.10 and 3.13.
+Claude Code. GitHub Actions runs them on Windows and macOS with Python 3.10 and 3.13.
 
 ```
 python hub/test_hub.py
@@ -184,7 +206,7 @@ python hub/release.py
 
 It runs all tests, copies the last commit to `app` next to the settings of the hub, restarts the hub from there and watches its log for half a minute.
 If the hub does not run well, the release before comes back by itself; `python hub/release.py back` does the same by hand. From then on the hub does not
-change while you edit the code or run `git pull`. Windows only.
+change while you edit the code or run `git pull`.
 
 ## Repository
 

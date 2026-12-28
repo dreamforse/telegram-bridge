@@ -159,7 +159,7 @@ def main():
     guard = conf.lock()                      # autostart must not start the hub in the middle: both would read the same bot
     if not guard:
         sys.exit(t("The hub is running, and only one program can read the messages of the bot. Stop the hub and start this setup again: "
-                   "close its window or run\n  schtasks /End /TN \"%s\"") % autostart.TASK)
+                   "close its window or run\n  %s") % autostart.STOP)
     path = os.path.join(BASE, ".env")
     lines = conf.read(path) if os.path.exists(path) else []
     old = conf.parse(lines)
@@ -174,7 +174,8 @@ def main():
         token = ask(t("Token (not shown%s): ") % (t(", Enter — keep the current one") if old.get("TELEGRAM_BOT_TOKEN") else "")).strip()
         token = token or old.get("TELEGRAM_BOT_TOKEN", "")
         if not re.fullmatch(r"\d+:[\w-]{30,}", token, re.A):
-            print(t("This does not look like a token. A token looks like 123456789:AAE... Paste it with the right mouse button."))
+            print(t("This does not look like a token. A token looks like 123456789:AAE... Paste it with Cmd+V.") if conf.MAC else
+                  t("This does not look like a token. A token looks like 123456789:AAE... Paste it with the right mouse button."))
             continue
         proxy = input(t("Proxy, if Telegram is blocked in your network: http://host:port or socks5h://host:port (Enter — %s): ") % (
             t("keep the current one, \"-\" — no proxy") if old.get("TELEGRAM_PROXY") else t("no proxy"))).strip() or old.get("TELEGRAM_PROXY", "")
@@ -197,8 +198,9 @@ def main():
     write_env(path, merged(lines, {
         "HUB_LANG": t.code, "TELEGRAM_BOT_TOKEN": token, "OWNER_ID": owner, "HUB_LAYOUT": "single" if single else "topics", "HUB_CWD": cwd,
         "HUB_PERMISSION_MODE": old.get("HUB_PERMISSION_MODE") or "auto", "TELEGRAM_PROXY": proxy or None}))
-    print(t("\nDone: %s\nStart in this window:     python \"%s\"\nStart with Windows:       python \"%s\" install\n"
-            "If autostart is on, the hub starts by itself within 5 minutes.") % (
+    print((t("\nDone: %s\nStart in this window:     python \"%s\"\nStart when you sign in:   python \"%s\" install") if conf.MAC else
+           t("\nDone: %s\nStart in this window:     python \"%s\"\nStart with Windows:       python \"%s\" install\n"
+             "If autostart is on, the hub starts by itself within 5 minutes.")) % (
         path, os.path.join(conf.HERE, "hub.py"), os.path.join(conf.HERE, "autostart.py")))
     groups = os.path.join(BASE, "groups")
     if not trusts(groups):

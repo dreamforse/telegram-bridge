@@ -79,7 +79,9 @@ def label(t, s, limit=60):
 
 
 def same(path):
-    return os.path.normcase(os.path.realpath(path))
+    """On a Mac /users/me and /Users/Me are one folder, but normcase() does not know it."""
+    path = os.path.normcase(os.path.realpath(path))
+    return path.casefold() if conf.MAC else path
 
 
 def inside(path, folder):

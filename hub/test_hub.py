@@ -2837,6 +2837,8 @@ class T(unittest.TestCase):
         import sys
         import autostart
         self.assertIn("<Priority>5</Priority>", autostart.task_xml("u", "p"))
+        if os.name != "nt":
+            self.skipTest("priorities of Windows")
         code = ("import ctypes, sys; sys.path.insert(0, %r); import conf; k, n = ctypes.WinDLL('kernel32'), ctypes.WinDLL('ntdll'); v = ctypes.c_ulong(1)\n"
                 "k.GetCurrentProcess.restype = ctypes.c_void_p; me = ctypes.c_void_p(k.GetCurrentProcess()); n.NtSetInformationProcess(me, 33, ctypes.byref(v), 4)\n"
                 "def look(w):\n    n.NtQueryInformationProcess(me, w, ctypes.byref(v), 4, None)\n    return v.value\n"
@@ -2880,7 +2882,7 @@ class T(unittest.TestCase):
             self.addCleanup(setattr, release, k, getattr(release, k))
             setattr(release, k, v)
         for where, k, v in ((release.conf, "BASE", base), (release.conf, "dot", lambda *a: os.path.join(base, *a)), (release.conf, "lock", lambda wait=0: io.BytesIO()),
-                            (release.autostart, "schtasks", lambda *a: tasks.append(a[-1]) or True), (hub.sys, "stdout", io.StringIO())):
+                            (release.conf, "MAC", False), (release.autostart, "schtasks", lambda *a: tasks.append(a[-1]) or True), (hub.sys, "stdout", io.StringIO())):
             self.addCleanup(setattr, where, k, getattr(where, k))
             setattr(where, k, v)
         tasks, commit = [], ["one"]
@@ -4818,6 +4820,80 @@ class T(unittest.TestCase):
         self.assertEqual((get("Command"), get("UserId"), get("ExecutionTimeLimit"), get("RunLevel")),
                          ([r"C:\A & B\pythonw.exe"], ["S-1-5-21-1"] * 2, ["PT0S"], ["LeastPrivilege"]))
 
+    def test_autostart_on_a_mac(self):
+        """launchd is played by a set of agents. The hub is stopped before its file changes, and starts from the new one."""
+        import autostart
+        import io
+        import plistlib
+        import shutil
+        import tempfile
+        from unittest import mock
+        d, live, did = tempfile.mkdtemp(), set(), []
+        self.addCleanup(shutil.rmtree, d, True)
+        plist = os.path.join(d, "LaunchAgents", "x.plist")
+
+        def launchctl(what, *args):
+            did.append(what)
+            if what == "bootstrap":
+                live.add(args[1])
+            elif what == "bootout":
+                live.clear()
+            return what != "print" or bool(live)
+        env = {"PATH": "/a b/bin:/usr/bin", "SESSION_HUB_DIR": d, "TELEGRAM_BOT_TOKEN": "1:secret"}
+        with mock.patch.object(autostart.conf, "MAC", True), mock.patch.multiple(autostart, PLIST=plist, launchctl=launchctl, domain=lambda: "gui/1"), \
+                mock.patch.dict(os.environ, env), mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(autostart.run())                # autostart is off
+            self.assertEqual(autostart.program(), "")
+            autostart.install_mac(EN)
+            autostart.install_mac(EN)
+            with open(plist, "rb") as f:
+                raw = f.read()
+            got = plistlib.loads(raw)
+            self.assertEqual((live, did.count("bootstrap"), did.count("bootout")), ({plist}, 2, 2))
+            self.assertIn(os.path.join(autostart.conf.HERE, "hub.py"), autostart.program())
+            self.assertEqual((got["EnvironmentVariables"]["PATH"], got["EnvironmentVariables"]["SESSION_HUB_DIR"]), (env["PATH"], d))
+            self.assertTrue(got["RunAtLoad"] and got["KeepAlive"] and got["AbandonProcessGroup"])
+            self.assertNotIn(b"secret", raw)
+            autostart.remove(EN)
+            self.assertEqual((live, os.path.exists(plist)), (set(), False))
+            with self.assertRaises(SystemExit):
+                autostart.remove(EN)
+
+    def test_folders_of_a_mac_have_no_case(self):
+        from unittest import mock
+        with mock.patch.object(groups.conf, "MAC", True):
+            self.assertTrue(groups.inside(os.path.join(groups.HOME, ".claude").swapcase(), groups.HOME))
+            self.assertFalse(groups.inside(groups.HOME + "2", groups.HOME))
+
+    @unittest.skipUnless(hub.conf.MAC, "a pty of macOS")
+    def test_terminal_on_a_mac(self):
+        """A real program in a real pty: letters that are cut or broken, a long paste, and nothing left behind."""
+        import gc
+        import sys
+        self.assertGreater(hub.free_memory(), 0)
+        self.assertIsNone(hub.conf.missing(EN))
+        code = ("import os, sys, tty; tty.setraw(0); w = lambda b: os.write(1, b); w(b'\\xff ' + os.environ['TERM'].encode() + b' %d' % os.get_terminal_size().columns)\n"
+                "w('Привет'.encode()[:3]); w('Привет'.encode()[3:]); w(b' ready'); n = 0\n"
+                "while n < 20000: n += len(os.read(0, 4096))\n"
+                "w(b' got %d' % n); os.read(0, 1)")
+        real, fds = hub.terminal, len(os.listdir("/dev/fd"))
+        self.addCleanup(setattr, hub, "terminal", real)
+        hub.terminal = lambda argv, **k: real([sys.executable, "-c", code], **k)
+        for _ in range(3):
+            with hub.Console("00000000", 20) as c:
+                self.assertTrue(c.wait(lambda s: "ready" in s, 10), c.text())
+                self.assertIn("xterm-256color 120Привет", c.text())
+                c.p.write("ж" * 10000)
+                self.assertTrue(c.wait(lambda s: "got 20000" in s, 10), c.text())
+            self.assertFalse(c.p.isalive())
+            del c
+        for _ in range(50):
+            gc.collect()
+            if len(os.listdir("/dev/fd")) <= fds:
+                break
+            hub.time.sleep(0.1)
+        self.assertLessEqual(len(os.listdir("/dev/fd")), fds)
+
     def test_help_fits_the_layout(self):
         for env, has, no in (("HUB_LAYOUT=single\n", "/new", "topic"), ("", "New topic", "/chats"),
                              ("HUB_LANG=ru\nHUB_LAYOUT=single\n", "/new", "тем"), ("HUB_LANG=ru\n", "Новая тема", "/chats")):
@@ -4870,7 +4946,7 @@ class T(unittest.TestCase):
         with mock.patch.object(hub.conf, "LOCK_PORT", s.getsockname()[1]), mock.patch.object(setup, "ask_language", lambda old: 1 / 0):
             with self.assertRaises(SystemExit) as e:
                 setup.main()                                 # before the first question
-            self.assertIn("schtasks /End", str(e.exception))
+            self.assertIn(setup.autostart.STOP, str(e.exception))
             s.close()
             guard = hub.conf.lock()
             self.assertTrue(guard)

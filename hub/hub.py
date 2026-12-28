@@ -23,6 +23,7 @@ Config  ~/.claude/channels/session-hub/.env, written by setup.py, read at start:
         More bots: bots/<name>/.env next to it, with all settings of their own.
         SESSION_HUB_DIR (an environment variable) is another place for this folder.
 """
+import codecs
 import ctypes
 import glob
 import hashlib
@@ -459,9 +460,13 @@ def free_memory():
                     "total", "free", "total_file", "free_file", "total_virtual", "free_virtual", "extended")]
             s = Status(size=ctypes.sizeof(Status))
             return s.free / 2 ** 30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)) else 0
+        if conf.MAC:                         # what psutil calls available: the inactive pages are given away at once
+            out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            return sum(int(re.search(r"Pages %s:\s+(\d+)" % x, out)[1]) for x in ("free", "speculative", "inactive")) * int(
+                re.search(r"page size of (\d+)", out)[1]) / 2 ** 30
         with open("/proc/meminfo", encoding="ascii") as f:
             return int(re.search(r"MemAvailable:\s+(\d+)", f.read())[1]) / 2 ** 20
-    except (OSError, TypeError, AttributeError):
+    except (OSError, TypeError, AttributeError, subprocess.SubprocessError):
         return 0
 
 
@@ -720,15 +725,27 @@ def holds(screen, text):
     return bool(box) and (int(folded[1] or 0) == text.count("\n") if folded else letters(box) == letters(text))
 
 
+def terminal(argv, cwd, env, dimensions):
+    """A program in a pseudo terminal: ConPTY on Windows, a pty on a Mac. Both have read(), write() and terminate()."""
+    if not conf.MAC:
+        from winpty import PtyProcess
+        return PtyProcess.spawn(argv, cwd=cwd, env=env, dimensions=dimensions)
+    from ptyprocess import PtyProcessUnicode
+    # launchd gives no TERM; and the program must not take our screen for that of the terminal in which the hub was started
+    env = {k: v for k, v in env.items() if k not in ("TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TMUX", "TMUX_PANE", "STY")}
+    p = PtyProcessUnicode.spawn(argv, cwd=cwd, env=dict(env, TERM="xterm-256color"), dimensions=dimensions)
+    p.decoder = codecs.getincrementaldecoder("utf-8")("replace")         # the default one ends the reading at the first broken letter
+    return p
+
+
 class Console:
     """`claude attach` on a virtual screen: read what is shown, press keys."""
 
     def __init__(self, sid, rows=60):
         import pyte
-        from winpty import PtyProcess
         self.screen, self.guard = pyte.Screen(120, rows), threading.Lock()
         self.stream = pyte.Stream(self.screen)
-        self.p = PtyProcess.spawn([conf.program() or "claude", "attach", sid[:8]], cwd=HOME, env=conf.cli_env(), dimensions=(rows, 120))
+        self.p = terminal([conf.program() or "claude", "attach", sid[:8]], cwd=HOME, env=conf.cli_env(), dimensions=(rows, 120))
         threading.Thread(target=self.reader, daemon=True).start()
 
     def reader(self):

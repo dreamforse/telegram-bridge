@@ -74,7 +74,7 @@ from. Sessions that are not selected send only their final answers, with the nam
 ## Settings
 
 `python hub/setup.py` writes the main settings to `~/.claude/channels/session-hub/.env`. When run again, it keeps what it does
-not ask about. Stop the hub first: close its window or run `schtasks /End /TN "Claude session hub"`. Two programs cannot read the
+not ask about. Stop the hub first: close its window or run `schtasks /End /TN "Claude session hub"` (on a Mac `launchctl bootout gui/$(id -u)/claude-session-hub`). Two programs cannot read the
 messages of one bot. You can also edit the file by hand and restart the hub.
 
 ```
@@ -103,11 +103,11 @@ A value may be in quotes. A comment after a value starts with ` # `, with spaces
 | `HUB_ANSWERS_MODEL` | `haiku` | Model that suggests answers to the questions of the sessions, see [Digest](#digest); `off` turns it off |
 | `HUB_STT` | see [Voice messages](#voice-messages) | Speech recognition function: `<file.py>:<function>` |
 
-**Environment variables of Windows**
+**Environment variables**
 
 | Variable | Meaning |
 |---|---|
-| `SESSION_HUB_DIR` | Another folder instead of `~/.claude/channels/session-hub`. For autostart, set it permanently with `setx` |
+| `SESSION_HUB_DIR` | Another folder instead of `~/.claude/channels/session-hub`. For autostart, set it permanently with `setx`; on a Mac `autostart.py install` remembers it |
 | `CLAUDE_CONFIG_DIR` | Folder of Claude Code instead of `~/.claude`. The hub reads transcripts there. Its own folder does not move |
 | `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*AUTH`, `CLAUDE_CODE_CLIENT_*`, `CLAUDE_CODE_CERT_STORE`, `CLAUDE_CODE_API_KEY_HELPER*` | Sign-in and provider, passed to Claude Code. **If `ANTHROPIC_API_KEY` is set, sessions may be billed to that key** |
 | `CLAUDE_CODE_GIT_BASH_PATH`, `CLAUDE_CODE_MAX_*`, `CLAUDE_CODE_DISABLE_*`, `CLAUDE_CODE_ENABLE_*`, `CLAUDE_CODE_PROXY_*`, `CLAUDE_CODE_SUBAGENT_MODEL*` | Also passed to Claude Code |
@@ -235,7 +235,7 @@ hostile program. Sessions of groups cannot send files. You can also run the comm
 ## How it works
 
 - State of the sessions: `claude agents --json --all`. Texts: the transcripts `~/.claude/projects/*/<id>.jsonl`.
-- The hub types a message into the live session through `claude attach` in a Windows pseudo console (ConPTY), so timers and
+- The hub types a message into the live session through `claude attach` in a pseudo terminal (ConPTY on Windows, a pty on macOS), so timers and
   background tasks go on. Stop is Esc. A closed session is started again with `--resume`.
 - Claude Code fixes the model, effort and permission mode when a session starts. To change them, the hub waits
   until the session is idle, stops it, writes the new start options into its job file and starts the same session again: the

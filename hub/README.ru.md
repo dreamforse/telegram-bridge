@@ -74,7 +74,7 @@
 ## Настройки
 
 `python hub/setup.py` пишет основные настройки в `~/.claude/channels/session-hub/.env`. При повторном запуске он сохраняет всё, о
-чём не спрашивает. Сначала остановите хаб: закройте его окно или выполните `schtasks /End /TN "Claude session hub"`. Две программы
+чём не спрашивает. Сначала остановите хаб: закройте его окно или выполните `schtasks /End /TN "Claude session hub"` (на Mac `launchctl bootout gui/$(id -u)/claude-session-hub`). Две программы
 не могут читать сообщения одного бота. Файл можно править и вручную, после этого перезапустите хаб.
 
 ```
@@ -103,11 +103,11 @@ HUB_CWD=C:/projects/my-app
 | `HUB_ANSWERS_MODEL` | `haiku` | Модель, которая предлагает ответы на вопросы сессий, см. [Сводка](#сводка); `off` её выключает |
 | `HUB_STT` | см. [Голосовые](#голосовые) | Функция распознавания речи: `<файл.py>:<функция>` |
 
-**Переменные среды Windows**
+**Переменные среды**
 
 | Переменная | Что значит |
 |---|---|
-| `SESSION_HUB_DIR` | Другая папка вместо `~/.claude/channels/session-hub`. Для автозапуска задайте её постоянно, через `setx` |
+| `SESSION_HUB_DIR` | Другая папка вместо `~/.claude/channels/session-hub`. Для автозапуска задайте её постоянно, через `setx`; на Mac её запомнит `autostart.py install` |
 | `CLAUDE_CONFIG_DIR` | Папка Claude Code вместо `~/.claude`. Хаб читает оттуда журналы. Его собственная папка не переезжает |
 | `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_SKIP_*AUTH`, `CLAUDE_CODE_CLIENT_*`, `CLAUDE_CODE_CERT_STORE`, `CLAUDE_CODE_API_KEY_HELPER*` | Вход и провайдер, передаются в Claude Code. **Если задан `ANTHROPIC_API_KEY`, сессии могут оплачиваться с этого ключа** |
 | `CLAUDE_CODE_GIT_BASH_PATH`, `CLAUDE_CODE_MAX_*`, `CLAUDE_CODE_DISABLE_*`, `CLAUDE_CODE_ENABLE_*`, `CLAUDE_CODE_PROXY_*`, `CLAUDE_CODE_SUBAGENT_MODEL*` | Тоже передаются в Claude Code |
@@ -230,7 +230,7 @@ python hub/send.py --install-skill
 ## Как устроено
 
 - Состояние сессий: `claude agents --json --all`. Тексты: журналы `~/.claude/projects/*/<id>.jsonl`.
-- Хаб печатает сообщение в живую сессию через `claude attach` в псевдоконсоли Windows (ConPTY), поэтому таймеры и фоновые
+- Хаб печатает сообщение в живую сессию через `claude attach` в псевдотерминале (ConPTY в Windows, pty в macOS), поэтому таймеры и фоновые
   задачи не прерываются. «Стоп» — это Esc. Закрытая сессия поднимается через `--resume`.
 - Модель, усилие и режим прав Claude Code задаёт при запуске сессии. Чтобы их сменить, хаб ждёт, пока сессия
   освободится, останавливает её, записывает новые параметры запуска в её служебный файл и поднимает ту же сессию: номер,

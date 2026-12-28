@@ -11,7 +11,7 @@ TEXTS = {
     # ---- conf.py ----------------------------------------
     "Claude Code is not found: there is no claude command in PATH. Install it, open a new terminal and check: claude --version":
         "Claude Code не найден: команды claude нет в PATH. Нужно установить его, открыть новый терминал и проверить: claude --version",
-    "The hub works only on Windows.": "Хаб работает только в Windows.",
+    "The hub works only on Windows and macOS.": "Хаб работает только в Windows и macOS.",
     "Python 3.10 or newer is needed, this is %d.%d.": "Нужен Python 3.10 или новее, сейчас %d.%d.",
     "Some libraries are missing: %s. Run:\n  %s": "Не хватает библиотек: %s. Нужно выполнить:\n  %s",
     "%s: save this file in UTF-8.": "%s: файл нужно сохранить в кодировке UTF-8.",
@@ -41,6 +41,12 @@ TEXTS = {
     "If the hub is already open in a terminal, close it: the task will start its own within 5 minutes.":
         "Готово: хаб запускается без окна при входе в Windows. Журнал: %s\n"
         "Если хаб уже открыт в терминале, закройте его: задача запустит свой в течение 5 минут.",
+    "Done: the hub starts without a window when you sign in to the Mac. Log: %s\n"
+    "If the hub is already open in a terminal, close it: autostart will start its own within a minute.":
+        "Готово: хаб запускается без окна при входе в macOS. Журнал: %s\n"
+        "Если хаб уже открыт в терминале, закройте его: автозапуск запустит свой в течение минуты.",
+    "⚠️ macOS may not let a program without a window read this folder: %s. If the hub does not start, run python hub/release.py: it starts the hub from a copy.":
+        "⚠️ macOS может не дать программе без окна читать эту папку: %s. Если хаб не запустится, выполните python hub/release.py: он запустит хаб из копии.",
     "The task was not deleted.": "Задача не удалена.",
     "Autostart is removed, the hub is stopped. The settings are still in %s": "Автозапуск убран, хаб остановлен. Настройки остались в %s",
     "python hub/autostart.py install — turn autostart on\npython hub/autostart.py restart — restart the hub\npython hub/autostart.py remove — turn it off":
@@ -52,9 +58,9 @@ TEXTS = {
     "%s\nTrying again, press Ctrl+C to stop.": "%s\nПовторяю, Ctrl+C — прервать.",
     "Got a message without the code, still waiting for the code %s": "Пришло сообщение без кода, жду код %s",
     "The hub is running, and only one program can read the messages of the bot. Stop the hub and start this setup again: close its window or run\n"
-    "  schtasks /End /TN \"%s\"":
+    "  %s":
         "Хаб работает, а читать сообщения бота может только одна программа. Остановите хаб и запустите настройку снова: закройте его окно или "
-        "выполните\n  schtasks /End /TN \"%s\"",
+        "выполните\n  %s",
     "Claude Code does not list background sessions. Update it: claude update":
         "Claude Code не показывает фоновые сессии. Обновите его: claude update",
     "Claude Code is not signed in. Run claude, sign in and start this setup again.":
@@ -80,6 +86,8 @@ TEXTS = {
     ", Enter — keep the current one": ", Enter — прежний",
     "This does not look like a token. A token looks like 123456789:AAE... Paste it with the right mouse button.":
         "Это не похоже на токен, он выглядит как 123456789:AAE... Вставьте его правой кнопкой мыши.",
+    "This does not look like a token. A token looks like 123456789:AAE... Paste it with Cmd+V.":
+        "Это не похоже на токен, он выглядит как 123456789:AAE... Вставьте его через Cmd+V.",
     "Proxy, if Telegram is blocked in your network: http://host:port or socks5h://host:port (Enter — %s): ":
         "Прокси, если Telegram недоступен напрямую: http://узел:порт или socks5h://узел:порт (Enter — %s): ",
     "keep the current one, \"-\" — no proxy": "прежний, «-» — без него",
@@ -97,6 +105,8 @@ TEXTS = {
     "If autostart is on, the hub starts by itself within 5 minutes.":
         "\nГотово: %s\nЗапуск в этом окне:       python \"%s\"\nЗапуск вместе с Windows:  python \"%s\" install\n"
         "Если автозапуск включён, хаб запустится сам в течение 5 минут.",
+    "\nDone: %s\nStart in this window:     python \"%s\"\nStart when you sign in:   python \"%s\" install":
+        "\nГотово: %s\nЗапуск в этом окне:       python \"%s\"\nЗапуск при входе:         python \"%s\" install",
     "\nIf you add the bot to a group, confirm once that you trust this folder too:\n  cd \"%s\"\n  claude":
         "\nЕсли добавите бота в группу, один раз подтвердите доверие и этой папке:\n  cd \"%s\"\n  claude",
     "\nStopped, the settings are not changed.": "\nПрервано, настройки не изменены.",

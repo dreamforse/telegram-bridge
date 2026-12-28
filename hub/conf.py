@@ -13,6 +13,7 @@ from lang import EN, Lang, N
 HOME = os.path.expanduser("~")
 BASE = os.environ.get("SESSION_HUB_DIR") or os.path.join(HOME, ".claude", "channels", "session-hub")
 HERE = os.path.dirname(os.path.abspath(__file__))
+MAC = sys.platform == "darwin"
 INSTALL = 'python -m pip install -r "%s"' % os.path.join(HERE, "requirements.txt")
 LOCK_PORT = 47619
 NO_CLAUDE = N("Claude Code is not found: there is no claude command in PATH. Install it, open a new terminal and check: claude --version")
@@ -89,11 +90,11 @@ def own_console():
 
 def missing(t):
     """Why the hub cannot work in this Python, or None."""
-    if os.name != "nt":
-        return t("The hub works only on Windows.")
+    if os.name != "nt" and not MAC:
+        return t("The hub works only on Windows and macOS.")
     if sys.version_info < (3, 10):
         return t("Python 3.10 or newer is needed, this is %d.%d.") % sys.version_info[:2]
-    no = [m for m in ("requests", "pyte", "winpty") if not importlib.util.find_spec(m)]
+    no = [m for m in ("requests", "pyte", "ptyprocess" if MAC else "winpty") if not importlib.util.find_spec(m)]
     return t("Some libraries are missing: %s. Run:\n  %s") % (", ".join(no), INSTALL) if no else None
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Put the last commit of this folder into the running hub: test it, copy it, restart the hub, look whether it works. With a way back. Windows only.
+"""Put the last commit of this folder into the running hub: test it, copy it, restart the hub, look whether it works. With a way back.
 
     python hub/release.py            all tests, a copy, the restart, the check; if the hub does not run well, the release before comes back
     python hub/release.py back       the release before
@@ -118,10 +118,10 @@ def quiet(seconds=60):
 def change(*moves):
     """Stop the hub, rename folders, start it. If a folder cannot be renamed, everything is as before."""
     done = []
-    autostart.schtasks("/Change", "/DISABLE")            # or the task would start the hub in the middle of it
+    autostart.pause()                        # or the task would start the hub in the middle of it
     try:
         quiet()
-        autostart.schtasks("/End")
+        autostart.stop()
         guard = conf.lock(wait=20)
         if not guard:
             sys.exit("The hub does not stop. Close its window if it is open in a terminal.")
@@ -135,16 +135,16 @@ def change(*moves):
         print("⚠️ A folder is in use, nothing was changed: %s" % e)
         return False
     finally:
-        autostart.schtasks("/Change", "/ENABLE")
+        autostart.resume()
         start()
     return True
 
 
 def start():
     """The task points to the same folder after every release, so it is registered only once."""
-    task = subprocess.run(["schtasks", "/Query", "/TN", autostart.TASK, "/XML"], capture_output=True).stdout.decode("utf-8", "replace").replace("\0", "")
+    task = autostart.program()
     if not os.path.isdir(APP) or os.path.join(APP, "hub", "hub.py").lower() in task.lower():
-        autostart.schtasks("/Run")
+        autostart.run()
     else:
         subprocess.run([sys.executable, os.path.join(APP, "hub", "autostart.py"), "install"])
 
@@ -225,7 +225,7 @@ def status():
 
 if __name__ == "__main__":
     conf.utf8()
-    if os.name != "nt":
-        sys.exit("Only for the autostart of Windows. Elsewhere: git pull, then restart the hub.")
+    if os.name != "nt" and not conf.MAC:
+        sys.exit("Only for the autostart of Windows and macOS. Elsewhere: git pull, then restart the hub.")
     todo = {"": release, "back": back, "status": status}.get("".join(sys.argv[1:]))
     todo() if todo else sys.exit(__doc__)
